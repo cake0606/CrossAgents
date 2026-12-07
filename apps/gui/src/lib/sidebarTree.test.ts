@@ -114,10 +114,10 @@ test("pins move members within their group without copying or archiving; status 
   );
 });
 
-test("search matches names, topics, current tasks and preserves project titles and fold preferences", () => {
-  const view = groups([agent("Leo", { topic: "断线重连" }), agent("Iris")], [run([task("one", { assignee: "Iris" })])]);
+test("search matches displayed session fields and old names without changing fold preferences", () => {
+  const view = groups([agent("Leo", { name: "CA-Leo-27", name_source: "generated", model: "gpt-5", topic: "断线重连" }), agent("Iris")], [run([task("one", { assignee: "Iris" })])]);
   const folded = new Set(["/repo"]);
-  for (const query of ["leo", "断线", "长中文"]) {
+  for (const query of ["#27", "gpt-5", "leo", "断线", "长中文"]) {
     const result = searchGroups(view, query);
     assert.equal(result.length, 1);
     assert.equal(result[0].name, "Project");

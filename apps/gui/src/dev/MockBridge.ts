@@ -1289,13 +1289,16 @@ export class MockBridge implements CrossAgentsBridge {
         const req = body as CreateAgentRequest;
         const taken = (n: string) => s.agents.some((a) => a.name.toLowerCase() === n.toLowerCase());
         if (req.name && taken(req.name)) return json(409, { error: { code: "conflict", message: `agent name "${req.name}" is already taken` } });
-        // Like the hub: no name, a made-up person's name (never a model's).
-        const name = req.name || MOCK_NAMES.find((n) => !taken(n)) || `Nova ${s.agents.length}`;
         const id = uid();
         const targetNode = req.node && req.node !== "local" ? s.nodes?.find((n) => !n.local && (n.id === req.node || n.name === req.node)) : undefined;
         const cwd =
           req.cwd ||
           (targetNode?.chats_dir ? `${targetNode.chats_dir}/${id}` : targetNode?.default_cwd || `C:/Users/me/.crossagents/chats/${id}`);
+        // Match the hub's scoped shape so mock-created chats also exercise session numbers.
+        const word = MOCK_NAMES[s.agents.length % MOCK_NAMES.length];
+        let seq = s.agents.length + 1;
+        while (taken(`CA-${word}-${seq}`)) seq++;
+        const name = req.name || `CA-${word}-${seq}`;
         const agent: Agent = {
           id,
           ...req,

@@ -7,7 +7,8 @@ import type { Run } from "@bindings/Run";
 import type { RunDetail } from "@bindings/RunDetail";
 import { api, errorText } from "../api";
 import { HeldFiles, MiniFiles, useHeld } from "../attach";
-import { ErrorBox, Icon, Vendor, displayName, useAgents } from "../components";
+import { ErrorBox, Icon, Vendor, useAgents } from "../components";
+import { sessionNumber } from "../lib/agentName";
 import { useCompact } from "../contextusage";
 import { useHubData } from "../hub";
 import { useNodePlugins } from "../nodes";
@@ -63,7 +64,7 @@ export function QueuePanel({ agent, queued, delivery }: { agent: Agent; queued: 
           {open ? "▾" : "▸"}
         </span>
         接下来 · {queued.length}
-        <span className="muted small">{queueHeading(delivery.state, displayName(agent))}</span>
+        <span className="muted small">{queueHeading(delivery.state, sessionNumber(agent.name, agent.name_source) || "助手")}</span>
       </button>
       {open &&
         queued.map((turn) => (
@@ -308,7 +309,7 @@ export function Composer({
             mention.sync();
           }}
           onKeyDown={(e) => slash.onKeyDown(e) || mention.onKeyDown(e) || onKey(e)}
-          placeholder={composerPlaceholder({ name: displayName(agent), state: delivery.state, steer, platform: shortcutPlatform })}
+          placeholder={composerPlaceholder({ name: sessionNumber(agent.name, agent.name_source) || "助手", state: delivery.state, steer, platform: shortcutPlatform })}
         />
         <div className="bar">
           {agent.plugin === "external" ? (

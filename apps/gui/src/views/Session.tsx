@@ -17,7 +17,7 @@ import { TurnFiles } from "../attach";
 import { HandoffLine } from "../handoff";
 import { dismiss as dismissMessage, retry as retryMessage, useOutbox, type Outgoing } from "../outbox";
 import { ACTIVE_RUN, useRunTree, useRunsLedBy } from "../App";
-import { AgentImageContext, Avatar, ErrorBox, FileScopeProvider, Icon, loadAgentImage, type ImageLoad, OneLine, StatusChip, Vendor, agentTitle, agentTone, beyondFirstLine, displayName, firstLine, firstSentence, RelationChip, relationKind, sessionLabel, time, useAgents, useFileScope, vendorName } from "../components";
+import { AgentImageContext, Avatar, ErrorBox, FileScopeProvider, Icon, loadAgentImage, type ImageLoad, OneLine, StatusChip, Vendor, agentTone, beyondFirstLine, displayName, firstLine, firstSentence, RelationChip, relationKind, time, useAgents, useFileScope, vendorName } from "../components";
 import { Image as ImageIcon } from "lucide-react";
 import { extractToolImagePaths, extractToolImages } from "../lib/toolimages";
 import { ToolImages } from "../toolimages";
@@ -68,7 +68,9 @@ import { Composer, QueuePanel } from "./SessionComposer";
 import { AgentText, Bubble, CiteContext, fromPerson, MessageAppearance, PersonMessage } from "./SessionMessage";
 import { SteerItem, TurnEnded } from "./SessionSteer";
 import { SessionModeration } from "./SessionModeration";
-import { ScopedNameLabel, TurnSessionRefs } from "../sessionRef";
+import { TurnSessionRefs } from "../sessionRef";
+import { sessionNumber } from "../lib/agentName";
+import { t } from "../lib/i18n";
 
 const started = (turn: TranscriptTurn) => !!turn.started_at || !!turn.completed_at;
 
@@ -658,6 +660,7 @@ function Header({
   const stop = useArmed();
   const nodes = useNodes();
   const bgJobs = useAgentRunningJobs(agent.id);
+  const number = sessionNumber(agent.name, agent.name_source);
   const remoteNode = isRemoteNodeId(agent.node)
     ? nodes.data?.find((n) => !n.local && (n.id === agent.node || n.name === agent.node))
     : undefined;
@@ -680,13 +683,16 @@ function Header({
         {agent.plugin === "external" ? (
           <Avatar agent={agent} size={26} />
         ) : (
-          <button className={`avatar-btn ${profile ? "on" : ""}`} onClick={() => setProfile(!profile)} title="编辑名片：名字、头像、人设和模型" aria-expanded={profile}>
+          <button className={`avatar-btn ${profile ? "on" : ""}`} onClick={() => setProfile(!profile)} title="编辑 Agent 名片" aria-expanded={profile}>
             <Avatar agent={agent} size={26} />
           </button>
         )}
         <span className="who-block">
-          <AgentName agent={agent} />
-          <TopicSubtitle agent={agent} />
+          <SessionTitle agent={agent} />
+          <span className="session-meta">
+            {number && <span className="session-id">{number}</span>}
+            <Vendor plugin={agent.plugin} model={agent.model} title={driver ? `${vendorName(agent.plugin)} · driver: ${driver}` : undefined} />
+          </span>
         </span>
         {bgJobs.length > 0 && agent.status !== "running" && agent.status !== "error" ? (
           <span className="job-live-chip" title={`Hub 正在为本会话执行 ${bgJobs.length} 个后台任务，完成后自动唤醒`}>
@@ -714,9 +720,6 @@ function Header({
         {!rail && (
           <>
             <RelationChip agent={agent} className="hide-narrow" />
-            <span className="chip hide-narrow">
-              <Vendor plugin={agent.plugin} model={agent.model} title={driver ? `${vendorName(agent.plugin)} · driver: ${driver}` : undefined} />
-            </span>
             {tasks.map(({ run, task }) => (
               <a key={task.id} className="chip" href={`#/runs/${run.id}/tasks/${task.id}`} title={`${task.title} · ${run.title}`}>
                 <code className="bare">#{task.key}</code>
@@ -901,86 +904,8 @@ function MoreMenu({
   );
 }
 
-/**
- * The agent's name; click to rename. A name the hub made up says so, as an invitation to give
- * it one. The agent hears its new name with its next message.
- */
-function AgentName({ agent }: { agent: Agent }) {
-  const [editing, setEditing] = useState(false);
-  const [value, setValue] = useState(agent.name);
-  const [error, setError] = useState<string>();
-  async function save() {
-    const name = value.trim();
-    if (!name || name === agent.name) return setEditing(false);
-    try {
-      await api.renameAgent(agent.id, name);
-      setEditing(false);
-      setError(undefined);
-    } catch (err) {
-      setError(errorText(err));
-    }
-  }
-  if (editing)
-    return (
-      <input
-        className={`name-edit ${error ? "bad" : ""}`}
-        autoFocus
-        value={value}
-        maxLength={32}
-        title={error ?? "Enter 保存 · Esc 取消"}
-        aria-label="新名字"
-        onChange={(e) => setValue(e.target.value)}
-        onBlur={() => void save()}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") void save();
-          if (e.key === "Escape") {
-            setEditing(false);
-            setError(undefined);
-          }
-        }}
-      />
-    );
-  const [rerolling, setRerolling] = useState(false);
-  const generated = agent.name_source === "generated";
-  return (
-    <span className="name-row">
-      <button
-        className="title name-button"
-        onClick={() => {
-          setValue(agent.name);
-          setEditing(true);
-        }}
-        title={`${sessionLabel(agent) !== agent.name ? `@${agent.name} · ` : ""}${generated ? "名字是自动起的，点一下改名" : "点一下改名"}`}
-      >
-        <ScopedNameLabel name={sessionLabel(agent)} />
-      </button>
-      {agent.plugin !== "external" && sessionLabel(agent) === agent.name && (
-        <button
-          type="button"
-          className="ghost icon name-reroll"
-          disabled={rerolling}
-          title="随机换一个神话/天文/神秘学代号"
-          aria-label="随机换名"
-          onClick={async () => {
-            setRerolling(true);
-            try {
-              await api.renameAgent(agent.id, "", true);
-            } catch {
-              // ignore transient error
-            } finally {
-              setRerolling(false);
-            }
-          }}
-        >
-          🎲
-        </button>
-      )}
-    </span>
-  );
-}
-
-/** Semantic short title under the agent name; click to edit in place. */
-function TopicSubtitle({ agent }: { agent: Agent }) {
+/** The conversation title, editable without changing the agent's collaboration address. */
+function SessionTitle({ agent }: { agent: Agent }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(agent.topic ?? "");
   async function save() {
@@ -1017,11 +942,11 @@ function TopicSubtitle({ agent }: { agent: Agent }) {
       />
     );
   }
-  const text = agent.topic ?? agentTitle(agent);
+  const text = agent.topic?.trim() || t("session.untitled");
   return (
     <button
       type="button"
-      className="who-sub who-sub-btn"
+      className="session-title-btn"
       onClick={() => {
         setValue(agent.topic ?? "");
         setEditing(true);
@@ -1041,8 +966,8 @@ function Sending({ message, agent }: { message: Outgoing; agent: Agent }) {
   const state =
     message.steered ? "已插入本轮，等模型读取"
     : message.queued ? `排队中 · ${reasonText(message.queued)}`
-    : delivery?.state === "held" ? `等 ${displayName(agent)} 自己来取`
-    : delivery?.state === "starting" || agent.status === "stopped" || agent.status === "starting" || agent.status === "error" ? `正在唤起 ${displayName(agent)}…`
+    : delivery?.state === "held" ? "等待助手读取"
+    : delivery?.state === "starting" || agent.status === "stopped" || agent.status === "starting" || agent.status === "error" ? "正在启动助手…"
     : "发送中…";
   return (
     <div className="turn sending">
@@ -1083,7 +1008,7 @@ function Sending({ message, agent }: { message: Outgoing; agent: Agent }) {
 function WaitingTurn({ turn, agent }: { turn: TranscriptTurn; agent: Agent }) {
   const [error, setError] = useState<string>();
   const extras = turnExtras(turn);
-  if (extras.withdrawn) return <div className="turn-note" style={{ alignSelf: "flex-end" }}>— 已撤回，没有发给 {displayName(agent)}</div>;
+  if (extras.withdrawn) return <div className="turn-note" style={{ alignSelf: "flex-end" }}>— 已撤回，未发送</div>;
   const act = (action: () => Promise<unknown>) => {
     setError(undefined);
     action().catch((err) => setError(errorText(err)));
@@ -1243,7 +1168,7 @@ function Conversation({
           )}
           {turns.length === 0 && !top && (
             <div className="empty">
-              <h1>和 {displayName(agent)} 开始对话</h1>
+              <h1>{agent.topic?.trim() || "开始对话"}</h1>
               <p>
                 {agent.plugin}
                 {agent.model ? `/${agent.model}` : ""} · <code>{agent.cwd}</code>
@@ -1385,8 +1310,8 @@ const Turn = memo(function Turn({ turn, agent, agents, tree }: { turn: Transcrip
       {turn.items.length > 0 && (
         <div className="author">
           {showAvatars && <Avatar agent={agent} size={22} />}
-          <span className="who">{displayName(agent)}</span>
-          <span className="what">{agentTitle(agent)}</span>
+          <span className="who">{sessionNumber(agent.name, agent.name_source) || "助手"}</span>
+          <span className="what">{agent.model ? prettyModel(agent.model) : vendorName(agent.plugin)}</span>
         </div>
       )}
       <TurnEnded.Provider value={!!turn.completed_at}>

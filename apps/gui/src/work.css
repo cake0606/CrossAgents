@@ -219,23 +219,12 @@
 
 /* ---- A work group's row in the sidebar ------------------------------------------------- */
 
-/* A project's work groups hang under its sessions, on the same guide line, so folding the
-   project folds them too and they still read as one level below its name. */
-.flat-sidebar .group:not(.needs-you-group):not(.archived-group) > .project-works {
-  position: relative;
-  margin-left: 10px;
+/* A project's work groups share the same container and guide as its sessions. */
+.flat-sidebar .project-body > .project-works {
   margin-top: 4px;
   padding-top: 2px;
 }
-.flat-sidebar .group:not(.needs-you-group):not(.archived-group) > .project-works::before {
-  content: "";
-  position: absolute;
-  left: -1px;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: var(--border);
-}
+.flat-sidebar .other-works > .project-works { margin-inline-start: 10px; }
 .project-works-head {
   display: flex;
   align-items: center;

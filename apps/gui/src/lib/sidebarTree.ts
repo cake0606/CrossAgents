@@ -1,5 +1,6 @@
 import type { Agent } from "@bindings/Agent";
 import type { RunDetail } from "@bindings/RunDetail";
+import { sessionNumber } from "./agentName.ts";
 import { homeOf, isChat, lastWork, projectMembers, standaloneSessions, wsKey, wsName, type ProjectMember } from "./projectView.ts";
 
 /** A sidebar row: the member, and when the work its summary names last moved. */
@@ -92,7 +93,10 @@ export function searchGroups(groups: readonly SidebarGroup[], query: string): Si
   return groups
     .map((g) => ({
       ...g,
-      members: g.members.filter((m) => [m.agent.name, m.agent.topic, m.summary].some((s) => s?.toLocaleLowerCase().includes(q))),
+      members: g.members.filter(({ agent, summary }) =>
+        [sessionNumber(agent.name, agent.name_source), agent.model, agent.name, agent.topic, summary]
+          .some((s) => s?.toLocaleLowerCase().includes(q)),
+      ),
     }))
     .filter((g) => g.members.length);
 }

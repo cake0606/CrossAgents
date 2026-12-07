@@ -8,6 +8,7 @@ import { HeldFiles, useHeld } from "../attach";
 import { sendMessage } from "../outbox";
 import { navigate } from "../App";
 import { Avatar, BrandMark, ErrorBox, Field, Icon, VendorMark, agentLine, agentTitle, displayName, hueOf, relationText, sessionLabel, useAgents } from "../components";
+import { sessionNumber } from "../lib/agentName";
 import { useHubData } from "../hub";
 import { CENTRE_MACHINE } from "../lib/sidebarTree";
 import { agentMachineKey, normalizeNodeOs, selectNode, useNodePlugins, useNodes, useSelectedNode } from "../nodes";
@@ -408,7 +409,7 @@ export function HomeView({
    *
    * `reuse` is false for the lead: 新会话 says a new one, so handing back an agent that
    * already exists — with everything it has said before — is the opposite of what was asked.
-   * To carry a conversation on, pick that session by name under 已有会话. Workers are reused:
+   * To carry a conversation on, pick it under 已有会话. Workers are reused:
    * one is a template each task clones, not a conversation anyone reads.
    */
   async function agentFor(role: "planner" | "worker", choice: Choice, dir: string, effort?: string, reuse = true, permission?: PermissionChoice): Promise<Agent> {
@@ -842,6 +843,8 @@ export function HomeView({
   const importList = importable.data ?? [];
   const IMPORT_CAP = 5;
   const shownImports = importShowAll ? importList : importList.slice(0, IMPORT_CAP);
+  const chatLabel = (agent: Agent) =>
+    [sessionNumber(agent.name, agent.name_source), agent.topic?.trim() || t("session.untitled")].filter(Boolean).join(" · ");
   const sessionItems: MenuItem[] = [
     {
       kind: "item",
@@ -866,7 +869,7 @@ export function HomeView({
       return {
         kind: "item",
         key: `s/${s.agent.id}`,
-        label: displayName(s.agent),
+        label: chatLabel(s.agent),
         sub: parts.join(" · "),
         searchText: [s.agent.topic, s.agent.cwd, s.agent.model, s.agent.plugin].filter(Boolean).join(" "),
         subDir: "ltr",
@@ -1129,7 +1132,7 @@ export function HomeView({
                     chosenImport
                       ? `${shortImportTitle(chosenImport.title, chosenImport.session_id)} · ${t("session.importTag")}`
                       : chosenSession
-                        ? `${displayName(chosenSession.agent)}${sessionUse?.restore ? ` · ${t("session.willRestore")}` : ""}`
+                        ? `${chatLabel(chosenSession.agent)}${sessionUse?.restore ? ` · ${t("session.willRestore")}` : ""}`
                         : t("home.newSession")
                   }
                   title={t("home.session")}

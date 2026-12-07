@@ -34,7 +34,7 @@ const zhCN = {
   "sidebar.working": "执行中",
   "sidebar.stopped": "已停止",
   "sidebar.idle": "空闲",
-  "sidebar.noActivity": "暂无活动",
+  "session.untitled": "未命名会话",
   "common.clear": "清除",
   "common.more": "更多 ({n})",
   "common.less": "收起",
@@ -54,7 +54,7 @@ const zhCN = {
   "outcome.cancelled": "已取消",
 
   "sidebar.search": "搜索",
-  "sidebar.searchLabel": "搜索成员名字、话题和当前任务",
+  "sidebar.searchLabel": "搜索会话编号、模型、标题和当前任务",
   "sidebar.new": "新建",
   "sidebar.newIn": "在 {name} 里新建",
   "sidebar.pinned": "置顶",

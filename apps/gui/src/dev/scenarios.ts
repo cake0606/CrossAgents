@@ -157,33 +157,34 @@ export const SCENARIOS: Scenario[] = [
       const now = new Date().toISOString();
       const winAgent = {
         ...agent({
-          name: "Zara",
+          name: "CA-Alkahest-4",
           plugin: "claude",
           model: "claude-sonnet-4-6",
           role: "worker",
           cwd: REPO,
           home: REPO,
-          topic: "修复 Agy 额度与输入法防误发",
+          topic: "修复 Agy 额度与输入法防误发，并验证跨设备会话在很窄的侧栏中仍然能读到标题",
           status: "idle",
           createdMinutesAgo: 18,
         }),
+        name_source: "generated" as const,
       };
       const winChat = {
         ...agent({
-          name: "Iris",
+          name: "CH-Iris-1",
           plugin: "claude",
           model: "claude-sonnet-4-6",
           role: "worker",
           cwd: "C:/Users/link/.crossagents/chats/iris",
           home: "C:/Users/link/.crossagents/chats/iris",
-          topic: "聊聊多节点转发架构",
           status: "idle",
           createdMinutesAgo: 45,
         }),
+        name_source: "generated" as const,
       };
       const macCodex = {
         ...agent({
-          name: "Atlas",
+          name: "IA-Atlas-2",
           plugin: "codex",
           model: "gpt-5.3-codex",
           role: "worker",
@@ -193,6 +194,7 @@ export const SCENARIOS: Scenario[] = [
           status: "running",
           createdMinutesAgo: 6,
         }),
+        name_source: "generated" as const,
         node: "node-mac-1",
       };
       const macChat = {

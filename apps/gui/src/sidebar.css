@@ -1,9 +1,42 @@
 /* Sidebar polish (Sidebar.tsx). styles.css loads after this file, so each rule here is scoped one
    step deeper than the rule it overrides. */
 
-/* A member row short of room: the name keeps its room first; the time, the output speed and the
-   other trailing facts give way (the row's tooltip still says all of them). */
-.sidebar .member-top .member-name { flex-shrink: 0; max-width: 62%; }
+/* The guide at each level follows the centre of its parent's fold button. */
+.flat-sidebar {
+  --project-indent: 34px;
+  --session-indent: 16px;
+  --tree-guide: color-mix(in srgb, var(--border) 78%, var(--muted));
+}
+.flat-sidebar .machine-head { padding-inline-start: 0; }
+.flat-sidebar .machine-body { --tree-indent: var(--project-indent); }
+.flat-sidebar .project-body { --tree-indent: var(--session-indent); }
+.flat-sidebar :is(.machine-body, .project-body) {
+  min-width: 0;
+  box-sizing: border-box;
+  margin-inline-start: 10px;
+  padding-inline-start: calc(var(--tree-indent) - 11px);
+  border-inline-start: 1px solid var(--tree-guide);
+}
+.flat-sidebar .machine-body { padding-block: 2px 4px; }
+.flat-sidebar .machine-body > .group { margin-block-start: 6px; }
+.flat-sidebar .machine-body > .group:first-child { margin-block-start: 0; }
+.flat-sidebar .project-body > .nav-row.active::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: calc(10px - var(--session-indent));
+  inset-block: 0;
+  width: 2px;
+  background: var(--accent);
+}
+.flat-sidebar .session-label { color: inherit; }
+.flat-sidebar .session-number {
+  flex: none; color: var(--muted); font-size: 11px; font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.app.sidebar-tight .flat-sidebar .member-time:not(.attention) { display: none; }
+/* Indent relative to the device icon, but leave another character for the title at 200px. */
+.app.sidebar-tight .flat-sidebar { --project-indent: 29px; --session-indent: 14px; }
+/* Keep the number and mark visible; the time and output speed can give up space. */
 .sidebar .member-top .member-time { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sidebar .member-top .member-elapsed { flex-shrink: 1; }
 /* The speed goes before the time does: one line drawn right to left, time first, and what does
@@ -82,11 +115,6 @@
 .rail-tools-pop { position: fixed; left: 52px; bottom: 48px; z-index: 120; min-width: 156px; }
 .sidebar .sidebar-unread-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin: 10px 8px 0; font-size: 11px; color: var(--muted); }
 .sidebar .sidebar-unread-bar .link { font-size: 11px; padding: 0; }
-.sidebar .member-branch {
-  font-family: var(--font-mono); font-size: 10px; color: var(--muted); background: var(--surface-sunk);
-  border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; line-height: 15px;
-  max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0;
-}
 .sidebar .rename-row { display: flex; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--border); }
 .sidebar .rename-row input { flex: 1; min-width: 0; padding: 4px 8px; font-size: 12.5px; border-radius: 6px; border: 1px solid var(--focus); background: var(--surface); color: var(--text); }
 

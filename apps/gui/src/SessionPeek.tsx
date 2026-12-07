@@ -8,6 +8,7 @@ import type { Task } from "@bindings/Task";
 import type { TranscriptItem } from "@bindings/TranscriptItem";
 import { Avatar, ModelMark, ago } from "./components";
 import { vendorLabel } from "./lib/models";
+import { sessionNumber } from "./lib/agentName";
 import { t } from "./lib/i18n";
 import type { SessionWork } from "./lib/projectView";
 import { checksPassed, progress, taskState } from "./lib/taskState";
@@ -36,6 +37,7 @@ export function TaskSegments({ tasks }: { tasks: readonly Task[] }) {
 export type PeekFacts = {
   agent: Agent;
   status: string;
+  title: string;
   summary: string;
   waiting: readonly TodoItem[];
   error?: string;
@@ -44,7 +46,7 @@ export type PeekFacts = {
 };
 
 export function SessionPeek({ anchor, facts }: { anchor: DOMRect; facts: PeekFacts }) {
-  const { agent, status, summary, waiting, error, turn, work } = facts;
+  const { agent, status, title, summary, waiting, error, turn, work } = facts;
   const card = useRef<HTMLDivElement>(null);
   const [top, setTop] = useState(anchor.top);
   const left = anchor.right + GAP;
@@ -52,7 +54,7 @@ export function SessionPeek({ anchor, facts }: { anchor: DOMRect; facts: PeekFac
   useLayoutEffect(() => {
     const height = card.current?.offsetHeight ?? 0;
     setTop(Math.max(GAP, Math.min(anchor.top - 6, window.innerHeight - height - GAP)));
-  }, [anchor.top, summary, waiting.length, turn?.items.length]);
+  }, [anchor.top, title, summary, waiting.length, turn?.items.length]);
   if (width < MIN_WIDTH) return null;
   const steps = (turn?.items ?? []).filter((item) => item.type === "tool_call").slice(-PEEK_STEPS);
   const task = work.task?.task;
@@ -62,8 +64,7 @@ export function SessionPeek({ anchor, facts }: { anchor: DOMRect; facts: PeekFac
         <Avatar agent={agent} size={32} />
         <div className="peek-who">
           <div className="peek-name">
-            <strong>{agent.name}</strong>
-            {agent.profile.title && <span>{agent.profile.title}</span>}
+            <strong>{[sessionNumber(agent.name, agent.name_source), title].filter(Boolean).join(" · ")}</strong>
           </div>
           <div className="peek-model">
             <ModelMark plugin={agent.plugin} model={agent.model} size={12} />
@@ -72,7 +73,7 @@ export function SessionPeek({ anchor, facts }: { anchor: DOMRect; facts: PeekFac
         </div>
         <span className="peek-status">{status}</span>
       </div>
-      {summary && <p className="peek-summary">{summary}</p>}
+      {summary && summary !== title && <p className="peek-summary">{summary}</p>}
       {waiting.slice(0, 2).map((item) => (
         <p key={item.kind + item.id} className="peek-line attention">
           <span>{item.summary}</span>

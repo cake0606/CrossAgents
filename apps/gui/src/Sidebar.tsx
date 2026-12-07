@@ -1,4 +1,4 @@
-// Flat project/member navigation. Domain grouping and human work live in pure views.
+// Machine → project → session navigation. Domain grouping and human work live in pure views.
 import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type DragEvent as ReactDragEvent, type FocusEvent as ReactFocusEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import type { Agent } from "@bindings/Agent";
 import type { HubInfo } from "@bindings/HubInfo";
@@ -13,8 +13,9 @@ import { agentHasRunningJobs, useAgentRunningJobs, useRunningJobs } from "./jobs
 import { api, errorText } from "./api";
 import type { DevHub } from "./bridge";
 import { buildTag, compareBuilds } from "./lib/build";
+import { sessionNumber } from "./lib/agentName";
 import { useUpdateState } from "./lib/updates";
-import { Avatar, BrandMark, Icon, ModelMark, VendorMark, ago, displayName, isAgent, relationText, sessionHref, sessionLabel } from "./components";
+import { Avatar, BrandMark, Icon, ModelMark, VendorMark, ago, displayName, isAgent, relationText, sessionHref } from "./components";
 import { useConnectionStatus, onHubEvent, useHubData } from "./hub";
 import { ChatAvatar } from "./ChatAvatar";
 import { useChatProfile } from "./lib/chatProfile";
@@ -44,7 +45,7 @@ import { useConnectionState } from "./lib/useConnection";
 import { OsIcon } from "./osIcon";
 import "./sidebar.css";
 import { CHATS, selectWorkspace, useWorkspaces, wsHref, wsKey } from "./workspace";
-import { encodeSessionDrag, ScopedNameLabel } from "./sessionRef";
+import { encodeSessionDrag } from "./sessionRef";
 
 const Confirmed = createContext(true);
 const Needs = createContext<readonly TodoItem[]>([]);
@@ -154,7 +155,7 @@ export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: ()
         {liveAgents.map(({ agent, running, waiting, err }) => {
           const active = route[0] === "s" && isAgent(agent, route[1]);
           const dotClass = err ? "danger" : waiting ? "warn" : running ? "live" : "";
-          const hint = `${sessionLabel(agent)} · ${err ? "出错" : waiting ? "等你处理" : running ? "运行中" : "有新回复"}`;
+          const hint = `${sessionHeading(agent)} · ${err ? "出错" : waiting ? "等你处理" : running ? "运行中" : "有新回复"}`;
           return (
             <a key={agent.id} className={`rail-btn ${active ? "active" : ""}`} href={sessionHref(agent)} title={hint} aria-label={hint}>
               <Avatar agent={agent} size={22} />
@@ -265,7 +266,8 @@ function useArchiveNote() {
   return { note, archive, undo, close: () => show(null) };
 }
 const sessionKey = (a: Agent) => "s:" + a.id;
-const labelOf = (a: Agent) => sessionLabel(a);
+const sessionHeading = (agent: Agent, title = agent.topic?.trim() || t("session.untitled")) =>
+  [sessionNumber(agent.name, agent.name_source), agent.model || vendorLabel(agent.plugin), title].filter(Boolean).join(" · ");
 /** How many of a project's work groups show before 「更多」 reveals the rest. */
 const WORKS_PER_PROJECT = 3;
 /** The fold of the work groups no project claims. */
@@ -625,13 +627,12 @@ export function Sidebar({ route }: { route: string[] }) {
     e.stopPropagation();
     setCtxMenu({ agent, x: Math.min(e.clientX, window.innerWidth - 200), y: Math.min(e.clientY, window.innerHeight - 220) });
   };
-  const row = (member: SidebarMember, groupKey?: string, groupIds?: string[], nodeOffline?: boolean, inProjectGroup = false) => (
+  const row = (member: SidebarMember, groupKey?: string, groupIds?: string[], nodeOffline?: boolean) => (
     <SessionRow
       key={member.agent.id}
       member={member}
       active={isSession(member.agent)}
       nodeOffline={nodeOffline}
-      inProjectGroup={inProjectGroup}
       dragKey={groupKey ? { group: groupKey, id: member.agent.id } : undefined}
       onReorder={groupKey && groupIds ? (fromId, toId, after) => reorderInGroup(groupKey, groupIds, fromId, toId, after) : undefined}
       onMenu={openRowMenu(member.agent)}
@@ -779,7 +780,7 @@ export function Sidebar({ route }: { route: string[] }) {
               </div>
             )}
             {!searching && (pinnedMembers.length > 0 || pinnedRuns.length > 0) && (
-              <section className="group">
+              <section className="group pinned-group">
                 <div className="group-head static">
                   <span className="group-name">{t("sidebar.pinned")}</span>
                 </div>
@@ -836,7 +837,7 @@ export function Sidebar({ route }: { route: string[] }) {
                           keep={(m) => isSession(m.agent) || m.agent.status === "running" || m.agent.status === "error" || !!unread[m.agent.id] || todos.some((item) => item.agent === m.agent.id)}
                           searching={searching}
                         >
-                          {(m) => row(m, foldKey, sessionMembers.map((x) => x.agent.id), nodeOffline, g.key !== CHATS)}
+                          {(m) => row(m, foldKey, sessionMembers.map((x) => x.agent.id), nodeOffline)}
                         </Capped>
                         {!searching && isCentre && <WorkList works={groupWorks} runs={runs} agents={everyone} route={route} />}
                       </Group>
@@ -859,6 +860,8 @@ export function Sidebar({ route }: { route: string[] }) {
                   </span>
                 </div>
                 {contentHits.map((hit, idx) => {
+                  const agent = everyone.find((a) => a.id === hit.agent_id);
+                  const title = hit.topic?.trim() || agent?.topic?.trim() || t("session.untitled");
                   const href = hit.message_id
                     ? `#/s/${encodeURIComponent(hit.agent_id)}/m/${encodeURIComponent(hit.message_id)}`
                     : `#/s/${encodeURIComponent(hit.agent_id)}`;
@@ -868,10 +871,12 @@ export function Sidebar({ route }: { route: string[] }) {
                       key={`${hit.agent_id}-${hit.seq}-${idx}`}
                       href={href}
                       className="sidebar-hit-row"
-                      title={`${hit.agent_name} · ${hit.cwd}`}
+                      title={`${agent ? sessionHeading(agent, title) : title} · ${hit.cwd}`}
                     >
                       <div className="sidebar-hit-top">
-                        <span className="sidebar-hit-name">{hit.agent_name}</span>
+                        <span className="member-top">
+                          {agent ? <SessionLabel agent={agent} title={title} /> : <span className="sidebar-hit-name">{title}</span>}
+                        </span>
                         <span className={`sidebar-hit-role ${hit.role}`}>{roleTag}</span>
                         {hit.archived && <span className="sidebar-hit-role archived">归档</span>}
                         <span className="spacer" />
@@ -898,7 +903,7 @@ export function Sidebar({ route }: { route: string[] }) {
                 value={renameTarget.value}
                 onChange={(e) => setRenameTarget({ ...renameTarget, value: e.target.value })}
                 onKeyDown={(e) => e.key === "Escape" && setRenameTarget(null)}
-                placeholder={`给 ${displayName(renameTarget.agent)} 起个标题…`}
+                placeholder="输入会话标题…"
                 autoFocus
               />
               <button type="submit" className="primary small">
@@ -1149,7 +1154,7 @@ function Group({
   // Folded, the faces say who is inside: whoever wants attention first.
   const faces = [...waiting, ...busy, ...group.members].filter((m, i, all) => all.indexOf(m) === i).slice(0, 3);
   return (
-    <section className="group">
+    <section className="group project-group">
       <div className={"group-head project-head " + (active ? "active" : "")}>
         <button
           className="icon-btn"
@@ -1216,7 +1221,7 @@ function Group({
           </a>
         </span>
       </div>
-      {!closed && children}
+      {!closed && <div className="project-body">{children}</div>}
     </section>
   );
 }
@@ -1256,7 +1261,6 @@ function SessionRow({
   member,
   active,
   nodeOffline,
-  inProjectGroup = false,
   dragKey,
   onReorder,
   onMenu,
@@ -1264,7 +1268,6 @@ function SessionRow({
   member: SidebarMember;
   active: boolean;
   nodeOffline?: boolean;
-  inProjectGroup?: boolean;
   dragKey?: { group: string; id: string };
   onReorder?: (fromId: string, toId: string, after: boolean) => void;
   onMenu?: (e: ReactMouseEvent) => void;
@@ -1305,9 +1308,9 @@ function SessionRow({
                     : t("sidebar.idle");
   const turn = useRowLive(agent);
   const summary = summaryText(member.summary) || summaryText(agent.topic);
+  const title = agent.topic?.trim() || summary || t("session.untitled");
   const fresh = unread?.kind === "done";
   const failed = unread?.kind === "error";
-  const flagged = !uncertain && (needs > 0 || error || fresh || failed);
   // Nothing to do here: the row stays quiet, the tooltip still says which state it is.
   const quiet = !uncertain && !needs && !error && !running;
   // Only news earns a second line: the rest is one small row, so what is alive stands out by size.
@@ -1328,8 +1331,9 @@ function SessionRow({
   const runs = useContext(Runs);
   const work = useMemo(() => sessionWork(agent.id, runs), [agent.id, runs]);
   const plan = work.lead?.tasks ?? [];
-  // Where the run it leads works: one small glyph, since the name has to stay readable here.
+  // Where the run it leads works: one small glyph, since the title has to stay readable here.
   const mode = work.lead ? modeWords(work.lead.run) : undefined;
+  const branch = (agent.config as Record<string, unknown> | null)?.worktree_branch;
   // A turn that just ended lights its row once: finishing is worth noticing, not worth keeping.
   const wasRunning = useRef(running);
   const [justDone, setJustDone] = useState(false);
@@ -1344,6 +1348,7 @@ function SessionRow({
   const peek: PeekFacts = {
     agent,
     status: uncertain ? status : fresh || failed ? status + " · " + t("sidebar.unread") : status,
+    title,
     summary,
     waiting: uncertain ? [] : waitingOn,
     error: !uncertain && error ? lastError(agent.id) : undefined,
@@ -1359,15 +1364,14 @@ function SessionRow({
       flash={justDone}
       peek={peek}
       title={
-        sessionLabel(agent) +
+        sessionHeading(agent, title) +
         " · " +
         status +
         (relationText(agent) ? " · " + relationText(agent) : "") +
         (fresh || failed ? " · " + t("sidebar.unread") : "") +
-        (agent.model ? " · " + agent.model : "") +
         (mode ? " · " + mode.label : "") +
-        "\n" +
-        (summary || t("sidebar.noActivity")) +
+        (typeof branch === "string" ? "\nWorktree 分支：" + branch : "") +
+        (summary && summary !== title ? "\n" + summary : "") +
         (mode ? "\n" + mode.title : "") +
         "\n" +
         t("sidebar.besideHint")
@@ -1390,17 +1394,8 @@ function SessionRow({
       }
       label={
         <span className="member-top">
-          <span className={"member-name " + (flagged ? "strong" : "")}>
-            <ScopedNameLabel name={sessionLabel(agent)} compact={inProjectGroup} />
-          </span>
-          <ModelMark plugin={agent.plugin} model={agent.model} />
-          {typeof (agent.config as Record<string, unknown> | null)?.worktree_branch === "string" && (
-            <span className="member-branch" title={`Worktree 分支：${String((agent.config as Record<string, unknown>).worktree_branch)}`}>
-              {String((agent.config as Record<string, unknown>).worktree_branch).replace(/^ca\//, "")}
-            </span>
-          )}
+          <SessionLabel agent={agent} title={title} />
           {work.lead && <RunModeMark run={work.lead.run} className="row-mode" />}
-          {compact ? <span className="member-inline" data-crawl="">{summary}</span> : <span className="member-gap" />}
           {plan.length > 0 && !running && !(!uncertain && needs > 0) && <span className="member-count">{plan.filter((task) => task.status === "merged").length}/{plan.length}</span>}
           {quiet && !plan.length && member.lastAt && <span className="member-time" title={ago(member.lastAt)}>{shortSince(member.lastAt, Date.now())}</span>}
           {!uncertain && needs > 0 && <time className="member-time attention" title={ago(waitingOn[0].since)}>{[actionWord(waitingOn[0].action), shortSince(waitingOn[0].since, Date.now())].filter(Boolean).join(" · ")}</time>}
@@ -1411,7 +1406,7 @@ function SessionRow({
       }
       live={
         <>
-          {!compact && (
+          {!compact && line !== title && (
             <span className={"member-summary " + tone + (step ? " step" : "") + (running ? " running" : "")}>
               {running && <span className="step-mark">⎿</span>}
               <span className="member-summary-text" data-crawl="">{line}</span>
@@ -1421,6 +1416,17 @@ function SessionRow({
         </>
       }
     />
+  );
+}
+
+function SessionLabel({ agent, title }: { agent: Agent; title: string }) {
+  const number = sessionNumber(agent.name, agent.name_source);
+  return (
+    <>
+      {number && <span className="session-number">{number}</span>}
+      <ModelMark plugin={agent.plugin} model={agent.model} />
+      <span className="member-inline session-label" data-crawl="">{title}</span>
+    </>
   );
 }
 
@@ -1449,11 +1455,13 @@ function Archived({ agents, isSession }: { agents: Agent[]; isSession: (a: Agent
               e.dataTransfer.setData("text/plain", a.name);
             }}
           >
-            <a className="row-link" href={sessionHref(a)} title={`${labelOf(a)} · ${displayName(a)}（可拖入输入框引用）`}>
+            <a className="row-link" href={sessionHref(a)} title={`${sessionHeading(a)}（可拖入输入框引用）`}>
               <span className="row-lead">
                 <Avatar agent={a} size={16} />
               </span>
-              <span className="row-label">{labelOf(a)}</span>
+              <span className="row-main">
+                <span className="member-top"><SessionLabel agent={a} title={a.topic?.trim() || t("session.untitled")} /></span>
+              </span>
             </a>
             <span className="row-actions">
               <button

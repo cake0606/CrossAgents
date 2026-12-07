@@ -814,7 +814,6 @@ a.button.primary:hover { background: var(--accent-hover); }
 .settings-session-context .vendor { min-width: 0; max-width: 100%; }
 .settings-session-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-inline-start: auto; }
 .settings-session[data-unusable] .settings-session-link { color: var(--muted); }
-.member-name { font-weight: 600; font-size: 15px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip.relation { max-width: 100%; min-width: 0; gap: 5px; }
 .chip.relation .relation-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .chip.strength { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1860,13 +1859,9 @@ button.account-who { display: inline-flex; align-items: center; gap: 4px; }
 .topbar { padding: 0 16px; }
 .topbar .who-block { min-width: 0; }
 .topbar .title, .topbar .who-sub { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* A name that has to give room to the status and buttons ends in an ellipsis, not under them. */
-.topbar .who-block .name-button { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.topbar .who-block .name-auto { display: inline-block; margin-left: 6px; }
 .topbar > * { flex-shrink: 0; }
 .topbar > .who-block, .topbar > .spacer, .topbar > h1, .topbar > .title { flex-shrink: 1; min-width: 0; }
-/* The name is how you know whose conversation this is: it keeps room for a short name, and only
-   a long one is cut. Everything else in the topbar gives way first. */
+/* Keep some room for the conversation title when controls crowd the topbar. */
 .topbar > .who-block { min-width: 60px; }
 /* A topbar short of room folds the secondary buttons to their icons (title and aria-label still
    say what they are) and the meter to its percentage, before the name loses its room. */
@@ -1931,13 +1926,6 @@ html, body { overscroll-behavior: none; }
 .switch-note::before, .switch-note::after { content: ""; flex: 1; max-width: 120px; height: 1px; background: var(--border); }
 .switch-note .icon { color: var(--accent); }
 .switch-at { color: var(--muted); opacity: 0.8; }
-
-/* The agent's name in a conversation header: a button that turns into a field to rename it. */
-.name-button { border: none; background: none; padding: 0; font: inherit; font-weight: 600; font-size: 15px; color: var(--text); display: inline-flex; align-items: baseline; gap: 6px; cursor: text; text-align: left; }
-.name-button:hover:not(:disabled) { background: none; text-decoration: underline dotted; text-underline-offset: 3px; }
-.name-auto { font-size: 10.5px; font-weight: 500; color: var(--muted); border: 1px dashed var(--border-strong); border-radius: 4px; padding: 0 4px; }
-.name-edit { font: inherit; font-weight: 600; font-size: 14px; padding: 1px 6px; width: 14em; }
-.name-edit.bad { border-color: var(--danger); }
 
 /* OneLine (components.tsx): a result as one line — status icon, what it was, a one-line gist;
    the icon (or the line) opens the whole thing under it. No card: the coloured icon carries the
@@ -2172,9 +2160,7 @@ button.oneline-main:hover:not(:disabled) { background: var(--hover); }
 .flat-sidebar .more { padding-left: 6px; }
 .flat-sidebar .project-head { padding-left: 0; gap: 2px; }
 .flat-sidebar .project-name { flex: 1; display: block; color: var(--text); font-size: 13px; font-weight: 600; }
-/* A project's sessions hang under it on a guide line, so the two levels read apart. */
-.flat-sidebar .group:not(.needs-you-group):not(.archived-group) > :is(.nav-row, .more) { margin-left: 10px; }
-.flat-sidebar .group:not(.needs-you-group):not(.archived-group) > .nav-row::before { content: ""; position: absolute; left: -1px; top: 0; bottom: 0; width: 1px; background: var(--border); }
+.flat-sidebar .pinned-group > .nav-row { margin-left: 10px; }
 .flat-sidebar .nav-row.dim .avatar { opacity: 0.6; }
 .flat-sidebar .nav-row.dim .model-mark { opacity: 0.7; }
 .flat-sidebar .nav-row.dim .member-summary { color: var(--muted); }
@@ -2187,9 +2173,6 @@ button.oneline-main:hover:not(:disabled) { background: var(--hover); }
 .flat-sidebar .row-lead { align-self: flex-start; margin-top: 1px; margin-right: 4px; }
 .flat-sidebar .row-label { overflow: hidden; }
 .member-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
-.flat-sidebar .member-name { font-size: 13.5px; font-weight: 500; }
-.member-name { flex: 0 1 auto; min-width: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.member-gap { flex: 1; }
 .member-time { flex: none; font-size: 11px; color: var(--muted); white-space: nowrap; }
 .model-mark { display: inline-grid; place-items: center; flex: none; }
 .brand-mono { display: inline-block; flex-shrink: 0; background: var(--text); mask-size: contain; mask-repeat: no-repeat; mask-position: center; -webkit-mask-size: contain; -webkit-mask-repeat: no-repeat; -webkit-mask-position: center; }
@@ -2209,14 +2192,11 @@ button.oneline-main:hover:not(:disabled) { background: var(--hover); }
 /* Rows by how alive they are (Sidebar SessionRow): a face and two lines, or one small line. */
 .flat-sidebar .row-link { padding-block: 2px; line-height: 18px; }
 .flat-sidebar .row-lead { width: 24px; margin-top: 2px; margin-right: 5px; }
-.flat-sidebar .member-name { font-size: 13px; }
 .flat-sidebar .member-summary { font-size: 11.5px; line-height: 15px; }
 .flat-sidebar .nav-row.compact .row-lead { align-self: center; margin-top: 0; }
 .flat-sidebar .nav-row.compact .row-link { padding-block: 3px; }
 .flat-sidebar .nav-row.dim .avatar { opacity: 0.55; filter: grayscale(0.7); }
 .flat-sidebar .nav-row.dim:hover .avatar, .flat-sidebar .nav-row.dim.active .avatar { opacity: 1; filter: none; }
-.flat-sidebar .nav-row.compact .member-name { font-weight: 400; flex-shrink: 0; max-width: 55%; }
-.flat-sidebar .member-name.strong { font-weight: 650; }
 .member-inline { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
 .member-summary.attention { color: var(--warn-text); }
 .member-summary.danger { color: var(--danger); }
@@ -2271,8 +2251,7 @@ button.oneline-main:hover:not(:disabled) { background: var(--hover); }
 .peek-head { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .peek-who { flex: 1; min-width: 0; }
 .peek-name { display: flex; align-items: baseline; gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; }
-.peek-name strong { color: var(--text); font-size: 13.5px; font-weight: 600; }
-.peek-name span { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; }
+.peek-name strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text); font-size: 13.5px; font-weight: 600; }
 .peek-model { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .peek-status { flex: none; align-self: flex-start; color: var(--muted); font-size: 11px; }
 .peek-summary { color: var(--text); display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
@@ -2294,8 +2273,6 @@ button.oneline-main:hover:not(:disabled) { background: var(--hover); }
 .archive-note-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .archive-note .link { flex: none; font-size: 12px; }
 .archive-note.failed .archive-note-text { color: var(--danger); }
-/* The active row marks its place on the guide line. */
-.flat-sidebar .group:not(.needs-you-group):not(.archived-group) > .nav-row.active::before { width: 2px; left: -1.5px; background: var(--accent); }
 /* A project's head: folder until the pointer asks for the fold, counts until it asks for actions. */
 .flat-sidebar .project-head { position: relative; }
 .project-fold { display: none; }
@@ -2528,8 +2505,7 @@ button.oneline-main:hover:not(:disabled) { background: var(--hover); }
 .machine-head:hover .machine-add, .machine-head:focus-within .machine-add { opacity: 1; pointer-events: auto; }
 .machine-head:has(.machine-add):hover .machine-name .dot,
 .machine-head:has(.machine-add):focus-within .machine-name .dot { visibility: hidden; }
-.machine-body { min-width: 0; padding-left: 10px; box-sizing: border-box; }
-.project-head button.group-name.project-name { text-align: left; justify-content: flex-start; padding: 0; background: none; border: 0; font-weight: inherit; }
+.project-head button.group-name.project-name { text-align: left; justify-content: flex-start; padding: 0; background: none; border: 0; }
 .machine-empty { margin: 2px 6px 6px; font-size: 11.5px; color: var(--muted); }
 .chip.node-chip { display: inline-flex; align-items: center; gap: 5px; text-decoration: none; color: var(--text-2); }
 .chip.node-chip:hover { color: var(--text); border-color: var(--border-strong); }
@@ -3207,17 +3183,19 @@ button.oneline-main:hover:not(:disabled) { background: var(--hover); }
 .scoped-seq { font-family: var(--font-mono); font-size: 0.84em; color: var(--muted); font-weight: 500; }
 .scoped-name.compact .scoped-seq { margin-left: 3px; opacity: 0.78; }
 
-.name-row { display: inline-flex; align-items: center; gap: 2px; min-width: 0; }
-.name-reroll { width: 22px; height: 22px; padding: 0; font-size: 12px; opacity: 0.55; transition: opacity 0.12s; }
-.name-reroll:hover { opacity: 1; }
-.who-sub-btn {
+.session-title-btn {
   border: none; background: transparent; padding: 0; margin: 0; text-align: left;
+  color: var(--text); font-size: 14px; font-weight: 600;
   cursor: pointer; border-radius: 4px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.who-sub-btn:hover { color: var(--text); text-decoration: underline dotted var(--border-strong); }
+.session-title-btn:hover:not(:disabled) { background: transparent; text-decoration: underline dotted var(--border-strong); }
+.session-meta { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; color: var(--muted); }
+.session-meta .session-id { flex: none; font-variant-numeric: tabular-nums; }
+.session-meta .vendor { min-width: 0; }
+.session-meta .model { overflow: hidden; text-overflow: ellipsis; }
 .topic-edit {
   font-size: 12px; padding: 1px 6px; border: 1px solid var(--accent); border-radius: 5px;
-  background: var(--surface); color: var(--text); min-width: 180px; max-width: 340px; height: 22px;
+  background: var(--surface); color: var(--text); width: 22ch; min-width: 0; max-width: 100%; height: 22px;
 }
 
 /* Mention menu scroll cap when sessions + teammates + models are combined */
@@ -3629,7 +3607,7 @@ button.oneline-main:hover:not(:disabled) { background: var(--hover); }
 .classic-chat-body .pane { --pane-gutter: 8px; width: 100%; }
 .classic-chat-body .topbar { padding: 0 8px; gap: 4px; height: 40px; min-height: 40px; overflow: hidden; }
 .classic-chat-body .topbar > .who-block { min-width: 44px; }
-.classic-chat-body .topbar .hide-narrow, .classic-chat-body .topbar .name-reroll { display: none; }
+.classic-chat-body .topbar .hide-narrow { display: none; }
 .classic-chat-body .topbar .meter-btn { padding: 2px 4px; font-size: 11.5px; }
 .classic-chat-body .topbar button.ghost.small { padding: 3px 6px; }
 .classic-chat-body .topbar button.ghost.icon { padding: 3px; }

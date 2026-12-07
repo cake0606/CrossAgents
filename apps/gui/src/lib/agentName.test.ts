@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isBareGreeting, parseScopedName, semanticTopic, shortScopedLabel } from "./agentName.ts";
+import { isBareGreeting, parseScopedName, semanticTopic, sessionNumber, shortScopedLabel } from "./agentName.ts";
 
 test("parseScopedName splits CA-Nyx-12 and leaves legacy/custom names untouched", () => {
   assert.deepEqual(parseScopedName("CA-Nyx-12"), { code: "CA", word: "Nyx", seq: "12" });
@@ -15,6 +15,16 @@ test("shortScopedLabel omits redundant project prefix inside a project group", (
   assert.equal(shortScopedLabel("CA-Nyx-12", true), "Nyx #12");
   assert.equal(shortScopedLabel("CA-Nyx-12", false), "CA-Nyx-12");
   assert.equal(shortScopedLabel("Nova 4", true), "Nova 4");
+});
+
+test("sessionNumber shows the existing sequence, never a call sign or a guessed number", () => {
+  assert.equal(sessionNumber("WR-Alkahest-4", "generated"), "#4");
+  assert.equal(sessionNumber("笔记-Altair-12", "generated"), "#12");
+  assert.equal(sessionNumber("CA-Nyx-6", undefined), "#6");
+  assert.equal(sessionNumber("Nova 4", "generated"), "#4");
+  assert.equal(sessionNumber("Nova 4", "chosen"), "");
+  assert.equal(sessionNumber("Mimir", "generated"), "");
+  assert.equal(sessionNumber("w-fix-1", "generated"), "");
 });
 
 test("semanticTopic skips bare greetings and strips conversational fillers", () => {

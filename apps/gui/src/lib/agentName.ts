@@ -25,6 +25,14 @@ export function shortScopedLabel(name: string, inProjectGroup: boolean): string 
   return inProjectGroup ? `${parsed.word} #${parsed.seq}` : name;
 }
 
+/** Show an existing sequence without exposing the generated address or inventing an ordinal. */
+export function sessionNumber(name: string, source: string | undefined): string {
+  const scoped = parseScopedName(name);
+  if (scoped) return `#${scoped.seq}`;
+  const legacy = source === "generated" && /^[A-Za-z]+ (\d+)$/.exec(name.trim());
+  return legacy ? `#${legacy[1]}` : "";
+}
+
 const FILLER_PREFIXES = [
   "你看看你能不能",
   "你看看能不能",
