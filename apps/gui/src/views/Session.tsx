@@ -34,12 +34,12 @@ import { clock, range } from "../lib/time";
 import { InfoRail, RAIL_ROOM, SIDE_ROOM, useRail } from "../rail";
 import { ScrollThumb } from "../scrollthumb";
 import { TurnMap, type MapEntry } from "../turnmap";
-import { focusSession, isTermTab, openTool, toggleTools, useLayout } from "../panes";
+import { focusSession, openTool, toggleTools, useLayout } from "../panes";
 import { useToolCards } from "../extensions/defaults";
 import { cardFor } from "../extensions/toolcards";
 import { ToolCardView } from "../extensions/ui";
-import { shownTab } from "../lib/docks";
-import { terminalsAvailable, toggleTerminal, useTabShows } from "../terminal";
+import { openTerminalDock } from "../lib/terminals";
+import { terminalsAvailable, toggleTerminal, useTabShows, useTerminalScope } from "../terminal";
 import { useWidths } from "../lib/widths";
 import { useSidebar } from "../titlebar";
 import { planWaitsForPerson } from "../lib/policy";
@@ -1713,22 +1713,21 @@ const took = (ms: number) => (ms < 1000 ? `${ms}ms` : duration(ms));
 
 /** The docks' switches, in each conversation's header. */
 function ToolsToggle() {
-  const { state, peek } = useLayout();
-  const { right, bottom } = state.docks;
+  const { state, peek, floatTab } = useLayout();
   const { docked } = useSidebar();
   const float = useWidths(docked).float;
   const shows = useTabShows();
-  const bottomShows = !float && bottom.open && bottom.tabs.some(shows);
-  const below = shownTab({ ...bottom, tabs: bottom.tabs.filter(shows) });
+  const scope = useTerminalScope();
+  const rightOpen = state.docks.right.open || (float && peek);
+  const terminal = openTerminalDock(state.docks, shows, float, floatTab, rightOpen);
   return (
     <>
-      {/* Only what is folded. Open, a dock's own header has the button that folds it away: one place, like Codex. */}
-      {terminalsAvailable() && !bottomShows && (
-        <button className="ghost icon" onClick={() => toggleTerminal(below && isTermTab(below) ? below : null, bottomShows)} title={`终端（${shortcut(shortcutPlatform, "Ctrl+`", true)}）`} aria-label="终端">
+      {terminalsAvailable() && scope && (
+        <button className="ghost icon" onClick={() => toggleTerminal(terminal)} title={`终端（${shortcut(shortcutPlatform, "Ctrl+`", true)}）`} aria-label="终端" aria-pressed={!!terminal}>
           <Icon name="terminal" size={16} />
         </button>
       )}
-      {!(right.open || (float && peek)) && (
+      {!rightOpen && (
         <button className="ghost icon" onClick={toggleTools} title="工具列：改动、文件、任务、提交图" aria-label="工具列">
           <Icon name="panel" size={16} />
         </button>

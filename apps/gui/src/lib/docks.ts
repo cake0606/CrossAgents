@@ -13,6 +13,14 @@ export function shownTab<T extends string>(dock: Dock<T>): T | null {
   return dock.active !== null && dock.tabs.includes(dock.active) ? dock.active : (dock.tabs[0] ?? null);
 }
 
+/** The drawer combines both docks when narrow; on a wide screen each row keeps its own tab. */
+export function dockTabs<T extends string>(docks: Docks<T>, dock: DockId, visible: (tab: T) => boolean, floating = false, floatTab?: T | null): Dock<T> {
+  const current = floating
+    ? { tabs: [...docks.right.tabs, ...docks.bottom.tabs], active: floatTab ?? docks.right.active, open: true }
+    : docks[dock];
+  return { ...current, tabs: current.tabs.filter(visible) };
+}
+
 /** Moves `tab` to `index` of `to` (counted without the tab), from wherever it was; it shows there. */
 export function moveTab<T extends string>(docks: Docks<T>, tab: T, to: DockId, index?: number): Docks<T> {
   const from = dockOf(docks, tab);

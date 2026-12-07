@@ -40,10 +40,15 @@ struct HubFile {
 }
 
 fn hub_home() -> Result<PathBuf, String> {
+    let default_dir = if cfg!(feature = "personal-bundle") {
+        ".crossagents-personal"
+    } else {
+        ".crossagents"
+    };
     std::env::var_os("CROSSAGENTS_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".crossagents")))
+        .or_else(|| dirs::home_dir().map(|home| home.join(default_dir)))
         .ok_or_else(|| "Cannot determine the CrossAgents home directory".into())
 }
 

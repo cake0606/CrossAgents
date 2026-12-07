@@ -7,6 +7,7 @@ const gui = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const repo = resolve(gui, "../..");
 const windows = process.platform === "win32";
 if (!windows && process.platform !== "darwin") throw new Error("Tauri desktop bundles are built on Windows or macOS");
+const personal = process.argv.includes("--personal");
 
 const host = execFileSync("rustc", ["-vV"], { cwd: repo, encoding: "utf8" })
   .split(/\r?\n/).find((line) => line.startsWith("host: "))?.slice(6);
@@ -41,8 +42,12 @@ for (const name of ["crossagents", "crossagents-link", "crossagents-hub"]) {
 npm(["exec", "--", "tsc", "--noEmit"]);
 npm(["exec", "--", "vite", "build", "--mode", "tauri", "--outDir", "dist-tauri"]);
 const configs = ["--config", "src-tauri/tauri.bundle.conf.json"];
+if (personal) configs.push("--config", "src-tauri/tauri.personal.conf.json");
 const updateEndpoint = process.env.CROSSAGENTS_TAURI_UPDATE_ENDPOINT;
 const updatePubkey = process.env.CROSSAGENTS_TAURI_UPDATE_PUBKEY;
+if (personal && (updateEndpoint || updatePubkey)) {
+  throw new Error("Do not configure the official desktop updater for a personal bundle");
+}
 if (updateEndpoint || updatePubkey) {
   const endpoint = updateEndpoint && new URL(updateEndpoint);
   if (!endpoint || endpoint.protocol !== "https:" || !updatePubkey || !process.env.TAURI_SIGNING_PRIVATE_KEY) {
@@ -58,4 +63,5 @@ if (!windows) {
   configs.push("--config", JSON.stringify({ bundle: { icon: ["binaries/icons/icon.icns", "../build/icon.png"] } }));
 }
 npm(["exec", "--", "tauri", "build", ...configs,
-  "--features", "bundled-hub", "--bundles", windows ? "nsis" : "app,dmg", "--", "--locked"]);
+  "--features", personal ? "bundled-hub,personal-bundle" : "bundled-hub",
+  "--bundles", windows ? "nsis" : "app,dmg", "--", "--locked"]);

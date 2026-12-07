@@ -13,8 +13,8 @@ import type { TerminalInfo } from "@bindings/TerminalInfo";
 import { api, errorText, getBridge } from "./api";
 import { Icon, isAgent, useAgents } from "./components";
 import { useHubData } from "./hub";
-import { fromBase64, takeBatch, termLabels } from "./lib/terminals";
-import { closeBottom, isTermTab, peekTab, placeTab, shutTab, termTab, useLayout, type DockTarget, type TabId, type TermTab } from "./panes";
+import { DEFAULT_TERMINAL_DOCK, fromBase64, takeBatch, termLabels } from "./lib/terminals";
+import { closeBottom, closeTools, isTermTab, peekTab, placeTab, shutTab, termTab, useLayout, type DockTarget, type TabId, type TermTab } from "./panes";
 import { CHATS, homeOf, isChat, wsKey } from "./workspace";
 
 /** What a terminal's connection is doing, for the line above its screen. */
@@ -234,7 +234,7 @@ export const dismissTerminalProblem = () => {
 export const terminalsAvailable = () => !!getBridge()?.terminalStart;
 
 /** A new terminal where `dock` says, in the focused conversation's directory. */
-export async function newTerminal(dock: DockTarget = "bottom") {
+export async function newTerminal(dock: DockTarget = DEFAULT_TERMINAL_DOCK) {
   if (!scope || !terminalsAvailable()) return;
   try {
     const info = await api.createTerminal({ cwd: scope.cwd, project: scope.project, cols: 100, rows: 30, node: null });
@@ -263,9 +263,10 @@ export function closeTerminal(tab: TermTab) {
 const belongs = (term: Term, project: string | null) => term.info.project === project;
 
 /** Ctrl+`: to this project's terminal, away from it, or a first one. */
-export function toggleTerminal(active: TabId | null, bottomOpen: boolean) {
+export function toggleTerminal(open: DockTarget | null) {
   if (!scope) return;
-  if (bottomOpen && active && isTermTab(active)) return closeBottom();
+  if (open === "right") return closeTools();
+  if (open === "bottom") return closeBottom();
   const project = scope.project;
   const own = snapshot.filter((t) => belongs(t, project));
   const last = own[own.length - 1];
@@ -327,7 +328,7 @@ export function TerminalHydrate() {
     for (const info of listed.data.terminals) {
       adopt(info);
       const tab = termTab(info.id);
-      if (!state.docks.right.tabs.includes(tab) && !state.docks.bottom.tabs.includes(tab)) placeTab(tab, "bottom", false);
+      if (!state.docks.right.tabs.includes(tab) && !state.docks.bottom.tabs.includes(tab)) placeTab(tab, DEFAULT_TERMINAL_DOCK, false);
     }
   }, [listed.data]);
   return null;

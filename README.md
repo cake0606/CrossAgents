@@ -268,6 +268,8 @@ npm run preview:mock       # 无需启动 hub，在浏览器中使用内置 Mock
 npm run tauri:bundle       # 打包 Tauri 桌面客户端（含随附 hub）
 ```
 
+个人分支打包：在仓库根目录运行 `npm --prefix apps/gui run tauri:bundle -- --personal`。Windows 安装包在 `apps/gui/src-tauri/target/release/bundle/nsis/`，应用名为 **CrossAgents Personal**。它不覆盖官方桌面版，默认使用独立的 `~/.crossagents-personal/`，不会自动导入原有会话，也不接入官方桌面自动更新。
+
 ### 运行测试
 
 仓库内置了可编程的 Mock Agent（`crates/mock-agent`），无需配置任何真实大模型 API Key 或外部账号，即可在本地完整跑通「规划 → 拆解 → Worktree 派发 → 验收打回 → 合并落地」以及「Hub 重启热接管」的端到端测试流水线：

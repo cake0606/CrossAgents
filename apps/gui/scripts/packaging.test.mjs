@@ -7,6 +7,7 @@ const repoDir = new URL("../../..", import.meta.url);
 const pkg = JSON.parse(readFileSync(new URL("package.json", guiDir), "utf8"));
 const tauriConf = JSON.parse(readFileSync(new URL("src-tauri/tauri.conf.json", guiDir), "utf8"));
 const tauriBundleConf = JSON.parse(readFileSync(new URL("src-tauri/tauri.bundle.conf.json", guiDir), "utf8"));
+const personalConf = JSON.parse(readFileSync(new URL("src-tauri/tauri.personal.conf.json", guiDir), "utf8"));
 const routes = JSON.parse(readFileSync(new URL("shared/hub-routes.json", guiDir), "utf8"));
 const cargoToml = readFileSync(new URL("Cargo.toml", repoDir), "utf8");
 
@@ -34,6 +35,12 @@ test("the desktop and the CLI it ships are one version, the Hub has its own", ()
   assert.ok(hubVersion, "missing version in crates/hub/Cargo.toml");
   // Released apart from the desktop, so it only has to be well-formed.
   for (const version of [pkg.version, hubVersion]) assert.match(version, /^\d+\.\d+\.\d+$/);
+});
+
+test("the personal installer uses a separate application identity", () => {
+  assert.notEqual(personalConf.productName, tauriConf.productName);
+  assert.notEqual(personalConf.identifier, tauriConf.identifier);
+  assert.equal(personalConf.mainBinaryName, "crossagents-personal");
 });
 
 test("shared desktop Hub route allowlist validates cleanly and blocks sensitive routes", () => {

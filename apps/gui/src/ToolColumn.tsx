@@ -25,9 +25,9 @@ import { FilesPane } from "./FileViewer";
 import type { HubEvent } from "./hub";
 import { parseDiff } from "./lib/diff";
 import { clock, full } from "./lib/time";
-import { clearTarget, closeBottom, isExtTab, isPaneKind, isTermTab, isWebTab, paneLabel, useLayout, type PaneKind, type TabId, type Target } from "./panes";
+import { clearTarget, closeBottom, isExtTab, isPaneKind, isTermTab, isWebTab, paneLabel, useLayout, type PaneKind, type Target } from "./panes";
 import { ExtensionTabBody } from "./extensions/ui";
-import { shownTab, type Dock, type DockId } from "./lib/docks";
+import { dockTabs, shownTab, type DockId } from "./lib/docks";
 import { TabRow } from "./tabs";
 import { TerminalBody, useTabShows } from "./terminal";
 import { useWidths } from "./lib/widths";
@@ -53,12 +53,9 @@ export function useToolsFloat() {
 export function ToolColumn({ dock, follow, task, run, onClose, onCloseTask }: { dock: DockId; follow?: string; task?: { run: string; task: string }; run?: string; onClose: () => void; onCloseTask?: () => void }) {
   const { state, target, floatTab } = useLayout();
   const narrow = useToolsFloat();
-  const { right, bottom } = state.docks;
-  // Floating, there is one row: the bottom dock's tabs follow the right dock's.
-  const all: Dock<TabId> = narrow ? { tabs: [...right.tabs, ...bottom.tabs], active: floatTab ?? right.active, open: true } : state.docks[dock];
   // Another project's terminals keep their place in the row, out of sight.
   const shows = useTabShows();
-  const shown = { ...all, tabs: all.tabs.filter(shows) };
+  const shown = dockTabs(state.docks, dock, shows, narrow, floatTab);
   const kind = shownTab(shown);
   return (
     <div className={`tool-column ${narrow ? "narrow" : ""}`} data-tabdock={dock}>

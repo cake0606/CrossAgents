@@ -1,5 +1,19 @@
 // Small parts of the terminal tabs (src/terminal.tsx). Pure; tested in terminals.test.ts.
 
+import { dockTabs, shownTab, type DockId, type Docks } from "./docks.ts";
+
+export const DEFAULT_TERMINAL_DOCK: DockId = "right";
+
+/** The panel the toggle should fold, if it is showing a terminal from this project. */
+export function openTerminalDock<T extends string>(
+  docks: Docks<T>, shows: (tab: T) => boolean, floating: boolean, floatTab: T | null, rightOpen: boolean,
+): DockId | null {
+  const terminal = (dock: DockId) => shownTab(dockTabs(docks, dock, shows, floating, floatTab))?.startsWith("term:");
+  if (rightOpen && terminal("right")) return "right";
+  if (!floating && docks.bottom.open && terminal("bottom")) return "bottom";
+  return null;
+}
+
 /** What one input request carries at most: at three bytes a character, under the hub's 64 KiB. */
 export const MAX_BATCH_CHARS = 20_000;
 

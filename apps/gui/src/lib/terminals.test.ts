@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fromBase64, takeBatch, termLabels } from "./terminals.ts";
+import { DEFAULT_TERMINAL_DOCK, fromBase64, openTerminalDock, takeBatch, termLabels } from "./terminals.ts";
+import type { Docks } from "./docks.ts";
+
+test("new terminals default to the right; the toggle folds only a visible terminal's dock", () => {
+  assert.equal(DEFAULT_TERMINAL_DOCK, "right");
+  const layout: Docks = {
+    right: { tabs: ["web:1", "term:right"], active: "term:right", open: true },
+    bottom: { tabs: ["term:bottom"], active: "term:bottom", open: true },
+  };
+  assert.equal(openTerminalDock(layout, () => true, false, null, true), "right");
+  assert.equal(openTerminalDock(layout, (tab) => tab !== "term:right", false, null, true), "bottom");
+  assert.equal(openTerminalDock(layout, () => true, true, "term:bottom", true), "right");
+  assert.equal(openTerminalDock(layout, () => true, true, "term:bottom", false), null);
+  assert.equal(openTerminalDock(layout, () => true, true, "web:1", true), null);
+});
 
 test("what was typed meanwhile goes together, in order", () => {
   const queue = ["a", "b", "c"];

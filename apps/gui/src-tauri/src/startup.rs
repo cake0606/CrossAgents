@@ -168,6 +168,8 @@ fn start(replace: Option<Running>) -> Result<(), String> {
     let home = hub_home()?;
     let shipped = shipped_executable()?;
     let result = (|| -> std::io::Result<_> {
+        #[cfg(feature = "personal-bundle")]
+        configure_personal_hub(&home)?;
         let version = match version_of(&shipped)? {
             Some(version) => version,
             None => return Err(std::io::Error::other("invalid bundled Hub version")),
@@ -207,6 +209,26 @@ fn start(replace: Option<Running>) -> Result<(), String> {
             "无法启动随附的 Hub：{}",
             String::from_utf8_lossy(&result.stderr).trim()
         ))
+    }
+}
+
+/// A fresh personal Hub uses a free loopback port so it can run alongside the official one.
+/// Leave an explicitly supplied home, and any existing personal configuration, alone.
+#[cfg(feature = "personal-bundle")]
+fn configure_personal_hub(home: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    if std::env::var_os("CROSSAGENTS_HOME").is_some_and(|value| !value.is_empty()) {
+        return Ok(());
+    }
+    fs::create_dir_all(home)?;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(home.join("config.toml"))
+    {
+        Ok(mut file) => file.write_all(b"[hub]\nport = 0\n"),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
     }
 }
 

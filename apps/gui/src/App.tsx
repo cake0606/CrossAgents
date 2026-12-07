@@ -3,8 +3,8 @@ import type { Agent } from "@bindings/Agent";
 import type { RunDetail } from "@bindings/RunDetail";
 import { api, getBridge } from "./api";
 import { useHubData, useVersionMismatch, type VersionMismatch } from "./hub";
-import { closeBeside, closeBottom, closeTools, focusSession, focusedOf, isTermTab, openTool, routeTool, setRatio, useLayout, usePanes } from "./panes";
-import { shownTab } from "./lib/docks";
+import { closeBeside, closeBottom, closeTools, focusSession, focusedOf, openTool, routeTool, setRatio, useLayout, usePanes } from "./panes";
+import { openTerminalDock } from "./lib/terminals";
 import { FileViewerHost } from "./FileViewer";
 import { TabDragLayer } from "./tabs";
 import { TerminalHydrate, TerminalProblem, TerminalScope, toggleTerminal, useTabShows } from "./terminal";
@@ -200,7 +200,7 @@ export function App() {
   const windowMode = useWindowMode();
   const route = useRoute();
   const [section, a, b, c] = route;
-  const { state, focus, peek } = useLayout();
+  const { state, focus, peek, floatTab } = useLayout();
 
   const sidebar = useSidebar();
   const floatTools = useToolsFloat();
@@ -230,10 +230,17 @@ export function App() {
 
   const shows = useTabShows();
   const docks = state.docks;
-  const bottomShows = docks.bottom.open && docks.bottom.tabs.some(shows);
-  const bottomTab = shownTab({ ...docks.bottom, tabs: docks.bottom.tabs.filter(shows) });
+  const { right, bottom } = docks;
+  // The route's task opens the right dock while the route lasts, unless its tab went below.
+  const taskOnRight = !!routeTask && right.tabs.includes("task");
+  const rightOpen = right.open || taskOnRight || (floatTools && peek);
   const terminalKey = useRef(() => {});
-  terminalKey.current = () => toggleTerminal(bottomTab && isTermTab(bottomTab) ? bottomTab : null, bottomShows);
+  terminalKey.current = () => {
+    if (windowMode.mode !== "efficiency") return;
+    const open = openTerminalDock(docks, shows, floatTools, floatTab, rightOpen);
+    if (open === "right" && taskOnRight) navigate("runs", a);
+    toggleTerminal(open);
+  };
 
   // Ctrl+N (Cmd+N): new, as the sidebar advertises; Ctrl+B: the sidebar; Ctrl+I: the info rail;
   // Ctrl+`: the terminal; Alt+←/→: history.
@@ -349,10 +356,7 @@ export function App() {
       main = <HomeView />;
   }
 
-  const { right, bottom } = docks;
-  // The route's task opens the right dock while the route lasts, unless its tab went below.
-  const taskOnRight = !!routeTask && right.tabs.includes("task");
-  const drawer = !!tools && (floatTools ? right.open || peek || taskOnRight : (right.open || taskOnRight) && right.tabs.some(shows));
+  const drawer = !!tools && rightOpen && (floatTools || right.tabs.some(shows));
   const below = !!tools && !floatTools && bottom.open && bottom.tabs.some(shows);
   const app = (
     <div

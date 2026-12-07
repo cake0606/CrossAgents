@@ -1216,7 +1216,13 @@ export const SCENARIOS: Scenario[] = [
   { key: "delete-dirty", label: "删除时工作区有改动", hint: "点「删除」后 hub 返回 409 并列出没提交的文件，可以「仍然删除」", build: () => deleteRun("dirty") },
   { key: "files", label: "文件链接与查看器", hint: "回复里的路径（确认存在的才成链接）可点开只读查看器：左侧懒加载目录树，右侧行号、高亮、跳到第 12 行", build: () => filesScene() },
   { key: "files-markdown", label: "文件查看器（Markdown）", hint: "中间弹窗里的 Markdown 也有同一套大纲：短横线、悬停标题列表、当前章节", build: () => filesMarkdownScene() },
-  { key: "terminal", label: "内置终端", hint: "对话下方的终端标签：回显输入；标签可拖到右侧，Ctrl+` 收起和打开，输入 exit 看退出后的样子", build: () => ({ ...filesScene(), script: [{ at: 600, act: () => void newTerminal() }] }) },
+  { key: "terminal", label: "内置终端", hint: "终端默认和浏览器共用右侧标签栏；可拖到下方，Ctrl+` 收起和打开，输入 exit 看退出后的样子", build: () => ({
+    ...filesScene(),
+    script: [
+      { at: 300, act: () => { openBrowserTab(); } },
+      { at: 600, act: () => void newTerminal() },
+    ],
+  }) },
   // The built-in browser (run note browser/contract §3, the page half): two tabs, one per dock,
   // and an agent's request on the second, so its「正在操作」bar and 接管 are both on show. The bar
   // outlives the tool by 15 s (lib/browserControl.ts), which is what makes 接管 reachable.
