@@ -550,6 +550,10 @@ pub struct Work {
     pub lead: AgentId,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    // Hides the group from the main sidebar without changing its rounds or workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub archived_at: Option<DateTime<Utc>>,
 }
 
 /// Whether the project's checks verified a run (docs/tasks/TOOLCHAIN.md §5): no results is

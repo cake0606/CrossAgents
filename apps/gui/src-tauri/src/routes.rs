@@ -52,6 +52,7 @@ mod tests {
             "/v1/runs/one/tasks/two/files/resolve"
         ));
         assert!(allowed(&Method::GET, "/v1/hub/update"));
+        assert!(allowed(&Method::POST, "/v1/works/one/archive"));
         assert!(allowed(&Method::POST, "/v1/hub/update/check"));
         assert!(allowed(&Method::POST, "/v1/hub/update/apply"));
         assert!(!allowed(&Method::POST, "/v1/hub/update"));

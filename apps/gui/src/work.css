@@ -249,6 +249,10 @@
   margin-left: 2px;
   color: var(--muted);
 }
+.work-row .work-restore {
+  flex: none;
+  margin-right: 2px;
+}
 .work-row .row-link {
   padding-left: 4px;
 }

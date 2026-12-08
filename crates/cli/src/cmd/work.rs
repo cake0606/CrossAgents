@@ -220,6 +220,7 @@ mod tests {
             lead: AgentId::new(),
             created_at: now,
             updated_at: now,
+            archived_at: None,
         }
     }
 

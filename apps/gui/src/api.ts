@@ -84,6 +84,8 @@ import type { EnableExtensionRequest } from "@bindings/EnableExtensionRequest";
 import type { SetExtensionAutoTrustRequest } from "@bindings/SetExtensionAutoTrustRequest";
 import type { ListRunsResponse } from "@bindings/ListRunsResponse";
 import type { ListWorksResponse } from "@bindings/ListWorksResponse";
+import type { ArchiveWorkRequest } from "@bindings/ArchiveWorkRequest";
+import type { Work } from "@bindings/Work";
 import type { WorkDetail } from "@bindings/WorkDetail";
 import type { ListHistoryResponse } from "@bindings/ListHistoryResponse";
 import type { ListProjectsResponse } from "@bindings/ListProjectsResponse";
@@ -510,6 +512,8 @@ export const api = {
   listRuns: () => request<ListRunsResponse>("GET", "/v1/runs"),
   /** The work groups: a persistent conversation whose rounds are runs (docs/tasks/G1.md §3.1). */
   listWorks: () => request<ListWorksResponse>("GET", "/v1/works"),
+  archiveWork: (key: string, archived: boolean) =>
+    request<Work>("POST", `/v1/works/${enc(key)}/archive`, { archived } satisfies ArchiveWorkRequest),
   /** One work group with its rounds, and what ended rounds left behind (deleted ones too). */
   getWork: (id: string) => request<WorkDetail>("GET", `/v1/works/${enc(id)}`),
   /** What runs left in a workspace, including the ones since deleted; every workspace's

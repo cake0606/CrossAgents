@@ -160,7 +160,9 @@ pub const API_VERSION: &str = "v2";
 /// GUI hides what a hub does not list, and a hub built before this field sends no list at all,
 /// which the GUI reads as "an older hub" (`apps/gui/src/lib/features.ts`). Names are stable ids;
 /// adding one is not an API break (docs/API-AUTH.md §5), removing one is.
-pub const FEATURES: [&str; 6] = ["git", "lessons", "work", "apply", "devices", "link"];
+pub const FEATURES: [&str; 7] = [
+    "git", "lessons", "work", "apply", "devices", "link", "work_archive",
+];
 
 /// Checks rerun in the person's directory after applying merged files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2841,6 +2843,13 @@ pub struct CreateWorkRequest {
     pub lead: String,
 }
 
+/// `POST /v1/works/{id}/archive`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ArchiveWorkRequest {
+    pub archived: bool,
+}
+
 /// `POST /v1/works/{id}/runs`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -4342,7 +4351,7 @@ mod tests {
         );
         assert_eq!(
             json["features"],
-            serde_json::json!(["git", "lessons", "work", "apply", "devices", "link"])
+            serde_json::json!(["git", "lessons", "work", "apply", "devices", "link", "work_archive"])
         );
         // An older hub's `/v1/info`, without the field, still parses (that is the whole point).
         let old: HubInfo = serde_json::from_value(serde_json::json!({

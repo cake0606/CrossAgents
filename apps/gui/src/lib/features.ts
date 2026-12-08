@@ -12,7 +12,7 @@ import { useSyncExternalStore } from "react";
  * Entry names the hub lists. Stable ids, also spelled out in `crates/api-types/src/lib.rs`
  * (`FEATURES`); the GUI ignores names it does not know, so a newer hub can add some.
  */
-export const FEATURES = ["git", "lessons", "work", "apply", "devices", "link"] as const;
+export const FEATURES = ["git", "lessons", "work", "apply", "devices", "link", "work_archive"] as const;
 export type Feature = (typeof FEATURES)[number];
 
 /** How an entry is named to a person, in the old-hub notice and the version tooltip. */
@@ -23,6 +23,7 @@ export const FEATURE_LABELS: Record<Feature, string> = {
   apply: "应用到原目录",
   devices: "设备",
   link: "内置打洞",
+  work_archive: "归档工作组",
 };
 
 /**
@@ -110,6 +111,7 @@ export function featureOf(path: string): Feature | undefined {
  */
 export function operationOf(method: string, path: string): RefusalKey | undefined {
   const p = path.split("?")[0];
+  if (method === "POST" && /^\/v1\/works\/[^/]+\/archive$/.test(p)) return "work_archive";
   if (method === "DELETE" && /^\/v1\/devices\/[^/]+$/.test(p)) return "devices.revoke";
   if (method === "POST" && /^\/v1\/devices\/[^/]+\/level$/.test(p)) return "devices.revoke";
   if (method === "POST" && /^\/v1\/agents\/[^/]+\/settings$/.test(p)) return "agent.settings";

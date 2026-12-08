@@ -22,7 +22,7 @@ use chrono::{DateTime, Utc};
 use crossagents_api_types::{
     API_VERSION, AccountQuota, AccountUsageGroup, AccountUsageResponse, AgentCommandsResponse,
     AgentExecution, AgentExecutionResponse, AgentSettingsRequest, AnswerRequest, ApiError,
-    ApproveRunRequest, ArchiveAgentRequest, AttachmentContent, AttachmentUpload,
+    ApproveRunRequest, ArchiveAgentRequest, ArchiveWorkRequest, AttachmentContent, AttachmentUpload,
     BackgroundReminder, BackgroundResponse, BackgroundWatch, ChangesResponse, CliInfo,
     CliInstallAccepted, CommitGraph, ConnectInfo, CreateAccountRequest, CreateAgentRequest,
     CreateRunRequest, CreateWorkRequest, CreateWorkRunRequest, DeleteRunResponse, DiffSide,
@@ -277,6 +277,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/egress/proxies", post(save_egress_proxy))
         .route("/v1/works", get(list_works).post(create_work))
         .route("/v1/works/{id}", get(get_work))
+        .route("/v1/works/{id}/archive", post(archive_work))
         .route("/v1/works/{id}/runs", post(create_work_run))
         .route("/v1/history", get(list_history))
         .route(
@@ -3119,6 +3120,19 @@ async fn list_works(State(state): State<Arc<AppState>>) -> ApiResult<Json<ListWo
     Ok(Json(ListWorksResponse {
         works: state.store().list_works().await?,
     }))
+}
+
+async fn archive_work(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ArchiveWorkRequest>,
+) -> ApiResult<Json<crossagents_core::Work>> {
+    let id = id
+        .parse::<crossagents_core::WorkId>()
+        .map_err(|_| CoreError::Conflict("invalid work id".into()))?;
+    Ok(Json(
+        state.orchestrator.set_work_archived(id, req.archived).await?,
+    ))
 }
 
 async fn get_work(

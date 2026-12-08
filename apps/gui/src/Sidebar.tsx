@@ -8,6 +8,7 @@ import type { RunDetail } from "@bindings/RunDetail";
 import type { SessionSearchHit } from "@bindings/SessionSearchHit";
 import type { Work } from "@bindings/Work";
 import type { WorkDetail } from "@bindings/WorkDetail";
+import { Ellipsis } from "lucide-react";
 import { deliveryOf, lastError, markAllSeen, useActivity, useDelivery, useUnread } from "./activity";
 import { agentHasRunningJobs, useAgentRunningJobs, useRunningJobs } from "./jobs";
 import { api, errorText } from "./api";
@@ -272,6 +273,13 @@ const sessionHeading = (agent: Agent, title = agent.topic?.trim() || t("session.
 const WORKS_PER_PROJECT = 3;
 /** The fold of the work groups no project claims. */
 const OTHER_WORKS = "__other_works";
+type WorkArchiveActions = {
+  open: (work: Work, x: number, y: number) => void;
+  restore: (work: Work) => void;
+  unavailable?: string;
+  pending: ReadonlySet<string>;
+};
+const WorkArchiving = createContext<WorkArchiveActions | null>(null);
 
 /**
  * The work groups (docs/tasks/G1.md §3.5): one row each, however many rounds they have had.
@@ -322,6 +330,9 @@ const workProject = (work: Work) => wsKey(work.repo);
 function WorkRow({ work, runs, lead, active, selected }: { work: Work; runs: Run[]; lead?: Agent; active: boolean; selected?: string }) {
   const [open, setOpen] = useState(false);
   const detail = useWorkDetail(work.id, open);
+  const archive = useContext(WorkArchiving);
+  const archived = !!work.archived_at;
+  const busy = archive?.pending.has(work.id);
   // What the sidebar already has: the recent runs. A group with none of them loaded is just its
   // title — no state, no mode.
   const loaded = runs.slice().sort((a, b) => a.created_at.localeCompare(b.created_at));
@@ -340,7 +351,13 @@ function WorkRow({ work, runs, lead, active, selected }: { work: Work; runs: Run
   const who = lead ? displayName(lead) : undefined;
   return (
     <div className="work-row-wrap">
-      <div className={`nav-row work-row ${active ? "active" : ""}`}>
+      <div
+        className={`nav-row work-row ${active ? "active" : ""}`}
+        onContextMenu={archive && !archived ? (e) => {
+          e.preventDefault();
+          archive.open(work, e.clientX, e.clientY);
+        } : undefined}
+      >
         <button
           className="icon-btn work-fold"
           aria-expanded={open}
@@ -367,6 +384,34 @@ function WorkRow({ work, runs, lead, active, selected }: { work: Work; runs: Run
           {count > 0 && <span className="work-round-badge">{t("sidebar.roundsCount", { n: count })}</span>}
         </a>
         {dot && <span className={`row-dot ${dot}`} aria-hidden="true" />}
+        {archive && archived && (
+          <button
+            className="icon-btn work-restore"
+            disabled={busy || !!archive.unavailable}
+            onClick={() => archive.restore(work)}
+            title={archive.unavailable ?? t("sidebar.restoreWork", { name: work.title })}
+            aria-label={t("sidebar.restoreWork", { name: work.title })}
+          >
+            <Icon name="restore" size={13} />
+          </button>
+        )}
+        {archive && !archived && (
+          <span className="row-actions">
+            <button
+              className="icon-btn"
+              disabled={busy}
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                archive.open(work, rect.left, rect.bottom);
+              }}
+              title={t("sidebar.workActions", { name: work.title })}
+              aria-label={t("sidebar.workActions", { name: work.title })}
+              aria-haspopup="menu"
+            >
+              <Ellipsis size={14} aria-hidden="true" />
+            </button>
+          </span>
+        )}
       </div>
       {open && (
         <ul className="work-round-list">
@@ -454,6 +499,22 @@ function OtherWorks({ works, runs, agents, route }: { works: Work[]; runs: RunDe
   );
 }
 
+function ArchivedWorks({ works, runs, agents, route }: { works: Work[]; runs: RunDetail[]; agents: Agent[]; route: string[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section className="group archived-group">
+      <div className="group-head">
+        <button className="group-name" onClick={() => setOpen(!open)} aria-expanded={open}>
+          <Icon name="archive" size={12} />
+          {t("sidebar.archivedWorks", { n: works.length })}
+          <Icon name={open ? "chevron" : "chevronRight"} size={13} />
+        </button>
+      </div>
+      {open && <WorkList works={works} runs={runs} agents={agents} route={route} headed={false} />}
+    </section>
+  );
+}
+
 export function Sidebar({ route }: { route: string[] }) {
   const { list, tree, agents, loaded } = useWorkspaces();
   const nodes = useNodes();
@@ -474,7 +535,11 @@ export function Sidebar({ route }: { route: string[] }) {
   const archiving = useArchiveNote();
   const runs = tree.data ?? [];
   const works = useWorks(work.show && !work.disabled);
-  const workList = works.data ?? [];
+  const allWorks = works.data ?? [];
+  const workList = allWorks.filter((w) => !w.archived_at);
+  const archivedWorks = allWorks.filter((w) => w.archived_at)
+    .sort((a, b) => (b.archived_at ?? "").localeCompare(a.archived_at ?? ""));
+  const workArchive = useFeatureSupport("work_archive");
   const searching = !!query.trim();
 
   // Cross-session full-text search across past messages & topics (debounced).
@@ -538,6 +603,8 @@ export function Sidebar({ route }: { route: string[] }) {
   const showTools = toolsOpen || inToolRoute;
   const sessionOrder = useSessionOrder();
   const [ctxMenu, setCtxMenu] = useState<{ agent: Agent; x: number; y: number } | null>(null);
+  const [workMenu, setWorkMenu] = useState<{ work: Work; x: number; y: number } | null>(null);
+  const [workPending, setWorkPending] = useState<ReadonlySet<string>>(new Set());
   const [renameTarget, setRenameTarget] = useState<{ agent: Agent; value: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -547,6 +614,44 @@ export function Sidebar({ route }: { route: string[] }) {
     toastTimer.current = setTimeout(() => setToast(null), 3200);
   };
   useEffect(() => () => clearTimeout(toastTimer.current), []);
+  useEffect(() => {
+    if (!workMenu) return;
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setWorkMenu(null);
+      }
+    };
+    window.addEventListener("keydown", escape, true);
+    return () => window.removeEventListener("keydown", escape, true);
+  }, [workMenu]);
+  const setWorkArchived = async (group: Work, archived: boolean) => {
+    setWorkMenu(null);
+    setWorkPending((pending) => new Set(pending).add(group.id));
+    try {
+      await api.archiveWork(group.id, archived);
+      works.reload();
+      flashToast(t(archived ? "sidebar.workArchived" : "sidebar.workRestored", { name: group.title }));
+    } catch (err) {
+      flashToast(t(archived ? "sidebar.archiveFailed" : "sidebar.undoFailed", { name: group.title, reason: errorText(err) }));
+    } finally {
+      setWorkPending((pending) => {
+        const next = new Set(pending);
+        next.delete(group.id);
+        return next;
+      });
+    }
+  };
+  const workArchiveActions: WorkArchiveActions | null = workArchive.show ? {
+    open: (group, x, y) => {
+      if (workPending.has(group.id)) return;
+      setCtxMenu(null);
+      setWorkMenu({ work: group, x: Math.max(4, Math.min(x, window.innerWidth - 200)), y: Math.max(4, Math.min(y, window.innerHeight - 52)) });
+    },
+    restore: (group) => void setWorkArchived(group, false),
+    unavailable: workArchive.reason,
+    pending: workPending,
+  } : null;
   const copyResume = async (agent: Agent) => {
     try {
       const res = await api.resumeCommand(agent.id);
@@ -625,6 +730,7 @@ export function Sidebar({ route }: { route: string[] }) {
   const openRowMenu = (agent: Agent) => (e: ReactMouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    setWorkMenu(null);
     setCtxMenu({ agent, x: Math.min(e.clientX, window.innerWidth - 200), y: Math.min(e.clientY, window.innerHeight - 220) });
   };
   const row = (member: SidebarMember, groupKey?: string, groupIds?: string[], nodeOffline?: boolean) => (
@@ -653,6 +759,7 @@ export function Sidebar({ route }: { route: string[] }) {
       <Needs.Provider value={todos}>
         <Runs.Provider value={runs}>
         <Archiving.Provider value={archiving.archive}>
+        <WorkArchiving.Provider value={workArchiveActions}>
         <nav className="sidebar flat-sidebar">
           <div className="brand">
             <BrandMark size={18} />
@@ -808,7 +915,7 @@ export function Sidebar({ route }: { route: string[] }) {
                     const isCentre = !isRemote;
                     const foldKey = isCentre ? g.key : `${machine.key}:${g.key}`;
                     const groupWorks = isCentre ? workList.filter((w) => workProject(w) === g.key) : [];
-                    const workLeads = new Set(groupWorks.map((w) => w.lead));
+                    const workLeads = new Set(isCentre ? allWorks.filter((w) => workProject(w) === g.key).map((w) => w.lead) : []);
                     const sessionMembers = searching
                       ? g.members
                       : g.members.filter((m) => !workLeads.has(m.agent.id) || isSession(m.agent) || pinned.has(sessionKey(m.agent)));
@@ -851,6 +958,7 @@ export function Sidebar({ route }: { route: string[] }) {
               );
             })}
             {archived.length > 0 && <div hidden={searching}><Archived agents={archived} isSession={isSession} /></div>}
+            {!searching && archivedWorks.length > 0 && <ArchivedWorks works={archivedWorks} runs={runs} agents={everyone} route={route} />}
             {searching && query.trim().length >= 2 && (contentSearching || contentHits.length > 0) && (
               <section className="sidebar-search-hits" aria-label="跨会话消息搜索结果">
                 <div className="sidebar-hits-head">
@@ -913,6 +1021,25 @@ export function Sidebar({ route }: { route: string[] }) {
                 取消
               </button>
             </form>
+          )}
+          {workMenu && workArchiveActions && (
+            <>
+              <div className="menu-scrim" onClick={() => setWorkMenu(null)} onContextMenu={(e) => { e.preventDefault(); setWorkMenu(null); }} />
+              <div className="context-menu" style={{ left: workMenu.x, top: workMenu.y }} role="menu" aria-label={t("sidebar.workActions", { name: workMenu.work.title })}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="menu-item"
+                  autoFocus
+                  disabled={workArchive.disabled}
+                  title={workArchive.reason}
+                  onClick={() => void setWorkArchived(workMenu.work, true)}
+                >
+                  <Icon name="archive" size={13} />
+                  <span className="menu-text"><span className="menu-label">{t("sidebar.archiveWork")}</span></span>
+                </button>
+              </div>
+            </>
           )}
           {ctxMenu && (
             <>
@@ -1058,6 +1185,7 @@ export function Sidebar({ route }: { route: string[] }) {
             <SidebarFooter route={route} />
           </div>
         </nav>
+        </WorkArchiving.Provider>
         </Archiving.Provider>
         </Runs.Provider>
       </Needs.Provider>
