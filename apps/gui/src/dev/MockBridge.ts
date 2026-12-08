@@ -1234,6 +1234,17 @@ export class MockBridge implements CrossAgentsBridge {
     }
 
     if (method === "POST") {
+      if ((m = p.match(/^\/v1\/works\/([^/]+)\/archive$/))) {
+        const work = s.works?.find((w) => w.id === decodeURIComponent(m![1]));
+        if (!work) return notFound("work");
+        const { archived } = body as { archived: boolean };
+        if (!!work.archived_at !== archived) {
+          if (archived) work.archived_at = new Date().toISOString();
+          else delete work.archived_at;
+          this.emit({ type: "work.updated", data: { work } });
+        }
+        return json(200, work);
+      }
       if (p === "/v1/link") {
         const req = (body ?? {}) as { enabled?: boolean; relay?: string };
         const link = (s.link ??= {});

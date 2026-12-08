@@ -10,6 +10,7 @@ import { launchCdpBrowser } from "./cdp-browser.mjs";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ui = process.argv.includes("--ui");
+const workArchive = process.argv.includes("--work-archive");
 const baseline = process.argv.find((a) => a.startsWith("--baseline="))?.split("=")[1];
 const outArg = process.argv.find((a) => a.startsWith("--out="))?.slice(6);
 const baselineFiles = [
@@ -30,6 +31,52 @@ const sources = new Map(
       ])
     : [],
 );
+
+async function runWorkArchive(page, url) {
+  const js = (code) => page.evaluate(code);
+  const until = async (code) => {
+    const start = Date.now();
+    while (!(await js(code))) {
+      if (Date.now() - start > 12_000) throw new Error(`timeout: ${code}`);
+      await sleep(40);
+    }
+  };
+  const row = "Array.from(document.querySelectorAll('.work-row')).find(r=>r.querySelector('.row-label')?.textContent==='登录与会话')";
+  const archive = "Array.from(document.querySelectorAll('[role=menuitem]')).find(b=>b.textContent.includes('归档工作组'))";
+  const section = "Array.from(document.querySelectorAll('.archived-group .group-name')).find(b=>b.textContent.includes('已归档工作组'))";
+  await page.navigate(`${url}/?scenario=work-rounds&embed=1`);
+  await until(`!!(${row})`);
+  await js(`(${row}).scrollIntoView({block:'center'})`);
+  const { x, y } = await js(`(() => {const r=(${row}).getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+  await page.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "right", clickCount: 1, x, y });
+  await page.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "right", clickCount: 1, x, y });
+  await until(`!!(${archive})`);
+  if (outArg) writeFileSync(`${outArg}-menu.png`, await page.screenshot());
+  await js(`(${archive}).click()`);
+  await until(`!(${row}) && !!(${section}) && !!document.querySelector('.work-topbar')`);
+  await js(`(${section}).click()`);
+  await until(`!!(${row})?.closest('.archived-group')`);
+  await js(`(${row}).querySelector('.work-fold').click()`);
+  await until(`(${row}).parentElement.querySelectorAll('.work-round-link').length === 3`);
+  if (outArg) {
+    await js(`(${row}).scrollIntoView({block:'center'})`);
+    writeFileSync(`${outArg}-restorable.png`, await page.screenshot());
+  }
+  await js(`(${row}).querySelector('.work-restore').click()`);
+  await until(`!!(${row})?.closest('.project-body') && !(${section})`);
+  await js(`(${row}).querySelector('[aria-haspopup=menu]').click()`);
+  await until(`!!(${archive})`);
+  await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await page.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  await until(`!(${archive})`);
+  // Drive the bridge directly to model an archive from a second client: no local click/reload.
+  await js(`(() => {
+    const path = (${row}).querySelector('.row-link').hash.replace('#/work/', '/v1/works/');
+    return window.crossagents.request('POST', path + '/archive', JSON.stringify({archived:true}));
+  })()`);
+  await until(`!(${row}) && !!(${section})`);
+  console.log("Work archive: right-click, archive, original rounds, restore, row action, and hub event passed.");
+}
 
 async function runUiRegression(page, url) {
   const js = (code) => page.evaluate(code);
@@ -260,7 +307,9 @@ try {
     noSandbox: !!process.env.CA_SHOT_NO_SANDBOX,
     onConsoleError: (msg) => console.error(msg),
   });
-  if (ui) {
+  if (workArchive) {
+    await runWorkArchive(page, baseUrl);
+  } else if (ui) {
     const result = await runUiRegression(page, baseUrl);
     if (outArg) {
       writeFileSync(outArg, JSON.stringify({ browser: page.browser, viewport: [1280, 800], ...result }, null, 2) + "\n");

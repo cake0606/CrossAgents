@@ -2524,6 +2524,7 @@ async fn run_history_outlives_the_run() {
         lead: AgentId::new(),
         created_at: now,
         updated_at: now,
+        archived_at: None,
     };
     store.insert_work(&work).await.unwrap();
     let run = Run {
@@ -2640,6 +2641,8 @@ async fn run_history_outlives_the_run() {
     assert_eq!(detail.history.len(), 1);
     assert_eq!(detail.history[0].run_id, run.id);
 
+    check_work_archive(&t, work, &run).await;
+
     // The run goes; the record stays, marked as deleted.
     store.delete_run(run.id).await.unwrap();
     let listed: ListHistoryResponse = t
@@ -2653,6 +2656,103 @@ async fn run_history_outlives_the_run() {
     assert_eq!(listed.history.len(), 1);
     assert!(listed.history[0].deleted);
     assert_eq!(listed.history[0].tasks.len(), 1);
+}
+
+async fn check_work_archive(t: &TestHub, work: crossagents_core::Work, run: &Run) {
+    use crossagents_api_types::{ListWorksResponse, WorkDetail};
+    use crossagents_core::{EventKind, RunStatus, Work, WorkId};
+
+    let store = t.hub.bus.store();
+    let active = Run {
+        id: crossagents_core::RunId::new(),
+        status: RunStatus::Running,
+        ..run.clone()
+    };
+    store.insert_run(&active).await.unwrap();
+    let detail_path = format!("/v1/works/{}", work.id);
+    let archive_path = format!("{detail_path}/archive");
+
+    let refused = t
+        .client
+        .post(t.url(&archive_path))
+        .bearer_auth(&t.hub.read_token)
+        .json(&json!({"archived": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(store.get_work(work.id).await.unwrap().archived_at.is_none());
+    let missing = t
+        .post(&format!("/v1/works/{}/archive", WorkId::new()))
+        .json(&json!({"archived": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let set_archive = async |archived: bool| {
+        t.post(&archive_path)
+            .json(&json!({"archived": archived}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Work>()
+            .await
+            .unwrap()
+    };
+    let archived = set_archive(true).await;
+    assert!(archived.archived_at.is_some());
+    let reopened = crossagents_store_sqlite::SqliteStore::open(&t.paths.db())
+        .await
+        .unwrap();
+    assert_eq!(
+        crossagents_core::Store::get_work(&reopened, work.id)
+            .await
+            .unwrap(),
+        archived
+    );
+    let listed: ListWorksResponse = t
+        .get("/v1/works")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.works, vec![archived.clone()]);
+    let detail: WorkDetail = t
+        .get(&detail_path)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail.work, archived);
+    assert_eq!(detail.runs.len(), 2);
+    assert!(detail.runs.contains(run));
+    assert!(detail.runs.contains(&active));
+    assert_eq!(detail.history.len(), 1);
+    assert_eq!(set_archive(true).await, archived);
+    let restored = set_archive(false).await;
+    assert_eq!(
+        restored,
+        Work {
+            archived_at: None,
+            ..archived.clone()
+        }
+    );
+    let events = store.events_since(0, 500).await.unwrap();
+    let changes: Vec<_> = events
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            EventKind::WorkUpdated { work } => Some(work),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes, vec![archived, restored]);
 }
 
 /// `GET /v1/background` lists every agent's reminders and watches by name, and

@@ -233,10 +233,24 @@ impl Orchestrator {
             lead,
             created_at: now,
             updated_at: now,
+            archived_at: None,
         };
         self.store().insert_work(&work).await?;
         self.publish(EventKind::WorkCreated { work: work.clone() })
             .await;
+        Ok(work)
+    }
+
+    /// Change only visibility. Share the next-round lock so concurrent updates to the
+    /// lead and archive state cannot overwrite each other.
+    pub async fn set_work_archived(&self, id: WorkId, archived: bool) -> Result<Work, CoreError> {
+        let _guard = self.lock_card(&format!("work:{id}")).await;
+        let mut work = self.store().get_work(id).await?;
+        if work.archived_at.is_some() != archived {
+            work.archived_at = archived.then(Utc::now);
+            self.store().update_work(&work).await?;
+            self.publish(EventKind::WorkUpdated { work: work.clone() }).await;
+        }
         Ok(work)
     }
 
