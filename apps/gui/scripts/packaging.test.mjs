@@ -43,6 +43,15 @@ test("the personal installer uses a separate application identity", () => {
   assert.equal(personalConf.mainBinaryName, "crossagents-personal");
 });
 
+test("signed Personal desktop builds use their own version-bound update channel", () => {
+  const signed = JSON.parse(readFileSync(new URL("src-tauri/tauri.personal.update.conf.json", guiDir), "utf8"));
+  assert.equal(personalConf.plugins?.updater, undefined);
+  assert.equal(signed.bundle.createUpdaterArtifacts, true);
+  assert.equal(signed.plugins.updater.requireSignedVersion, true);
+  assert.deepEqual(signed.plugins.updater.endpoints, ["https://github.com/cake0606/CrossAgents/releases/latest/download/personal-latest.json"]);
+  assert.match(Buffer.from(signed.plugins.updater.pubkey, "base64").toString("utf8"), /minisign public key/);
+});
+
 test("shared desktop Hub route allowlist validates cleanly and blocks sensitive routes", () => {
   assert.ok(Array.isArray(routes) && routes.length > 0);
   const compiled = routes.map((r) => {

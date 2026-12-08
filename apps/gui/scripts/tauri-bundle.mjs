@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -8,6 +9,20 @@ const repo = resolve(gui, "../..");
 const windows = process.platform === "win32";
 if (!windows && process.platform !== "darwin") throw new Error("Tauri desktop bundles are built on Windows or macOS");
 const personal = process.argv.includes("--personal");
+const personalUpdate = process.argv.includes("--personal-update");
+const updateEndpoint = process.env.CROSSAGENTS_TAURI_UPDATE_ENDPOINT;
+const updatePubkey = process.env.CROSSAGENTS_TAURI_UPDATE_PUBKEY;
+if (personal && (updateEndpoint || updatePubkey)) {
+  throw new Error("Do not configure the official desktop updater for a personal bundle");
+}
+if (personalUpdate && !personal) {
+  throw new Error("--personal-update requires --personal");
+}
+if (personalUpdate) {
+  // Use a separate key from the official release, even in a shell set up to sign official builds.
+  process.env.TAURI_SIGNING_PRIVATE_KEY = readFileSync(join(homedir(), ".tauri", "crossagents-personal.key"), "utf8").trim();
+  process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = process.env.CROSSAGENTS_PERSONAL_SIGNING_KEY_PASSWORD ?? "";
+}
 
 const host = execFileSync("rustc", ["-vV"], { cwd: repo, encoding: "utf8" })
   .split(/\r?\n/).find((line) => line.startsWith("host: "))?.slice(6);
@@ -43,11 +58,7 @@ npm(["exec", "--", "tsc", "--noEmit"]);
 npm(["exec", "--", "vite", "build", "--mode", "tauri", "--outDir", "dist-tauri"]);
 const configs = ["--config", "src-tauri/tauri.bundle.conf.json"];
 if (personal) configs.push("--config", "src-tauri/tauri.personal.conf.json");
-const updateEndpoint = process.env.CROSSAGENTS_TAURI_UPDATE_ENDPOINT;
-const updatePubkey = process.env.CROSSAGENTS_TAURI_UPDATE_PUBKEY;
-if (personal && (updateEndpoint || updatePubkey)) {
-  throw new Error("Do not configure the official desktop updater for a personal bundle");
-}
+if (personalUpdate) configs.push("--config", "src-tauri/tauri.personal.update.conf.json");
 if (updateEndpoint || updatePubkey) {
   const endpoint = updateEndpoint && new URL(updateEndpoint);
   if (!endpoint || endpoint.protocol !== "https:" || !updatePubkey || !process.env.TAURI_SIGNING_PRIVATE_KEY) {
