@@ -25,7 +25,7 @@ use crossagents_core::{
     PermissionPolicy, Role, SessionEvent, SessionEventKind, SessionSpec, StopReason, TurnOutcome,
 };
 use crossagents_drivers::cursor_native::CursorNativeDriver;
-use crossagents_drivers::locate::Cli;
+use crossagents_drivers::cursor_native::cli::exact_cli;
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -37,7 +37,7 @@ fn driver() -> CursorNativeDriver {
         .split_whitespace()
         .map(str::to_owned)
         .collect();
-    CursorNativeDriver::new("cursor", Cli::at(command), vec![])
+    CursorNativeDriver::new("cursor", exact_cli(command), vec![])
 }
 
 fn spec(
@@ -164,14 +164,21 @@ async fn smoke_resume_across_processes() {
     let driver = driver();
     let (spec_a, mut rx) = spec(dir.path(), vec![]);
     let session = driver.open(spec_a).await.unwrap();
-    turn(
+    let (_, _, events) = turn(
         &*session,
         &mut rx,
         "Remember the code word OKAPI-31. Reply with exactly: OK",
     )
     .await;
+    assert!(
+        events.iter().any(|event| matches!(event,
+            SessionEventKind::Usage { tokens: Some(tokens), .. } if tokens.total > 0
+        )),
+        "the real CLI did not report turn usage: {events:?}"
+    );
     let id = session.session_id().to_owned();
     // Cursor's per-turn process has exited; discard the in-memory session too.
+    session.shutdown().await;
     drop(session);
 
     let (mut spec_b, mut rx) = spec(dir.path(), vec![]);
@@ -226,6 +233,9 @@ async fn smoke_plugin_stdio_mcp_env() {
         events.iter().any(|event| matches!(
             event,
             SessionEventKind::ToolCall { title, .. } if title.contains("probe_ping")
+        ) || matches!(
+            event,
+            SessionEventKind::ToolCallUpdated { title: Some(title), .. } if title.contains("probe_ping")
         )),
         "probe_ping was not called: {events:?}"
     );
@@ -257,14 +267,15 @@ async fn smoke_interrupt_kills_process() {
             session.prompt(prompt).await
         }
     });
-    // ToolDetail carries shell arguments; Cursor classifies shell tools as `other`.
+    // Wait until the sleep tool has been dispatched before interrupting.
     let started = tokio::time::timeout(TURN_TIMEOUT, async {
         while let Some(event) = rx.recv().await {
             match event.kind {
                 SessionEventKind::ToolDetail { detail, .. }
                     if detail
-                        .arguments
+                        .command
                         .as_deref()
+                        .or(detail.arguments.as_deref())
                         .is_some_and(|a| a.contains("120")) =>
                 {
                     return true;

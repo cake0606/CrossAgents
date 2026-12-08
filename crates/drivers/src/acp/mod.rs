@@ -276,7 +276,13 @@ fn emit(events: &mpsc::UnboundedSender<SessionEvent>, kind: SessionEventKind) {
 impl AcpSession {
     /// Spawns the agent, performs the ACP handshake and opens a session.
     pub async fn start(opts: AcpOptions) -> Result<Self, CoreError> {
-        Self::start_inner(opts, None).await
+        Self::start_inner(opts, None, false).await
+    }
+
+    /// For Grok Build, launch flags already configure permissions. Select the requested
+    /// model strictly rather than starting a turn on the vendor default.
+    pub(crate) async fn start_grok(opts: AcpOptions) -> Result<Self, CoreError> {
+        Self::start_inner(opts, None, true).await
     }
 
     /// Opens the ACP side of an Antigravity conversation for an image turn.
@@ -285,12 +291,13 @@ impl AcpSession {
         opts: AcpOptions,
         image: ImageTurnOptions,
     ) -> Result<Self, CoreError> {
-        Self::start_inner(opts, Some(image)).await
+        Self::start_inner(opts, Some(image), false).await
     }
 
     async fn start_inner(
         opts: AcpOptions,
         image: Option<ImageTurnOptions>,
+        grok: bool,
     ) -> Result<Self, CoreError> {
         let AcpOptions {
             launch,
@@ -431,7 +438,7 @@ impl AcpSession {
             );
         }
 
-        if image.is_none() {
+        if image.is_none() && !grok {
             emit(
                 &events,
                 SessionEventKind::Started {
@@ -474,14 +481,33 @@ impl AcpSession {
             })
             .await
             .map_err(|_| CoreError::Agent("Antigravity ACP configuration timed out".into()))??;
-        } else {
-            this.configure(
-                &session,
-                permission,
-                model.as_deref(),
-                effort.as_deref(),
+        } else if grok {
+            match tokio::time::timeout(
+                INIT_TIMEOUT,
+                this.apply_model_and_effort(model.as_deref(), effort.as_deref(), true),
             )
-            .await;
+            .await
+            {
+                Ok(Ok(())) => emit(
+                    &this.events,
+                    SessionEventKind::Started {
+                        session_id: this.session_id.clone(),
+                    },
+                ),
+                Ok(Err(err)) => {
+                    this.shutdown().await;
+                    return Err(err);
+                }
+                Err(_) => {
+                    this.shutdown().await;
+                    return Err(CoreError::Agent(
+                        "Grok Build ACP model selection timed out".into(),
+                    ));
+                }
+            }
+        } else {
+            this.configure(&session, permission, model.as_deref(), effort.as_deref())
+                .await;
         }
         Ok(this)
     }
@@ -781,7 +807,49 @@ impl AcpSession {
 
     /// Sends one turn's blocks and waits for it to end.
     async fn run_prompt(&self, prompt: Vec<ContentBlock>) -> Result<TurnOutcome, CoreError> {
+        self.run_prompt_in_mode(prompt, None).await
+    }
+
+    pub(crate) async fn prompt_grok(
+        &self,
+        prompt: &Prompt,
+        mode: Option<&str>,
+    ) -> Result<TurnOutcome, CoreError> {
+        // Switch before every turn: a previous /plan or /ask must not change the default.
+        self.run_prompt_in_mode(
+            self.prompt_blocks(prompt, false).await?,
+            Some(mode.unwrap_or("default")),
+        )
+        .await
+    }
+
+    pub(crate) async fn set_model_grok(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), CoreError> {
         let _turn = self.turn.lock().await;
+        self.apply_model_and_effort(model, effort, true).await
+    }
+
+    async fn run_prompt_in_mode(
+        &self,
+        prompt: Vec<ContentBlock>,
+        mode: Option<&str>,
+    ) -> Result<TurnOutcome, CoreError> {
+        let _turn = self.turn.lock().await;
+        if let Some(mode) = mode {
+            self.peer
+                .request::<_, Value>(
+                    method::SESSION_SET_MODE,
+                    SetSessionModeRequest {
+                        session_id: self.session_id.clone(),
+                        mode_id: mode.to_owned(),
+                    },
+                )
+                .await
+                .map_err(|err| CoreError::Agent(format!("cannot select mode {mode}: {err}")))?;
+        }
         emit(
             &self.events,
             SessionEventKind::TurnStarted { turn_id: None },
@@ -797,23 +865,24 @@ impl AcpSession {
             )
             .await
             .map_err(|e| CoreError::Agent(e.to_string()))?;
-        if let Some(usage) = response.usage.as_ref() {
+        if let Some(usage) = response.usage() {
             let mut cumulative = self.cumulative_tokens.lock().await;
             if let Some(event) = prompt_usage_event(&mut cumulative, usage) {
                 emit(&self.events, event);
             }
         }
         let stop_reason = stop_reason(&response.stop_reason);
+        let turn_id = response.meta.and_then(|meta| meta.request_id);
         emit(
             &self.events,
             SessionEventKind::TurnCompleted {
-                turn_id: None,
+                turn_id: turn_id.clone(),
                 stop_reason,
             },
         );
         Ok(TurnOutcome {
             stop_reason,
-            turn_id: None,
+            turn_id,
         })
     }
 }
@@ -899,10 +968,9 @@ impl DriverSession for AcpSession {
             .await
             .map_err(|e| CoreError::Agent(e.to_string()))?;
         let used_tokens = response
-            .usage
-            .as_ref()
+            .usage()
             .is_some_and(|u| u.input_tokens > 0 || u.output_tokens > 0 || u.total_tokens > 0);
-        if let Some(usage) = response.usage.as_ref() {
+        if let Some(usage) = response.usage() {
             let mut cumulative = self.cumulative_tokens.lock().await;
             if let Some(event) = prompt_usage_event(&mut cumulative, usage) {
                 emit(&self.events, event);
@@ -982,11 +1050,16 @@ fn prompt_usage_event(
         usage.input_tokens.saturating_add(usage.output_tokens)
     };
     cumulative.input = cumulative.input.saturating_add(usage.input_tokens);
-    cumulative.cached_input = cumulative.cached_input.saturating_add(usage.cached_read_tokens);
+    cumulative.cached_input = cumulative
+        .cached_input
+        .saturating_add(usage.cached_read_tokens);
     cumulative.cache_write_input = cumulative
         .cache_write_input
         .saturating_add(usage.cached_write_tokens);
     cumulative.output = cumulative.output.saturating_add(usage.output_tokens);
+    cumulative.reasoning_output = cumulative
+        .reasoning_output
+        .saturating_add(usage.reasoning_tokens);
     cumulative.total = cumulative.total.saturating_add(turn_total);
     cumulative.requests = Some(cumulative.requests.unwrap_or(0).saturating_add(1));
     Some(SessionEventKind::Usage {
@@ -1340,6 +1413,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prompt_usage_accepts_grok_acp_metadata() {
+        let response: PromptResponse = serde_json::from_value(serde_json::json!({
+            "stopReason": "end_turn",
+            "_meta": {
+                "requestId": "request-1", "totalTokens": 15000,
+                "usage": {
+                    "inputTokens": 44000, "outputTokens": 200, "totalTokens": 44200,
+                    "cachedReadTokens": 36000, "cacheCreationTokens": 42,
+                    "reasoningTokens": 100
+                }
+            }
+        }))
+        .unwrap();
+        let mut total = TokenUsage::default();
+        assert!(prompt_usage_event(&mut total, response.usage().unwrap()).is_some());
+        assert_eq!(total.total, 44200);
+        assert_eq!(total.cached_input, 36000);
+        assert_eq!(total.cache_write_input, 42);
+        assert_eq!(total.reasoning_output, 100);
+        assert_eq!(
+            response.meta.unwrap().request_id.as_deref(),
+            Some("request-1")
+        );
+    }
+
+    #[test]
     fn bypass_prefers_allow_always_and_deny_rejects() {
         let options: Vec<PermissionOption> = serde_json::from_value(json!([
             { "optionId": "a1", "name": "Allow", "kind": "allow_once" },
@@ -1460,6 +1559,7 @@ mod tests {
             total_tokens: 44_305,
             cached_read_tokens: 20_000,
             cached_write_tokens: 1_000,
+            reasoning_tokens: 0,
         };
         let Some(SessionEventKind::Usage {
             used: used1,
@@ -1493,6 +1593,7 @@ mod tests {
             total_tokens: 0,
             cached_read_tokens: 15_000,
             cached_write_tokens: 0,
+            reasoning_tokens: 0,
         };
         let Some(SessionEventKind::Usage {
             used: used2,

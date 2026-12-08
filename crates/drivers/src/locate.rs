@@ -73,6 +73,13 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for PerOs<T> {
 }
 
 impl<T> PerOs<T> {
+    pub fn all(value: T) -> Self {
+        Self {
+            all: Some(value),
+            by_os: BTreeMap::new(),
+        }
+    }
+
     /// The value for this system.
     pub fn get(&self) -> Option<&T> {
         self.by_os.get(os_name()).or(self.all.as_ref())
@@ -806,6 +813,7 @@ struct VersionEntry {
     /// made every status read start another probe.
     modified: Option<SystemTime>,
     value: Option<String>,
+    banner: Option<String>,
     /// When a failed probe was made; `None` when it answered.
     failed_at: Option<Instant>,
 }
@@ -1018,6 +1026,20 @@ impl Cli {
         self.version_in(&Machine::default()).await
     }
 
+    /// Raw output of the version probe, for CLIs whose replacement has a different
+    /// product banner but uses the same command name.
+    pub async fn version_banner(&self) -> Option<String> {
+        let found = self.found()?;
+        let _ = self.version().await;
+        self.cache().version.as_ref().and_then(|entry| {
+            if entry.path == found.path && entry.modified == modified(&found.path) {
+                entry.banner.clone()
+            } else {
+                None
+            }
+        })
+    }
+
     /// [`Self::version`], on `machine` rather than this process's environment (tests).
     pub async fn version_in(&self, machine: &Machine) -> Option<String> {
         let found = self.found_in(machine)?;
@@ -1110,7 +1132,8 @@ impl Cli {
     /// cleared here, so a status read never reports a probe that is over. An answer is kept
     /// even when a refresh forgot this probe meanwhile: it is about the same (path, time).
     async fn ask(&self, probe: Option<u64>, found: Located) -> Option<String> {
-        let value = self.read_version(&found).await;
+        let banner = self.read_version(&found).await;
+        let value = banner.as_deref().and_then(parse_version);
         if let Some(id) = probe {
             self.release(id);
         }
@@ -1122,6 +1145,7 @@ impl Cli {
             modified,
             failed_at: value.is_none().then(Instant::now),
             value: value.clone(),
+            banner,
         });
         value
     }
@@ -1158,7 +1182,7 @@ impl Cli {
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push('\n');
         text.push_str(&String::from_utf8_lossy(&output.stderr));
-        parse_version(&text)
+        Some(text)
     }
 }
 
@@ -2300,6 +2324,7 @@ mod tests {
             path: found.path.clone(),
             modified: Some(modified),
             value: None,
+            banner: None,
             failed_at: Some(when),
         };
         cli.cache().version = Some(fail_at(Instant::now()));
@@ -2313,6 +2338,7 @@ mod tests {
             path: found.path.clone(),
             modified: Some(modified),
             value: Some("1.2.3".into()),
+            banner: None,
             failed_at: None,
         });
         assert_eq!(cli.known_version(&found), Some(Some("1.2.3".into())));
@@ -2322,6 +2348,7 @@ mod tests {
             path: found.path.clone(),
             modified: None,
             value: None,
+            banner: None,
             failed_at: Some(Instant::now()),
         });
         assert_eq!(cli.known_version(&found), None, "a different key: ask");

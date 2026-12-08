@@ -165,7 +165,11 @@ impl VendorRegistry {
                     id: "cursor",
                     manifest_toml: include_str!("../agents/cursor.toml"),
                     driver_factory: Some(Arc::new(CursorDriverFactory)),
-                    account_factory: Some(Box::new(|_| Arc::new(CursorAccounts::default()))),
+                    account_factory: Some(Box::new(|ctx| {
+                        Arc::new(CursorAccounts::with_cli(
+                            ctx.plugins.config("cursor").map(|config| config.cli()),
+                        ))
+                    })),
                     login_helper: None,
                     acp_command_validator: None,
                 },
@@ -397,12 +401,8 @@ impl DriverFactory for WithDriverFactory {
     }
     fn build(&self, ctx: &DriverBuildContext<'_>) -> Result<Arc<dyn Driver>, CoreError> {
         Ok(Arc::new(
-            WithNativeDriver::new(
-                ctx.plugin_name,
-                ctx.config.cli(),
-                ctx.config.models.clone(),
-            )
-            .pinned(ctx.pinned_models),
+            WithNativeDriver::new(ctx.plugin_name, ctx.config.cli(), ctx.config.models.clone())
+                .pinned(ctx.pinned_models),
         ))
     }
 }
@@ -413,11 +413,10 @@ impl DriverFactory for CursorDriverFactory {
         DriverKind::CURSOR_NATIVE
     }
     fn build(&self, ctx: &DriverBuildContext<'_>) -> Result<Arc<dyn Driver>, CoreError> {
-        Ok(Arc::new(CursorNativeDriver::new(
-            ctx.plugin_name,
-            ctx.config.cli(),
-            ctx.config.models.clone(),
-        )))
+        Ok(Arc::new(
+            CursorNativeDriver::new(ctx.plugin_name, ctx.config.cli(), ctx.config.models.clone())
+                .pinned(ctx.pinned_models),
+        ))
     }
 }
 

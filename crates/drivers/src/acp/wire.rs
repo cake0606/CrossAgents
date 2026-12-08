@@ -217,8 +217,10 @@ pub struct PromptUsage {
     pub total_tokens: u64,
     #[serde(default)]
     pub cached_read_tokens: u64,
-    #[serde(default)]
+    #[serde(default, alias = "cacheCreationTokens")]
     pub cached_write_tokens: u64,
+    #[serde(default)]
+    pub reasoning_tokens: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +229,23 @@ pub struct PromptResponse {
     pub stop_reason: String,
     #[serde(default)]
     pub usage: Option<PromptUsage>,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<PromptMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptMeta {
+    pub usage: Option<PromptUsage>,
+    pub request_id: Option<String>,
+}
+
+impl PromptResponse {
+    pub fn usage(&self) -> Option<&PromptUsage> {
+        self.usage
+            .as_ref()
+            .or_else(|| self.meta.as_ref()?.usage.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

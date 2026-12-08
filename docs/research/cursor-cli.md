@@ -2,7 +2,17 @@
 
 2026-11-02，对接 `cursor-native` 驱动前的协议梳理。**本文来自设计确认，不是本机实测**：写这份记录时本机没装 Cursor CLI，命令、事件名与参数以官方文档和设计讨论为准，未逐条跑过；下文标「已确认」的是设计阶段定下的结论，装好 CLI 后仍需按 [with-cli.md](with-cli.md) 的方式补一次实测（尤其 `--stream-partial-output` 的去重规则和 MCP 挂载）。
 
-## 结论
+## 新版统一 CLI（Grok Build）
+
+Windows 上验证的版本是 Grok Build `2.0.15`。安装器把 `agent.exe` 放在 `~/.grok/bin/`；它继续接受 Cursor 登录，但 `agent models` 把模型 ID 写成 `- composer-2.5`、`* grok-4.7 (default)`。CrossAgents 保留 `cursor` 插件名，优先用账号列表，未登记账号时也能从执行设备的 CLI 获取模型。
+
+旧 CLI 仍走 `create-chat` + `stream-json`。统一 CLI 则用 `agent --no-leader stdio`：无界面模式的 `--plugin-dir` 只加载 hooks，不能挂载会话 MCP。ACP 的 `session/new` 和 `session/resume` 可直接传递 MCP 配置；模型通过 `session/set_config_option` 选定，逐轮 token 来自 `session/prompt` 的 `_meta.usage`。`/ask` 和 `/plan` 都用统一 CLI 的只读 Ask 模式，避免其 Plan 模式允许部分写入。
+
+验证入口：`crates/drivers/tests/cursor_smoke.rs`。设置 `CROSSAGENTS_SMOKE_CURSOR` 为 `agent.exe` 的路径、`CROSSAGENTS_SMOKE_MODEL=grok-4.6`、`CROSSAGENTS_SMOKE_NEXT_MODEL=composer-2.5`，再运行该文件中的忽略测试。测试需要已登录，且会使用账号额度。
+
+## 旧版 Cursor CLI
+
+### 结论
 
 走 `agent -p --output-format stream-json --stream-partial-output`，每轮一个进程，会话靠 `--resume <chatId>` 在 Cursor 侧续上。输出是 NDJSON，一行一个事件，每行都带 `session_id`。驱动能拿到的比 Claude 侧少：没有逐次权限询问（只有 `--force`/`--yolo` 与 `--sandbox` 两档），没有 `--system-prompt`/`--user-rules`（开场说明得前置进第一条 prompt），没有 `--mcp-config`（MCP 只能从配置文件或临时 plugin 读），没有 cancel 子命令（打断只能杀进程）。stream-json 没有逐 token 事件，但终端 `result` 带 `usage`，驱动直接上报用量。因此能力表里 `permission_callback` 只能降级，`usage` 为 true。
 

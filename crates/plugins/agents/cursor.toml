@@ -13,14 +13,14 @@ fallback = ["auto", "sonnet-4-thinking", "gpt-5"]
 efforts = []
 
 [locate]
-commands = ["agent", "cursor-agent"]
+commands = ["cursor-agent", "agent", "grok"]
 version = ["--version"]
 
 [locate.paths]
-windows = ["~/.local/bin/agent", "~/.local/bin/cursor-agent"]
-linux = ["~/.local/bin/agent", "~/.local/bin/cursor-agent"]
+windows = ["~/.grok/bin/agent", "~/.grok/bin/grok", "~/.local/bin/agent", "~/.local/bin/cursor-agent", "~/AppData/Local/cursor-agent/agent"]
+linux = ["~/.grok/bin/agent", "~/.grok/bin/grok", "~/.local/bin/agent", "~/.local/bin/cursor-agent"]
 # https://docs.brew.sh/FAQ#why-should-i-install-homebrew-in-the-default-location
-macos = ["~/.local/bin/agent", "~/.local/bin/cursor-agent", "/opt/homebrew/bin/agent", "/usr/local/bin/agent", "/opt/homebrew/bin/cursor-agent", "/usr/local/bin/cursor-agent"]
+macos = ["~/.grok/bin/agent", "~/.grok/bin/grok", "~/.local/bin/agent", "~/.local/bin/cursor-agent", "/opt/homebrew/bin/agent", "/usr/local/bin/agent", "/opt/homebrew/bin/cursor-agent", "/usr/local/bin/cursor-agent"]
 
 [install]
 label = "Cursor CLI"

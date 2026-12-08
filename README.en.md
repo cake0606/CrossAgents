@@ -87,7 +87,7 @@ Manage multiple isolated vendor accounts side by side with live quota windows, c
 | **Codex** | `codex-native` | `codex app-server` protocol; multi-account login, one-click local Codex session import & live quota queries |
 | **Antigravity CLI** | `antigravity-native` | Persistent `agy` `stream-json` protocol; Google AI Pro / Ultra login, adaptive reasoning effort, native image & PDF attachment support without tearing down background tasks |
 | **Gemini CLI** | `gemini-native` | Native session & streaming driver; can also switch to `--experimental-acp` via `acp-generic` |
-| **Cursor CLI** | `cursor-native` | Native Cursor CLI sessions, reasoning variant pickers, permission controls & workspace ops |
+| **Cursor CLI / Grok Build** | `cursor-native` | One Cursor entry for the legacy CLI and the unified Grok Build CLI, with live models from the signed-in account |
 | **Qoder CLI** | `qoder-native` | `qodercli -p` (`stream-json`) with resume, cross-directory continuation, branching, approvals, context breakdown & quota; keeps `qodercli --acp` fallback |
 | **CodeBuddy / With** | `codebuddy-native` / `with-native` | Tencent CodeBuddy CLI (including [CN / i18n site isolation](docs/CODEBUDDY-SITES.md)) and With CLI |
 | **Any ACP Agent** | `acp-generic` | Any agent implementing [ACP](https://agentclientprotocol.com) (e.g., Goose) via `config.toml` or plugin manifests |

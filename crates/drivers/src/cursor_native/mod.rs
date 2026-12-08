@@ -8,6 +8,8 @@
 //! argument. A prompt past the command-line limit still goes in a file, and so does
 //! a newline when the pair cannot be found. The CLI does not read the prompt from stdin.
 
+pub mod cli;
+mod grok;
 pub mod wire;
 
 use std::path::{Path, PathBuf};
@@ -33,6 +35,7 @@ use crate::oneshot_stream::{
     OneshotTurnState,
 };
 use crate::process::without_internal_env;
+use cli::Flavor;
 use wire::{ChatArgs, Line, Turn};
 
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -51,6 +54,8 @@ pub struct CursorNativeDriver {
     name: String,
     cli: Cli,
     models: Vec<String>,
+    pinned: bool,
+    discovered_models: Mutex<Option<Vec<String>>>,
 }
 
 impl CursorNativeDriver {
@@ -59,7 +64,14 @@ impl CursorNativeDriver {
             name: name.into(),
             cli,
             models,
+            pinned: false,
+            discovered_models: Mutex::new(None),
         }
+    }
+
+    pub fn pinned(mut self, pinned: bool) -> Self {
+        self.pinned = pinned;
+        self
     }
 
     fn command(&self, spec: &SessionSpec) -> Result<Vec<String>, CoreError> {
@@ -73,6 +85,16 @@ impl CursorNativeDriver {
                     .unwrap_or_else(|| format!("the {} CLI is not installed", self.name)),
             )
         })
+    }
+
+    async fn flavor(&self, spec: &SessionSpec, command: &[String]) -> Flavor {
+        if spec.command.as_ref().is_some_and(|c| !c.is_empty())
+            && self.cli.command().as_deref() != Some(command)
+        {
+            Flavor::detect(&cli::exact_cli(command.to_vec())).await
+        } else {
+            Flavor::detect(&self.cli).await
+        }
     }
 }
 
@@ -101,7 +123,12 @@ impl Driver for CursorNativeDriver {
         }
     }
     fn models(&self) -> Vec<String> {
-        self.models.clone()
+        self.discovered_models
+            .lock()
+            .expect("cursor models")
+            .as_ref()
+            .unwrap_or(&self.models)
+            .clone()
     }
     fn installed(&self) -> bool {
         self.cli.installed()
@@ -116,10 +143,16 @@ impl Driver for CursorNativeDriver {
         })
     }
     async fn probe_cli(&self) {
-        let _ = self.cli.version().await;
+        if !self.pinned && let Some(command) = self.cli.command() {
+            let (_, models) = tokio::join!(self.cli.version(), cli::local_models(&command));
+            *self.discovered_models.lock().expect("cursor models") = models;
+        } else {
+            let _ = self.cli.version().await;
+        }
     }
     fn refresh_cli(&self) {
         self.cli.forget();
+        *self.discovered_models.lock().expect("cursor models") = None;
     }
     fn cli_places(&self) -> Vec<String> {
         self.cli.searched()
@@ -128,6 +161,9 @@ impl Driver for CursorNativeDriver {
     async fn open(&self, spec: SessionSpec) -> Result<Box<dyn DriverSession>, CoreError> {
         validate_platform_permission(cfg!(windows), spec.permission)?;
         let command = self.command(&spec)?;
+        if self.flavor(&spec, &command).await == Flavor::GrokBuild {
+            return grok::open(command, spec, None).await;
+        }
         let (program, args) = crate::argv::launch_command(&command, vec!["create-chat".into()])
             .ok_or_else(|| CoreError::Agent("empty Cursor launch command".into()))?;
         let mut create = Command::new(program);
@@ -209,7 +245,12 @@ impl Driver for CursorNativeDriver {
                 "Cursor create-chat did not return a chat id".into(),
             ));
         }
-        Ok(Box::new(CursorSession::new(id.into(), command, spec, true)?))
+        Ok(Box::new(CursorSession::new(
+            id.into(),
+            command,
+            spec,
+            true,
+        )?))
     }
 
     async fn resume(
@@ -219,6 +260,9 @@ impl Driver for CursorNativeDriver {
     ) -> Result<Box<dyn DriverSession>, CoreError> {
         validate_platform_permission(cfg!(windows), spec.permission)?;
         let command = self.command(&spec)?;
+        if self.flavor(&spec, &command).await == Flavor::GrokBuild {
+            return grok::open(command, spec, Some(session_id.to_owned())).await;
+        }
         Ok(Box::new(CursorSession::new(
             session_id.into(),
             command,
@@ -1322,7 +1366,10 @@ printf '%s\n' '{"type":"assistant","timestamp_ms":1,"message":{"content":[{"text
             parse_cursor_turn_mode("/ask how does auth work?"),
             (Some("ask"), "how does auth work?")
         );
-        assert_eq!(parse_cursor_turn_mode("normal message"), (None, "normal message"));
+        assert_eq!(
+            parse_cursor_turn_mode("normal message"),
+            (None, "normal message")
+        );
         assert_eq!(
             parse_cursor_turn_mode("/planner is not plan"),
             (None, "/planner is not plan")

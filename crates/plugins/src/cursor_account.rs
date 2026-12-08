@@ -32,6 +32,7 @@ use crossagents_core::{
     Account, AccountProvider, AccountProviderMeta, AccountStatus, CoreError, DataSource,
     LimitGroup, LoginCommand, ModelInfo, RateWindow, SessionUsage, mask_email,
 };
+use crossagents_drivers::cursor_native::cli::{Flavor, exact_cli, parse_models};
 use crossagents_drivers::locate::{Cli, os_name};
 use crossagents_drivers::process::{hide_console, resolve_program, system_proxy_env};
 use serde_json::Value;
@@ -77,6 +78,13 @@ impl Default for CursorAccounts {
 }
 
 impl CursorAccounts {
+    pub fn with_cli(cli: Option<Cli>) -> Self {
+        Self {
+            command: CliLookup::Live(cli),
+            live: Mutex::default(),
+        }
+    }
+
     pub fn new(command: Option<Vec<String>>) -> Self {
         Self {
             command: CliLookup::Fixed(command),
@@ -91,24 +99,40 @@ impl CursorAccounts {
         }
     }
 
+    async fn flavor(&self) -> Flavor {
+        match &self.command {
+            CliLookup::Live(Some(cli)) => Flavor::detect(cli).await,
+            CliLookup::Fixed(Some(command)) => Flavor::detect(&exact_cli(command.clone())).await,
+            _ => Flavor::Cursor,
+        }
+    }
+
     /// The environment that points the CLI at this account's own files, except for the
     /// machine-wide default login. Empty overrides are removal markers: the CLI commands
     /// started here and the login drop those variables, and an agent process gets them as
     /// empty, which the CLI reads as unset — so a hub-wide API key cannot win over this
     /// account's login.
-    fn env_for(&self, account: &Account) -> Vec<(String, String)> {
+    fn env_for(&self, account: &Account, flavor: Flavor) -> Vec<(String, String)> {
         if self
             .default_home()
             .is_some_and(|home| same_path(&home, &account.home))
         {
             return Vec::new();
         }
-        isolated_env(&account.home, os_name())
+        match flavor {
+            Flavor::Cursor => isolated_env(&account.home, os_name()),
+            Flavor::GrokBuild => grok_env(&account.home),
+        }
     }
 
     /// The CLI's answer to `args`, as text. An empty-value env entry means "do not let the
     /// child see this variable".
-    async fn output(&self, account: &Account, args: &[&str]) -> Result<String, String> {
+    async fn output(
+        &self,
+        account: &Account,
+        flavor: Flavor,
+        args: &[&str],
+    ) -> Result<String, String> {
         let Some(command) = self.command() else {
             return Err(NOT_INSTALLED.into());
         };
@@ -117,7 +141,7 @@ impl CursorAccounts {
             .ok_or_else(|| "empty Cursor command".to_owned())?;
         let mut child = tokio::process::Command::new(resolve_program(program));
         child.args(rest).args(args);
-        let env = self.env_for(account);
+        let env = self.env_for(account, flavor);
         for (key, value) in &env {
             if value.is_empty() {
                 child.env_remove(key);
@@ -154,7 +178,11 @@ impl CursorAccounts {
 
     async fn read_status(&self, account: &Account) -> (AccountStatus, Vec<ModelInfo>) {
         let mut status = blank_status();
-        let answer = match self.output(account, &["status", "--format", "json"]).await {
+        let flavor = self.flavor().await;
+        let answer = match self
+            .output(account, flavor, &["status", "--format", "json"])
+            .await
+        {
             Ok(text) => text,
             Err(err) => {
                 status.note = Some(err);
@@ -169,7 +197,7 @@ impl CursorAccounts {
             return (status, Vec::new());
         };
         read_status_json(&mut status, &value);
-        if status.logged_in {
+        if status.logged_in && flavor == Flavor::Cursor {
             apply_usage_result(&mut status, self.current_period_usage(account).await);
             // The plan is only a label here; a CLI that cannot say it leaves it empty.
             if status.plan.is_none() {
@@ -177,33 +205,26 @@ impl CursorAccounts {
             }
         }
         let models = if status.logged_in {
-            self.read_models(account).await
+            self.read_models(account, flavor).await
         } else {
             Vec::new()
         };
         (status, models)
     }
 
-    /// The models the login may use, as the CLI lists them; the description's list when
-    /// that fails (a login the CLI cannot ask, a CLI that does not know the command).
-    async fn read_models(&self, account: &Account) -> Vec<ModelInfo> {
-        match self.output(account, &["models"]).await {
-            Ok(text) => {
-                let models = models_of(&text);
-                if models.is_empty() {
-                    fallback_models()
-                } else {
-                    models
-                }
-            }
-            Err(_) => fallback_models(),
-        }
+    /// A failed Grok Build probe must not replace the live driver catalog with legacy aliases.
+    async fn read_models(&self, account: &Account, flavor: Flavor) -> Vec<ModelInfo> {
+        self.output(account, flavor, &["models"])
+            .await
+            .map(|text| models_of(&text))
+            .unwrap_or_default()
     }
 
     /// The CLI's login file for this account, under the same variables that move the login
     /// (see [`isolated_env`]); for the machine-wide login, the process's own values.
     fn auth_file(&self, account: &Account) -> Option<PathBuf> {
-        let env: HashMap<String, String> = self.env_for(account).into_iter().collect();
+        let env: HashMap<String, String> =
+            self.env_for(account, Flavor::Cursor).into_iter().collect();
         auth_file_in(os_name(), |key| {
             env.get(key)
                 .filter(|value| !value.is_empty())
@@ -271,7 +292,7 @@ impl CursorAccounts {
     /// every failure leaves the plan empty rather than failing the account.
     async fn read_plan(&self, account: &Account) -> Option<String> {
         let text = self
-            .output(account, &["about", "--format", "json"])
+            .output(account, Flavor::Cursor, &["about", "--format", "json"])
             .await
             .ok()?;
         let value: Value = serde_json::from_str(&text).ok()?;
@@ -465,47 +486,17 @@ fn millis(value: Option<&Value>) -> Option<i64> {
 ///
 /// Colours are dropped first (the CLI colours ids when it thinks it has a terminal).
 fn models_of(text: &str) -> Vec<ModelInfo> {
-    let text = plain(text);
-    let mut models = Vec::new();
-    let mut listed = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if !listed {
-            listed = line.starts_with("Available models");
-            continue;
-        }
-        // The list starts after a blank line and ends at one.
-        if line.is_empty() {
-            if models.is_empty() {
-                continue;
-            }
-            break;
-        }
-        if line.starts_with("Tip:") || line.starts_with("No models available") {
-            break;
-        }
-        // ` (current, default)` and the like say more about the login, not the model.
-        let entry = match line.rsplit_once(" (") {
-            Some((entry, flags)) if flags.ends_with(')') => entry,
-            _ => line,
-        };
-        let (id, name) = match entry.split_once(" - ") {
-            Some((id, name)) => (id.trim(), name.trim()),
-            None => (entry.trim(), ""),
-        };
-        if id.is_empty() || id.split_whitespace().count() != 1 {
-            continue;
-        }
-        models.push(ModelInfo {
-            id: id.to_owned(),
-            name: if name.is_empty() { id } else { name }.to_owned(),
+    parse_models(text)
+        .into_iter()
+        .map(|(id, name)| ModelInfo {
+            id,
+            name,
             description: None,
             context_window: None,
             credit_multiplier: None,
             efforts: None,
-        });
-    }
-    models
+        })
+        .collect()
 }
 
 /// The list `crates/plugins/agents/cursor.toml` names, for a login the CLI cannot list.
@@ -526,24 +517,6 @@ fn fallback_models() -> Vec<ModelInfo> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// `text` without ANSI escape sequences (the model list's colours).
-fn plain(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            for c in chars.by_ref() {
-                if c.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -580,6 +553,20 @@ fn isolated_env(home: &Path, os: &str) -> Vec<(String, String)> {
         ("CURSOR_API_KEY".to_owned(), String::new()),
         ("CURSOR_AUTH_TOKEN".to_owned(), String::new()),
     ]
+}
+
+fn grok_env(home: &Path) -> Vec<(String, String)> {
+    [
+        ("GROK_HOME", home.join("grok").display().to_string()),
+        ("GROK_AUTH", String::new()),
+        ("GROK_AUTH_PATH", String::new()),
+        ("XAI_API_KEY", String::new()),
+        ("CURSOR_API_KEY", String::new()),
+        ("CURSOR_AUTH_TOKEN", String::new()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect()
 }
 
 #[async_trait]
@@ -638,16 +625,19 @@ impl AccountProvider for CursorAccounts {
     /// The models the CLI listed when the status was last read; the description's list
     /// when it could not.
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {
-        if !self.live.lock().unwrap().contains_key(&account.home) {
-            self.status(account).await;
-        }
-        self.live
+        self.status(account).await;
+        let models = self
+            .live
             .lock()
             .unwrap()
             .get(&account.home)
             .map(|(_, _, models)| models.clone())
-            .filter(|models| !models.is_empty())
-            .unwrap_or_else(fallback_models)
+            .unwrap_or_default();
+        if models.is_empty() && self.flavor().await == Flavor::Cursor {
+            fallback_models()
+        } else {
+            models
+        }
     }
 
     /// `agent login`, told not to open the browser: it prints the page on stdout and waits
@@ -655,9 +645,13 @@ impl AccountProvider for CursorAccounts {
     async fn login_command(&self, account: &Account) -> LoginCommand {
         let mut command = self.command().unwrap_or_else(|| vec!["agent".into()]);
         command.push("login".into());
+        let flavor = self.flavor().await;
+        if flavor == Flavor::GrokBuild {
+            command.push("--device-auth".into());
+        }
         let mut env: Vec<_> = system_proxy_env()
             .into_iter()
-            .chain(self.env_for(account))
+            .chain(self.env_for(account, flavor))
             .chain([
                 ("NO_OPEN_BROWSER".to_owned(), "1".to_owned()),
                 // The login is the browser's, whatever the hub's environment says.
@@ -687,7 +681,7 @@ impl AccountProvider for CursorAccounts {
     }
 
     async fn agent_env(&self, account: &Account) -> Vec<(String, String)> {
-        self.env_for(account)
+        self.env_for(account, self.flavor().await)
     }
 }
 
@@ -787,6 +781,34 @@ mod tests {
     fn the_fallback_is_the_descriptions_list() {
         let ids: Vec<String> = fallback_models().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["auto", "sonnet-4-thinking", "gpt-5"]);
+    }
+
+    #[test]
+    fn unified_cli_models_use_unmodified_ids_and_isolate_a_second_login() {
+        let models = models_of(
+            "You are logged in with cursor.com.\n\nAvailable models:\n - auto-smart\n * grok-4.7 (default)\n - composer-2.5\n",
+        );
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["auto-smart", "grok-4.7", "composer-2.5"]
+        );
+        let provider = CursorAccounts::new(None);
+        if let Some(default) = provider.default_home() {
+            assert!(
+                provider
+                    .env_for(&account(&default), Flavor::GrokBuild)
+                    .is_empty()
+            );
+        }
+        let home = Path::new("accounts/cursor-work");
+        let env: BTreeMap<_, _> = provider
+            .env_for(&account(home), Flavor::GrokBuild)
+            .into_iter()
+            .collect();
+        assert_eq!(env["GROK_HOME"], home.join("grok").display().to_string());
+        assert_eq!(env["GROK_AUTH_PATH"], "");
+        assert_eq!(env["XAI_API_KEY"], "");
+        assert!(!env.contains_key("APPDATA"));
     }
 
     #[tokio::test]

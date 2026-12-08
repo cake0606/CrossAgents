@@ -824,6 +824,24 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn cursor_finds_grok_build_without_path() {
+        use crossagents_drivers::locate::Machine;
+        let home = tempfile::tempdir().unwrap();
+        let exe = home.path().join(".grok/bin/agent.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        let machine = Machine {
+            home: Some(home.path().into()),
+            path: Some(vec![]),
+            registry_path: Some(vec![]),
+            ..Machine::default()
+        };
+        let located = builtin::locator("cursor").unwrap().locate_in(&machine).unwrap();
+        assert_eq!(located.path, exe);
+    }
+
     /// What a session gets from a CodeBuddy that is not installed: the description's install
     /// hint, how to sign in, and why not WorkBuddy's copy -- the sentence the driver used to
     /// hard-code, word for word.

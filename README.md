@@ -87,7 +87,7 @@ CrossAgents 是一个本地优先的多 Agent 编码编排器与 Tauri 桌面工
 | **Codex** | `codex-native` | 基于 `codex app-server` 协议；支持多账号独立登录、本地 Codex 会话一键导入与实时额度查询 |
 | **Antigravity CLI** | `antigravity-native` | 基于 `agy` 常驻 `stream-json` 协议；支持 Google AI Pro / Ultra 登录、推理强度自适应、图片与 PDF 附件（不断开常驻进程） |
 | **Gemini CLI** | `gemini-native` | 原生驱动支持会话管理与流式输出；也可在配置中切换为 `--experimental-acp` 走通用 ACP |
-| **Cursor CLI** | `cursor-native` | 原生对接 Cursor CLI 会话、推理变体选择、权限控制与工作区操作 |
+| **Cursor CLI / Grok Build** | `cursor-native` | 同一个 Cursor 入口支持旧版 CLI 和新版 Grok Build，读取已登录账号的实时模型列表 |
 | **Qoder CLI** | `qoder-native` | 基于 `qodercli -p` 的 `stream-json` 控制协议，支持会话恢复、跨目录续聊、分叉、逐次审批、上下文拆解与额度查询；保留 `qodercli --acp` 兜底 |
 | **CodeBuddy / With** | `codebuddy-native` / `with-native` | 支持腾讯 CodeBuddy CLI（含[国内站与国际站独立登录](docs/CODEBUDDY-SITES.md)）与 With CLI |
 | **任意 ACP Agent** | `acp-generic` | 任何实现 [ACP 协议](https://agentclientprotocol.com) 的 Agent（如 Goose 等），通过 `config.toml` 或插件目录即可接入 |
