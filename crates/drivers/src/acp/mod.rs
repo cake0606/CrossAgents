@@ -4,6 +4,7 @@
 
 pub mod wire;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -251,8 +252,8 @@ pub struct AcpSession {
     process: crate::launch::ProcessHandle,
     pending_instructions: Mutex<Option<String>>,
     config_options: Mutex<Vec<Value>>,
-    /// Session-cumulative token counts aggregated across `session/prompt` responses.
-    cumulative_tokens: Mutex<TokenUsage>,
+    /// Shared context-window and cumulative token state across notifications and turns.
+    context: Arc<std::sync::Mutex<ContextState>>,
     /// Slash commands announced by the agent via `available_commands_update`.
     commands: Arc<std::sync::Mutex<Option<Vec<AgentCommand>>>>,
     /// When `Some`, a hub-initiated `/compact` is running; output text is captured here instead
@@ -330,11 +331,13 @@ impl AcpSession {
 
         let commands = Arc::new(std::sync::Mutex::new(None));
         let compacting = Arc::new(std::sync::Mutex::new(None));
+        let context = Arc::new(std::sync::Mutex::new(ContextState::default()));
         let handler = Arc::new(ClientHandler {
             events: events.clone(),
             permission,
             commands: Arc::clone(&commands),
             compacting: Arc::clone(&compacting),
+            context: Arc::clone(&context),
         });
         let (peer, reader) = RpcPeer::spawn(stdout, stdin, handler);
 
@@ -412,6 +415,7 @@ impl AcpSession {
                 NewSessionResponse {
                     session_id: id.clone(),
                     modes: response.modes,
+                    models: response.models,
                     config_options: response.config_options,
                 }
             } else {
@@ -448,6 +452,16 @@ impl AcpSession {
         }
         let resumed = resume_id.is_some();
         let initial_options = session.config_options.clone().unwrap_or_default();
+        {
+            let mut ctx = context.lock().expect("context lock");
+            if let Some(model_state) = init.model_state() {
+                ctx.ingest_model_state(&model_state);
+            }
+            if let Some(models) = session.models.as_ref() {
+                ctx.ingest_model_state(models);
+            }
+            ctx.ingest_config_options(&initial_options);
+        }
         let this = Self {
             peer,
             session_id: session.session_id.clone(),
@@ -456,7 +470,7 @@ impl AcpSession {
             // session already has them in its history.
             pending_instructions: Mutex::new(if resumed { None } else { instructions }),
             config_options: Mutex::new(initial_options),
-            cumulative_tokens: Mutex::new(TokenUsage::default()),
+            context,
             commands,
             compacting,
             turn: Mutex::new(()),
@@ -680,10 +694,18 @@ impl AcpSession {
                     .await
                 {
                     Ok(reply) => {
+                        self.context
+                            .lock()
+                            .expect("context lock")
+                            .set_model(&value.value);
                         if let Ok(parsed) =
                             serde_json::from_value::<SetSessionConfigOptionResponse>(reply)
                             && let Some(updated) = parsed.config_options
                         {
+                            self.context
+                                .lock()
+                                .expect("context lock")
+                                .ingest_config_options(&updated);
                             *options = updated;
                         }
                     }
@@ -695,6 +717,11 @@ impl AcpSession {
                         warn(msg);
                     }
                 }
+            } else {
+                self.context
+                    .lock()
+                    .expect("context lock")
+                    .set_model(&value.value);
             }
         }
 
@@ -865,11 +892,13 @@ impl AcpSession {
             )
             .await
             .map_err(|e| CoreError::Agent(e.to_string()))?;
-        if let Some(usage) = response.usage() {
-            let mut cumulative = self.cumulative_tokens.lock().await;
-            if let Some(event) = prompt_usage_event(&mut cumulative, usage) {
-                emit(&self.events, event);
-            }
+        if let Some(event) = self
+            .context
+            .lock()
+            .expect("context lock")
+            .on_prompt_response(&response)
+        {
+            emit(&self.events, event);
         }
         let stop_reason = stop_reason(&response.stop_reason);
         let turn_id = response.meta.and_then(|meta| meta.request_id);
@@ -970,11 +999,13 @@ impl DriverSession for AcpSession {
         let used_tokens = response
             .usage()
             .is_some_and(|u| u.input_tokens > 0 || u.output_tokens > 0 || u.total_tokens > 0);
-        if let Some(usage) = response.usage() {
-            let mut cumulative = self.cumulative_tokens.lock().await;
-            if let Some(event) = prompt_usage_event(&mut cumulative, usage) {
-                emit(&self.events, event);
-            }
+        if let Some(event) = self
+            .context
+            .lock()
+            .expect("context lock")
+            .on_prompt_response(&response)
+        {
+            emit(&self.events, event);
         }
         let reply = guard.take_reply();
         classify_compact_result(stop_reason(&response.stop_reason), used_tokens, &reply)
@@ -1031,15 +1062,245 @@ fn classify_compact_result(
     Ok(())
 }
 
+/// Tracks per-session context window size, occupancy, and cumulative token usage across
+/// ACP notifications (`usage_update`, `config_option_update`, `_meta.totalTokens`) and
+/// `session/prompt` responses.
+#[derive(Debug, Default)]
+struct ContextState {
+    /// Model context window sizes (in tokens) keyed by lowercased model id.
+    model_windows: HashMap<String, u64>,
+    /// Active model id for this session.
+    current_model: Option<String>,
+    /// Latest known context window occupancy (tokens in active prompt/history).
+    used: u64,
+    /// Latest known context window size (tokens).
+    size: u64,
+    /// Latest cumulative dollar cost reported via `usage_update`.
+    cost_usd: Option<f64>,
+    /// Session-cumulative token counts aggregated across `session/prompt` responses.
+    cumulative_tokens: TokenUsage,
+    /// Whether any non-empty `PromptUsage` has been observed in this session.
+    saw_tokens: bool,
+    /// Last `(used, size)` pair emitted by a metadata-only notification, for deduplication.
+    last_emitted_window: Option<(u64, u64)>,
+}
+
+impl ContextState {
+    fn ingest_model_state(&mut self, state: &ModelState) {
+        for model in &state.available_models {
+            let id = model.model_id.trim();
+            if !id.is_empty()
+                && let Some(window) = model.context_window()
+            {
+                self.model_windows.insert(id.to_ascii_lowercase(), window);
+            }
+        }
+        if let Some(current) = state
+            .current_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.set_model(current);
+        }
+    }
+
+    fn ingest_config_options(&mut self, options: &[Value]) {
+        if let Some(opt) =
+            find_select_option(options, |id, cat| cat == Some("model") || id == "model")
+            && !opt.current.trim().is_empty()
+        {
+            self.set_model(&opt.current);
+        }
+    }
+
+    fn set_model(&mut self, model: &str) {
+        let model = model.trim();
+        if model.is_empty() {
+            return;
+        }
+        self.current_model = Some(model.to_owned());
+        if let Some(window) = self.lookup_window(model) {
+            self.size = window;
+        } else if !self.model_windows.is_empty() {
+            self.size = 0;
+        }
+    }
+
+    fn lookup_window(&self, model: &str) -> Option<u64> {
+        let lower = model.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        let lookup_variant = |candidate: &str| -> Option<u64> {
+            if let Some(&size) = self.model_windows.get(candidate) {
+                return Some(size);
+            }
+            let without_fast = candidate.strip_suffix("-fast").unwrap_or(candidate);
+            if let Some(&size) = self.model_windows.get(without_fast) {
+                return Some(size);
+            }
+            if let Some((base, _)) = wire::split_effort_suffix(without_fast)
+                && let Some(&size) = self.model_windows.get(base)
+            {
+                return Some(size);
+            }
+            for suffix in ["-extra-high", "-minimal", "-none"] {
+                if let Some(base) = without_fast.strip_suffix(suffix)
+                    && let Some(&size) = self.model_windows.get(base)
+                {
+                    return Some(size);
+                }
+            }
+            None
+        };
+        lookup_variant(&lower)
+            .or_else(|| lower.strip_prefix("cursor-").and_then(lookup_variant))
+    }
+
+    fn effective_size(&self, model_override: Option<&str>) -> u64 {
+        if let Some(window) = model_override.and_then(|m| self.lookup_window(m)) {
+            return window;
+        }
+        if let Some(window) = self
+            .current_model
+            .as_deref()
+            .and_then(|m| self.lookup_window(m))
+        {
+            return window;
+        }
+        self.size
+    }
+
+    fn tokens_snapshot(&self) -> Option<TokenUsage> {
+        self.saw_tokens.then(|| self.cumulative_tokens.clone())
+    }
+
+    fn on_usage_update(
+        &mut self,
+        used: u64,
+        size: u64,
+        cost_usd: Option<f64>,
+    ) -> SessionEventKind {
+        self.used = used;
+        if size > 0 {
+            self.size = size;
+        }
+        if cost_usd.is_some() {
+            self.cost_usd = cost_usd;
+        }
+        let effective_size = if size > 0 {
+            size
+        } else {
+            self.effective_size(None)
+        };
+        if used > 0 && effective_size > 0 {
+            self.last_emitted_window = Some((used, effective_size));
+        }
+        SessionEventKind::Usage {
+            used,
+            size: effective_size,
+            cost_usd: self.cost_usd,
+            tokens: self.tokens_snapshot(),
+        }
+    }
+
+    fn on_notification_meta(&mut self, meta: Option<&Value>) -> Option<SessionEventKind> {
+        let total_tokens = meta?
+            .get("totalTokens")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)?;
+        self.used = total_tokens;
+        let size = self.effective_size(None);
+        if size == 0 {
+            return None;
+        }
+        self.size = size;
+        if self.last_emitted_window == Some((total_tokens, size)) {
+            return None;
+        }
+        self.last_emitted_window = Some((total_tokens, size));
+        Some(SessionEventKind::Usage {
+            used: total_tokens,
+            size,
+            cost_usd: self.cost_usd,
+            tokens: self.tokens_snapshot(),
+        })
+    }
+
+    fn on_prompt_response(&mut self, response: &PromptResponse) -> Option<SessionEventKind> {
+        let meta_model = response
+            .meta
+            .as_ref()
+            .and_then(|m| m.model_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let meta_total_tokens = response
+            .meta
+            .as_ref()
+            .and_then(|m| m.total_tokens)
+            .filter(|&n| n > 0);
+        if let Some(total_tokens) = meta_total_tokens {
+            self.used = total_tokens;
+        }
+        let size = self.effective_size(meta_model);
+        if size > 0 {
+            self.size = size;
+        }
+        let (used, window_size) = if size > 0 && self.used > 0 {
+            (self.used, size)
+        } else {
+            (0, 0)
+        };
+        if let Some(usage) = response.usage()
+            && let Some(event) = prompt_usage_event_with_context(
+                &mut self.cumulative_tokens,
+                usage,
+                used,
+                window_size,
+                self.cost_usd,
+            )
+        {
+            self.saw_tokens = true;
+            if used > 0 && window_size > 0 {
+                self.last_emitted_window = Some((used, window_size));
+            }
+            return Some(event);
+        }
+        if meta_total_tokens.is_some() && used > 0 && window_size > 0 {
+            self.last_emitted_window = Some((used, window_size));
+            return Some(SessionEventKind::Usage {
+                used,
+                size: window_size,
+                cost_usd: self.cost_usd,
+                tokens: self.tokens_snapshot(),
+            });
+        }
+        None
+    }
+}
+
 /// Accumulates per-turn `session/prompt` token usage into session-cumulative [`TokenUsage`].
 ///
 /// `PromptUsage` aggregates tokens across all requests in a single turn and does not carry context
-/// window occupancy, so `used` and `size` stay 0 (real occupancy only comes from `usage_update`).
-/// Gateways such as Qoder already include cached tokens in `input_tokens`, so cached counts are
-/// tracked separately without adding them into `input`.
+/// window occupancy, so `used` and `size` stay 0 unless real occupancy is known from
+/// `usage_update` or `_meta.totalTokens` + model window metadata. Gateways such as Qoder already
+/// include cached tokens in `input_tokens`, so cached counts are tracked separately without adding
+/// them into `input`.
+#[cfg(test)]
 fn prompt_usage_event(
     cumulative: &mut TokenUsage,
     usage: &PromptUsage,
+) -> Option<SessionEventKind> {
+    prompt_usage_event_with_context(cumulative, usage, 0, 0, None)
+}
+
+fn prompt_usage_event_with_context(
+    cumulative: &mut TokenUsage,
+    usage: &PromptUsage,
+    used: u64,
+    size: u64,
+    cost_usd: Option<f64>,
 ) -> Option<SessionEventKind> {
     if usage.input_tokens == 0 && usage.output_tokens == 0 && usage.total_tokens == 0 {
         return None;
@@ -1063,9 +1324,9 @@ fn prompt_usage_event(
     cumulative.total = cumulative.total.saturating_add(turn_total);
     cumulative.requests = Some(cumulative.requests.unwrap_or(0).saturating_add(1));
     Some(SessionEventKind::Usage {
-        used: 0,
-        size: 0,
-        cost_usd: None,
+        used,
+        size,
+        cost_usd,
         tokens: Some(cumulative.clone()),
     })
 }
@@ -1112,6 +1373,7 @@ struct ClientHandler {
     permission: PermissionPolicy,
     commands: Arc<std::sync::Mutex<Option<Vec<AgentCommand>>>>,
     compacting: Arc<std::sync::Mutex<Option<String>>>,
+    context: Arc<std::sync::Mutex<ContextState>>,
 }
 
 #[async_trait]
@@ -1136,19 +1398,49 @@ impl RpcHandler for ClientHandler {
         let Ok(note) = serde_json::from_value::<SessionNotification>(params) else {
             return;
         };
+        if note.update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update")
+            && let Some(opts) = note.update.get("configOptions").and_then(Value::as_array)
+        {
+            self.context
+                .lock()
+                .expect("context lock")
+                .ingest_config_options(opts);
+        }
         if let Some(commands) = parse_available_commands(&note.update) {
             *self.commands.lock().expect("commands lock") = Some(commands);
+            if let Some(kind) = self
+                .context
+                .lock()
+                .expect("context lock")
+                .on_notification_meta(note.meta.as_ref())
+            {
+                let _ = self
+                    .events
+                    .send(SessionEvent::with_raw(kind, note.update));
+            }
             return;
         }
         {
             let mut compacting = self.compacting.lock().expect("compacting lock");
             if let Some(reply) = compacting.as_mut() {
+                let mut emitted_usage = false;
                 if let Some(kind) = parse_update(&note.update) {
                     match kind {
-                        SessionEventKind::Usage { .. } => {
+                        SessionEventKind::Usage {
+                            used,
+                            size,
+                            cost_usd,
+                            ..
+                        } => {
+                            emitted_usage = true;
+                            let kind = self
+                                .context
+                                .lock()
+                                .expect("context lock")
+                                .on_usage_update(used, size, cost_usd);
                             let _ = self
                                 .events
-                                .send(SessionEvent::with_raw(kind, note.update));
+                                .send(SessionEvent::with_raw(kind, note.update.clone()));
                         }
                         SessionEventKind::Output {
                             stream: OutputStream::Text,
@@ -1157,11 +1449,49 @@ impl RpcHandler for ClientHandler {
                         _ => {}
                     }
                 }
+                if !emitted_usage
+                    && let Some(kind) = self
+                        .context
+                        .lock()
+                        .expect("context lock")
+                        .on_notification_meta(note.meta.as_ref())
+                {
+                    let _ = self
+                        .events
+                        .send(SessionEvent::with_raw(kind, note.update));
+                }
                 return;
             }
         }
         let detail = parse_detail(&note.update);
+        let mut emitted_usage = false;
         if let Some(kind) = parse_update(&note.update) {
+            let kind = match kind {
+                SessionEventKind::Usage {
+                    used,
+                    size,
+                    cost_usd,
+                    ..
+                } => {
+                    emitted_usage = true;
+                    self.context
+                        .lock()
+                        .expect("context lock")
+                        .on_usage_update(used, size, cost_usd)
+                }
+                other => other,
+            };
+            let _ = self
+                .events
+                .send(SessionEvent::with_raw(kind, note.update.clone()));
+        }
+        if !emitted_usage
+            && let Some(kind) = self
+                .context
+                .lock()
+                .expect("context lock")
+                .on_notification_meta(note.meta.as_ref())
+        {
             let _ = self
                 .events
                 .send(SessionEvent::with_raw(kind, note.update.clone()));
@@ -1688,11 +2018,13 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let commands = Arc::new(std::sync::Mutex::new(None));
         let compacting = Arc::new(std::sync::Mutex::new(None));
+        let context = Arc::new(std::sync::Mutex::new(ContextState::default()));
         let handler = ClientHandler {
             events: tx,
             permission: PermissionPolicy::Bypass,
             commands: Arc::clone(&commands),
             compacting: Arc::clone(&compacting),
+            context: Arc::clone(&context),
         };
 
         handler
@@ -1797,6 +2129,269 @@ mod tests {
         assert!(matches!(
             classify_compact_result(StopReason::Cancelled, false, ""),
             Err(CoreError::Agent(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn grok_context_window_reports_occupancy_mid_turn_at_prompt_end_and_across_model_switches()
+    {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let commands = Arc::new(std::sync::Mutex::new(None));
+        let compacting = Arc::new(std::sync::Mutex::new(None));
+        let context = Arc::new(std::sync::Mutex::new(ContextState::default()));
+
+        let model_state: ModelState = serde_json::from_value(json!({
+            "currentModelId": "grok-4.7",
+            "availableModels": [
+                {
+                    "modelId": "auto-smart",
+                    "_meta": { "totalContextTokens": 256000 }
+                },
+                {
+                    "modelId": "grok-4.7",
+                    "_meta": { "totalContextTokens": 256000, "contextWindows": [256000, 500000] }
+                },
+                {
+                    "modelId": "gemini-4-neon",
+                    "_meta": { "totalContextTokens": 300000, "contextWindows": [300000, 1000000] }
+                },
+                {
+                    "modelId": "gpt-5.5",
+                    "_meta": { "totalContextTokens": 272000 }
+                },
+                {
+                    "modelId": "muse-spark-1.3",
+                    "_meta": { "totalContextTokens": 300000 }
+                }
+            ]
+        }))
+        .unwrap();
+        {
+            let mut ctx = context.lock().unwrap();
+            ctx.ingest_model_state(&model_state);
+            assert_eq!(ctx.lookup_window("cursor-grok-4.7-high-fast"), Some(256_000));
+            assert_eq!(ctx.lookup_window("gpt-5.5-extra-high-fast"), Some(272_000));
+            assert_eq!(ctx.lookup_window("gpt-5.5-none-fast"), Some(272_000));
+            assert_eq!(ctx.lookup_window("muse-spark-1.3-minimal"), Some(300_000));
+            ctx.set_model("gemini-4-neon");
+        }
+
+        let handler = ClientHandler {
+            events: tx,
+            permission: PermissionPolicy::Bypass,
+            commands: Arc::clone(&commands),
+            compacting: Arc::clone(&compacting),
+            context: Arc::clone(&context),
+        };
+
+        // Mid-turn notification on `available_commands_update` with `_meta.totalTokens`.
+        handler
+            .notification(
+                method::SESSION_UPDATE,
+                json!({
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [{ "name": "compact", "description": "Compress" }]
+                    },
+                    "_meta": { "totalTokens": 16632 }
+                }),
+            )
+            .await;
+        assert_eq!(commands.lock().unwrap().as_ref().unwrap()[0].name, "compact");
+        let mid = rx.try_recv().expect("mid-turn usage event");
+        assert_eq!(
+            mid.kind,
+            SessionEventKind::Usage {
+                used: 16_632,
+                size: 300_000,
+                cost_usd: None,
+                tokens: None,
+            }
+        );
+
+        // Duplicate mid-turn notification with same totalTokens does not spam.
+        handler
+            .notification(
+                method::SESSION_UPDATE,
+                json!({
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": [{ "name": "compact", "description": "Compress" }]
+                    },
+                    "_meta": { "totalTokens": 16632 }
+                }),
+            )
+            .await;
+        assert!(rx.try_recv().is_err());
+
+        // Turn 1 completes: 2 model calls summed in `_meta.usage` (33346), while
+        // `_meta.totalTokens` reports actual context occupancy (16714).
+        let turn1: PromptResponse = serde_json::from_value(json!({
+            "stopReason": "end_turn",
+            "_meta": {
+                "requestId": "req-1",
+                "modelId": "gemini-4-neon",
+                "totalTokens": 16714,
+                "usage": {
+                    "inputTokens": 33183,
+                    "outputTokens": 163,
+                    "totalTokens": 33346,
+                    "cachedReadTokens": 14886,
+                    "cacheCreationTokens": 0,
+                    "reasoningTokens": 117
+                }
+            }
+        }))
+        .unwrap();
+        let ev1 = context
+            .lock()
+            .unwrap()
+            .on_prompt_response(&turn1)
+            .expect("turn 1 usage");
+        assert_eq!(
+            ev1,
+            SessionEventKind::Usage {
+                used: 16_714,
+                size: 300_000,
+                cost_usd: None,
+                tokens: Some(TokenUsage {
+                    input: 33_183,
+                    cached_input: 14_886,
+                    cache_write_input: 0,
+                    output: 163,
+                    reasoning_output: 117,
+                    total: 33_346,
+                    requests: Some(1),
+                }),
+            }
+        );
+
+        // Next turn mid-turn `_meta.totalTokens` preserves cumulative tokens.
+        handler
+            .notification(
+                method::SESSION_UPDATE,
+                json!({
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": []
+                    },
+                    "_meta": { "totalTokens": 18500 }
+                }),
+            )
+            .await;
+        let mid2 = rx.try_recv().expect("turn 2 mid-turn usage");
+        assert!(matches!(
+            mid2.kind,
+            SessionEventKind::Usage {
+                used: 18_500,
+                size: 300_000,
+                tokens: Some(ref t),
+                ..
+            } if t.total == 33_346
+        ));
+
+        // Runtime model switch via `config_option_update` updates the window size.
+        handler
+            .notification(
+                method::SESSION_UPDATE,
+                json!({
+                    "sessionId": "s1",
+                    "update": {
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": [{
+                            "id": "model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": "grok-4.7",
+                            "options": [
+                                { "value": "grok-4.7", "name": "Grok 4.7" },
+                                { "value": "gemini-4-neon", "name": "Gemini 4 Neon" }
+                            ]
+                        }]
+                    }
+                }),
+            )
+            .await;
+        let turn2: PromptResponse = serde_json::from_value(json!({
+            "stopReason": "end_turn",
+            "_meta": {
+                "modelId": "grok-4.7-high-fast",
+                "totalTokens": 20000,
+                "usage": {
+                    "inputTokens": 19950,
+                    "outputTokens": 50,
+                    "totalTokens": 20000
+                }
+            }
+        }))
+        .unwrap();
+        let ev2 = context
+            .lock()
+            .unwrap()
+            .on_prompt_response(&turn2)
+            .expect("turn 2 usage");
+        assert!(matches!(
+            ev2,
+            SessionEventKind::Usage {
+                used: 20_000,
+                size: 256_000,
+                tokens: Some(ref t),
+                ..
+            } if t.total == 53_346 && t.requests == Some(2)
+        ));
+    }
+
+    #[test]
+    fn prompt_response_preserves_usage_update_window_and_leaves_unknown_window_zero() {
+        // Case 1: ACP agent sends `usage_update`, then `session/prompt` returns `PromptUsage`
+        // without `_meta.totalTokens` -> window occupancy & size must not be reset to 0.
+        let mut with_window = ContextState::default();
+        let mid = with_window.on_usage_update(12_000, 200_000, Some(0.12));
+        assert_eq!(
+            mid,
+            SessionEventKind::Usage {
+                used: 12_000,
+                size: 200_000,
+                cost_usd: Some(0.12),
+                tokens: None,
+            }
+        );
+        let resp: PromptResponse = serde_json::from_value(json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 25_000,
+                "outputTokens": 300,
+                "totalTokens": 25_300
+            }
+        }))
+        .unwrap();
+        let end = with_window.on_prompt_response(&resp).expect("prompt usage");
+        assert!(matches!(
+            end,
+            SessionEventKind::Usage {
+                used: 12_000,
+                size: 200_000,
+                cost_usd: Some(c),
+                tokens: Some(ref t),
+            } if (c - 0.12).abs() < 1e-9 && t.total == 25_300
+        ));
+
+        // Case 2: ACP agent only sends `PromptUsage` without any window info -> stays 0/0.
+        let mut without_window = ContextState::default();
+        let end_bare = without_window
+            .on_prompt_response(&resp)
+            .expect("bare prompt usage");
+        assert!(matches!(
+            end_bare,
+            SessionEventKind::Usage {
+                used: 0,
+                size: 0,
+                cost_usd: None,
+                tokens: Some(ref t),
+            } if t.total == 25_300
         ));
     }
 }

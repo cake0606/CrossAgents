@@ -113,6 +113,10 @@ impl DriverSession for GrokSession {
         self.0.interrupt().await
     }
 
+    async fn compact(&self) -> Result<(), CoreError> {
+        self.0.compact().await
+    }
+
     async fn shutdown(&self) {
         self.0.shutdown().await
     }

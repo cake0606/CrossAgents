@@ -97,6 +97,67 @@ pub struct InitializeResponse {
     pub agent_capabilities: AgentCapabilities,
     #[serde(default)]
     pub agent_info: Option<Implementation>,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<Value>,
+}
+
+impl InitializeResponse {
+    /// Extracts `_meta.modelState` when the agent advertises model metadata at `initialize`.
+    pub fn model_state(&self) -> Option<ModelState> {
+        let raw = self.meta.as_ref()?.get("modelState")?;
+        serde_json::from_value(raw.clone()).ok()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelState {
+    #[serde(default)]
+    pub current_model_id: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<AvailableModel>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvailableModel {
+    #[serde(default, alias = "id")]
+    pub model_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub total_context_tokens: Option<u64>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<Value>,
+}
+
+impl AvailableModel {
+    /// Best-known context window size (in tokens) reported for this model, if any.
+    pub fn context_window(&self) -> Option<u64> {
+        if let Some(n) = self.total_context_tokens.filter(|&n| n > 0) {
+            return Some(n);
+        }
+        if let Some(n) = self.context_window.filter(|&n| n > 0) {
+            return Some(n);
+        }
+        let meta = self.meta.as_ref()?;
+        for key in [
+            "totalContextTokens",
+            "contextWindow",
+            "context_window",
+            "maxContextTokens",
+            "max_context_tokens",
+        ] {
+            if let Some(n) = meta.get(key).and_then(Value::as_u64).filter(|&n| n > 0) {
+                return Some(n);
+            }
+        }
+        meta.get("contextWindows")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().filter_map(Value::as_u64).find(|&n| n > 0))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +212,8 @@ pub struct NewSessionResponse {
     pub session_id: String,
     #[serde(default)]
     pub modes: Option<SessionModeState>,
+    #[serde(default)]
+    pub models: Option<ModelState>,
     /// Kept loose: see [`find_select_option`].
     #[serde(default)]
     pub config_options: Option<Vec<Value>>,
@@ -159,7 +222,11 @@ pub struct NewSessionResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeSessionResponse {
+    #[serde(default)]
     pub modes: Option<SessionModeState>,
+    #[serde(default)]
+    pub models: Option<ModelState>,
+    #[serde(default)]
     pub config_options: Option<Vec<Value>>,
 }
 
@@ -233,11 +300,19 @@ pub struct PromptResponse {
     pub meta: Option<PromptMeta>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptMeta {
+    #[serde(default)]
     pub usage: Option<PromptUsage>,
+    #[serde(default)]
     pub request_id: Option<String>,
+    /// Current context window occupancy (tokens in active prompt/history) after the turn.
+    #[serde(default)]
+    pub total_tokens: Option<u64>,
+    /// Concrete model id that served the turn (useful when `auto-smart` routes dynamically).
+    #[serde(default)]
+    pub model_id: Option<String>,
 }
 
 impl PromptResponse {
@@ -260,6 +335,8 @@ pub struct SessionNotification {
     pub session_id: String,
     /// Parsed by `sessionUpdate` in the session handler; unknown kinds are skipped.
     pub update: Value,
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -475,5 +552,71 @@ mod tests {
         assert_eq!(usage.total_tokens, 23097);
         assert_eq!(usage.cached_read_tokens, 22528);
         assert_eq!(usage.cached_write_tokens, 0);
+    }
+
+    #[test]
+    fn parses_model_state_context_windows_and_prompt_meta() {
+        let init: InitializeResponse = serde_json::from_value(json!({
+            "protocolVersion": 1,
+            "_meta": {
+                "modelState": {
+                    "currentModelId": "grok-4.7",
+                    "availableModels": [
+                        {
+                            "modelId": "grok-4.7",
+                            "name": "Grok 4.7",
+                            "_meta": { "totalContextTokens": 256000, "contextWindows": [256000, 500000] }
+                        },
+                        {
+                            "modelId": "gemini-4-neon",
+                            "name": "Gemini 4 Neon",
+                            "_meta": { "totalContextTokens": 300000, "contextWindows": [300000, 1000000] }
+                        },
+                        {
+                            "modelId": "fallback-array",
+                            "_meta": { "contextWindows": [128000, 256000] }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let state = init.model_state().expect("modelState");
+        assert_eq!(state.current_model_id.as_deref(), Some("grok-4.7"));
+        assert_eq!(state.available_models[0].context_window(), Some(256_000));
+        assert_eq!(state.available_models[1].context_window(), Some(300_000));
+        assert_eq!(state.available_models[2].context_window(), Some(128_000));
+
+        let prompt: PromptResponse = serde_json::from_value(json!({
+            "stopReason": "end_turn",
+            "_meta": {
+                "requestId": "req-1",
+                "modelId": "gemini-4-neon",
+                "totalTokens": 16714,
+                "usage": {
+                    "inputTokens": 33183,
+                    "outputTokens": 163,
+                    "totalTokens": 33346,
+                    "cachedReadTokens": 14886,
+                    "reasoningTokens": 117
+                }
+            }
+        }))
+        .unwrap();
+        let meta = prompt.meta.as_ref().expect("_meta");
+        assert_eq!(meta.model_id.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(meta.total_tokens, Some(16_714));
+        assert_eq!(prompt.usage().unwrap().total_tokens, 33_346);
+
+        let note: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": { "sessionUpdate": "available_commands_update", "availableCommands": [] },
+            "_meta": { "totalTokens": 16632 }
+        }))
+        .unwrap();
+        assert_eq!(
+            note.meta.as_ref().and_then(|m| m.get("totalTokens")).and_then(Value::as_u64),
+            Some(16_632)
+        );
     }
 }

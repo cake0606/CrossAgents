@@ -25,7 +25,7 @@ use crossagents_core::{
     PermissionPolicy, Role, SessionEvent, SessionEventKind, SessionSpec, StopReason, TurnOutcome,
 };
 use crossagents_drivers::cursor_native::CursorNativeDriver;
-use crossagents_drivers::cursor_native::cli::exact_cli;
+use crossagents_drivers::cursor_native::cli::{Flavor, exact_cli};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -312,12 +312,17 @@ async fn smoke_interrupt_kills_process() {
     session.shutdown().await;
 }
 
-// Both installed CLI versions emit a `usage` object on the terminal `result`
-// stream-json event; the driver turns it into an `agent.usage` event. This smoke
-// proves that `result.usage` channel end-to-end against a signed-in CLI.
+// Both installed CLI versions emit token usage; Grok Build (unified CLI over ACP)
+// also reports model context window size and live occupancy via `_meta.totalTokens`.
 #[tokio::test]
 #[ignore = "needs an installed, signed-in Cursor CLI"]
 async fn smoke_reports_token_usage() {
+    let command: Vec<String> = std::env::var("CROSSAGENTS_SMOKE_CURSOR")
+        .unwrap_or_else(|_| "agent".into())
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let flavor = Flavor::detect(&exact_cli(command)).await;
     let dir = tempfile::tempdir().unwrap();
     let (spec, mut rx) = spec(dir.path(), vec![]);
     let session = driver().open(spec).await.unwrap();
@@ -332,5 +337,19 @@ async fn smoke_reports_token_usage() {
         )),
         "no agent.usage with tokens.total>0: {streamed} {events:?}"
     );
+    if flavor == Flavor::GrokBuild {
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SessionEventKind::Usage {
+                    used,
+                    size,
+                    tokens: Some(tokens),
+                    ..
+                } if *used > 0 && *size > 0 && tokens.total > 0
+            )),
+            "Grok Build did not report context window (used>0 && size>0): {streamed} {events:?}"
+        );
+    }
     session.shutdown().await;
 }
