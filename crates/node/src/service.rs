@@ -61,11 +61,21 @@ impl DriverSource for SingleDriverSource {
 /// (e.g. rewriting the hub's `crossagents mcp` binary & URL for a remote execution node).
 pub type SpecRewriter = Arc<dyn Fn(&mut SessionSpec) + Send + Sync>;
 
+/// Optional async pre-launch hook called on every inbound [`SessionSpec`] (covering `Open`,
+/// `Resume`, `Adopt`, and `Fork`) before invoking a local driver. Returning `Err` aborts session
+/// launch without falling back (e.g. enforcing explicit account bindings and egress proxy policies
+/// on the execution node).
+#[async_trait]
+pub trait SpecPreparer: Send + Sync {
+    async fn prepare(&self, spec: &mut SessionSpec) -> Result<(), CoreError>;
+}
+
 /// A node: drivers by name, the sessions it runs, and the frames the hub has not acked.
 pub struct NodeService {
     source: Arc<dyn DriverSource>,
     register: RegisterInfo,
     spec_rewriter: Option<SpecRewriter>,
+    spec_preparer: Option<Arc<dyn SpecPreparer>>,
 }
 
 impl NodeService {
@@ -74,6 +84,7 @@ impl NodeService {
             source,
             register: RegisterInfo::local(),
             spec_rewriter: None,
+            spec_preparer: None,
         }
     }
 
@@ -89,6 +100,13 @@ impl NodeService {
         self
     }
 
+    /// Runs async validation and environment preparation (e.g. local account & proxy resolution)
+    /// on every [`SessionSpec`] right before invoking a local driver.
+    pub fn with_spec_preparer(mut self, preparer: Arc<dyn SpecPreparer>) -> Self {
+        self.spec_preparer = Some(preparer);
+        self
+    }
+
     /// Serves connections until the link's accepting end goes away. Agent processes keep
     /// running while no hub is connected: their frames go into the unacked cache.
     pub async fn run(self, server: Arc<dyn TransportServer>) {
@@ -100,6 +118,7 @@ impl NodeService {
             next_handle: AtomicU64::new(0),
             next_ask: AtomicU64::new(0),
             spec_rewriter: self.spec_rewriter.clone(),
+            spec_preparer: self.spec_preparer.clone(),
         });
         let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Inbound>();
         let mut frames: BTreeMap<u64, ToHub> = BTreeMap::new();
@@ -191,6 +210,7 @@ struct Shared {
     next_handle: AtomicU64,
     next_ask: AtomicU64,
     spec_rewriter: Option<SpecRewriter>,
+    spec_preparer: Option<Arc<dyn SpecPreparer>>,
 }
 
 impl Shared {
@@ -427,7 +447,7 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
         } => {
             let driver = source.driver(&plugin, driver.as_deref())?;
             let handle = shared.new_handle();
-            let (spec, events) = make_spec(shared, &handle, *spec);
+            let (spec, events) = prepare_spec(shared, &handle, *spec).await?;
             let session: Arc<dyn DriverSession> = Arc::from(driver.open(spec).await?);
             let (info, state) = finish_open(shared, handle, session, events);
             Ok((WireReply::Session { session: info }, None, Some(state)))
@@ -440,7 +460,7 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
         } => {
             let driver = source.driver(&plugin, driver.as_deref())?;
             let handle = shared.new_handle();
-            let (spec, events) = make_spec(shared, &handle, *spec);
+            let (spec, events) = prepare_spec(shared, &handle, *spec).await?;
             let session: Arc<dyn DriverSession> =
                 Arc::from(driver.resume(&session_id, spec).await?);
             let (info, state) = finish_open(shared, handle, session, events);
@@ -455,7 +475,7 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
         } => {
             let driver = source.driver(&plugin, driver.as_deref())?;
             let handle = shared.new_handle();
-            let (spec, events) = make_spec(shared, &handle, *spec);
+            let (spec, events) = prepare_spec(shared, &handle, *spec).await?;
             match driver.adopt(&session_id, turn_running, spec).await? {
                 Some(session) => {
                     let session: Arc<dyn DriverSession> = Arc::from(session);
@@ -522,7 +542,7 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
         } => {
             let state = shared.session(&session)?;
             let handle = shared.new_handle();
-            let (spec, events) = make_spec(shared, &handle, *spec);
+            let (spec, events) = prepare_spec(shared, &handle, *spec).await?;
             let forked: Arc<dyn DriverSession> =
                 Arc::from(state.session.fork(at_turn.as_deref(), spec).await?);
             let (info, forked_state) = finish_open(shared, handle, forked, events);
@@ -588,12 +608,12 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
 }
 
 /// The spec the driver opens with: the node's event channel, and the `Ask` handler when the
-/// hub said it has one.
-fn make_spec(
+/// hub said it has one. Runs the optional sync rewriter and async pre-launch preparer.
+async fn prepare_spec(
     shared: &Arc<Shared>,
     handle: &str,
     wire: WireSpec,
-) -> (SessionSpec, mpsc::UnboundedReceiver<SessionEvent>) {
+) -> Result<(SessionSpec, mpsc::UnboundedReceiver<SessionEvent>), CoreError> {
     let (events, receiver) = mpsc::unbounded_channel();
     let handler = wire.permissions.then(|| {
         Arc::new(AskHandler {
@@ -616,7 +636,10 @@ fn make_spec(
     if let Some(rewrite) = &shared.spec_rewriter {
         rewrite(&mut spec);
     }
-    (spec, receiver)
+    if let Some(preparer) = &shared.spec_preparer {
+        preparer.prepare(&mut spec).await?;
+    }
+    Ok((spec, receiver))
 }
 
 fn finish_open(
@@ -856,6 +879,7 @@ mod tests {
             next_handle: AtomicU64::new(0),
             next_ask: AtomicU64::new(0),
             spec_rewriter: None,
+            spec_preparer: None,
         });
         let (events, mut emitted) = mpsc::unbounded_channel();
         let handler = AskHandler {

@@ -27,6 +27,8 @@ mod tests {
         let run = crossagents_core::Run {
             origin_chat_id: None,
             work_id: None,
+            node: None,
+            worktrees_root: None,
             continuation: None,
             id: RunId::new(),
             title: "给 send 加附件".into(),

@@ -574,6 +574,11 @@ impl Runtime {
         self
     }
 
+    /// Returns the attached remote node registry, if any.
+    pub fn remote_nodes(&self) -> Option<&Arc<crate::remote_nodes::RemoteNodes>> {
+        self.remote_nodes.as_ref()
+    }
+
     /// Best-effort target OS for `agent`: the connected remote node's OS when `agent.node`
     /// names a remote node (`DeviceOs::Other` when that node is offline or its OS is unknown),
     /// or `DeviceOs::current()` for local agents.
@@ -1133,6 +1138,44 @@ impl Runtime {
     /// to work with its conversation (docs/tasks/S1.md §3.1).
     async fn open(&self, agent: &Agent, carry: bool) -> Result<(), CoreError> {
         let agent = agent.clone();
+        // Guardrail: never silently degrade an explicit account binding on an older remote node
+        // that does not advertise local account resolution & egress enforcement.
+        if let Some(node) = agent
+            .node
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(crate::builtin_node::LOCAL))
+            && let Some(account_id) = agent
+                .config
+                .get("account")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let supported = match &self.remote_nodes {
+                Some(nodes) => {
+                    nodes
+                        .has_capability(node, crossagents_node::CAPABILITY_ACCOUNT_BINDING)
+                        .await
+                }
+                None => false,
+            };
+            if !supported {
+                let message = format!(
+                    "节点 {node:?} 不支持多账号隔离绑定（账号 {account_id:?}），已拒绝启动以避免静默退回默认账号；请升级该节点或取消显式账号绑定"
+                );
+                publish(
+                    &self.bus,
+                    EventKind::AgentError {
+                        id: agent.id,
+                        message: message.clone(),
+                    },
+                )
+                .await;
+                set_status(&self.bus, agent.id, AgentStatus::Error).await;
+                return Err(CoreError::Agent(message));
+            }
+        }
         let resolved = match self.resolve_driver(&agent).await {
             Ok(resolved) => resolved,
             Err(CoreError::NotFound { .. }) => {

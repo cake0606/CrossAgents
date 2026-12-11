@@ -25,12 +25,12 @@ use chrono::Utc;
 use crossagents_api_types::{
     ApiError, ErrorCode, FileContentResponse, FileEntry, FileGitChange, FileKind,
     FileSearchResponse, FileStatusEntry, FileStatusResponse, FileTreeResponse, ListNodesResponse,
-    NodeDirEntry, NodeDirsResponse, NodeEditFileRequest, NodeEditFileResponse, NodeExecRequest,
-    NodeExecResponse, NodeListFilesRequest, NodeListFilesResponse, NodeReadFileRequest,
-    NodeReadFileResponse, NodeReadMediaRequest, NodeRpcOp, NodeRpcReply, NodeSearchFilesRequest,
-    NodeSearchFilesResponse, NodeWriteFileRequest, NodeWriteFileResponse, RemoteNodeInfo,
-    ResolvePathsRequest, ResolvePathsResponse, ResolvedPath, ToolInfo,
-    MediaContent,
+    MediaContent, NodeDirEntry, NodeDirsResponse, NodeEditFileRequest, NodeEditFileResponse,
+    NodeExecRequest, NodeExecResponse, NodeListFilesRequest, NodeListFilesResponse,
+    NodeReadFileRequest, NodeReadFileResponse, NodeReadMediaRequest, NodeRpcOp, NodeRpcReply,
+    NodeSearchFilesRequest, NodeSearchFilesResponse, NodeSnapshotUpload, NodeWriteFileRequest,
+    NodeWriteFileResponse, RemoteNodeInfo, ResolvePathsRequest, ResolvePathsResponse, ResolvedPath,
+    TerminalFrame, ToolInfo,
 };
 use crossagents_core::{Agent, CoreError, Device, DeviceKind, DeviceLevel, DeviceOs};
 use futures::Stream;
@@ -62,6 +62,14 @@ pub fn node_channel_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route(
             "/v1/node/frames",
             post(node_frames).layer(DefaultBodyLimit::max(NODE_FRAME_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/node/snapshot",
+            post(node_snapshot).layer(DefaultBodyLimit::max(NODE_FRAME_BODY_LIMIT)),
+        )
+        .route(
+            "/v1/node/terminal-frames/{id}",
+            post(node_terminal_frame).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route_layer(middleware::from_fn_with_state(state, require_node_token))
 }
@@ -160,6 +168,8 @@ struct NodeStreamQuery {
     #[serde(default)]
     chats_dir: String,
     #[serde(default)]
+    worktrees_dir: String,
+    #[serde(default)]
     version: String,
 }
 
@@ -169,6 +179,7 @@ async fn node_stream(
     Query(q): Query<NodeStreamQuery>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let chats_dir = q.chats_dir.trim();
+    let worktrees_dir = q.worktrees_dir.trim();
     let info = RemoteNodeInfo {
         id: authed.device.id.clone(),
         name: authed.device.name.clone(),
@@ -194,6 +205,7 @@ async fn node_stream(
         },
         default_cwd: q.cwd.trim().to_owned(),
         chats_dir: (!chats_dir.is_empty()).then(|| chats_dir.to_owned()),
+        worktrees_dir: (!worktrees_dir.is_empty()).then(|| worktrees_dir.to_owned()),
         version: if q.version.trim().is_empty() {
             "unknown".into()
         } else {
@@ -202,7 +214,10 @@ async fn node_stream(
         connected_at: Utc::now(),
         local: false,
         online: true,
+        capabilities: Vec::new(),
         plugins: Vec::new(),
+        plugins_updated_at: None,
+        accounts_updated_at: None,
     };
 
     let (mut rx, registration) = state.remote_nodes.register(info.clone()).await;
@@ -259,6 +274,35 @@ async fn node_frames(
         StatusCode::NO_CONTENT
     } else {
         StatusCode::CONFLICT
+    }
+}
+
+async fn node_snapshot(
+    State(state): State<Arc<AppState>>,
+    Extension(authed): Extension<AuthedNode>,
+    Json(upload): Json<NodeSnapshotUpload>,
+) -> ApiResult<StatusCode> {
+    state
+        .remote_nodes
+        .record_snapshot(&authed.device.id, upload)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn node_terminal_frame(
+    State(state): State<Arc<AppState>>,
+    Extension(authed): Extension<AuthedNode>,
+    Path(id): Path<String>,
+    Json(frame): Json<TerminalFrame>,
+) -> StatusCode {
+    if state
+        .remote_nodes
+        .feed_terminal_frame(&authed.device.id, &id, frame)
+        .await
+    {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
     }
 }
 

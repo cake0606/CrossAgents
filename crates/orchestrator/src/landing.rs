@@ -63,7 +63,8 @@ impl Orchestrator {
             .inplace_checks_dir(run)
             .await
             .unwrap_or_else(|| self.integration_path(run));
-        if run.landed.is_some() || !dir.exists() {
+        let ws = self.ws_for(run);
+        if run.landed.is_some() || !ws.dir_exists(&dir).await {
             return Ok(());
         }
         let tasks = self.store.list_tasks(run.id).await?;
@@ -75,7 +76,9 @@ impl Orchestrator {
         // What the checks are about, taken before they run: for a lead in the person's
         // directory that is the content, since there is no commit to bind them to.
         let snapshot = self.checks_snapshot_of(run).await;
-        let checks = project::run_checks(&dir)
+        let checks = ws
+            .read_checks(&dir)
+            .await
             .map_err(|e| CoreError::Conflict(format!("{e}; fix it, then call {tool} again")))?;
         // Not checked is said as such, never left to read as passed.
         if checks.checks.is_empty() {
@@ -85,8 +88,7 @@ impl Orchestrator {
         }
         // What the run changes against its base, so that a check scoped to other paths is
         // skipped. Not knowing (an error) runs them all.
-        let changed = self
-            .ws_for(run)
+        let changed = ws
             .changed_files(&dir, &run.base_branch)
             .await
             .unwrap_or_else(|err| {
@@ -105,10 +107,30 @@ impl Orchestrator {
                 )
                 .await;
         }
-        let results = self
-            .verifier
-            .check_within(&dir, &commands, checks.timeout)
-            .await;
+        let results = if run.node.is_some() {
+            let mut out = Vec::with_capacity(commands.len());
+            for cmd in &commands {
+                let res = ws
+                    .exec_check(&dir, cmd, checks.timeout)
+                    .await
+                    .unwrap_or(crossagents_core::CheckResult {
+                        command: cmd.clone(),
+                        passed: false,
+                        exit_code: None,
+                        output: "remote check execution unavailable".into(),
+                    });
+                let passed = res.passed;
+                out.push(res);
+                if !passed {
+                    break;
+                }
+            }
+            out
+        } else {
+            self.verifier
+                .check_within(&dir, &commands, checks.timeout)
+                .await
+        };
         self.record_checks(run.id, ChecksState::Ran, results.clone(), snapshot)
             .await?;
         if all_passed(&results) {
@@ -444,28 +466,27 @@ impl Orchestrator {
             ));
         }
         if !run.in_place {
+            let ws = self.ws_for(run);
             // A finished run has no integration worktree any more; check the branch out again.
             let shared = self.integration_path(run);
             // An earlier round can still be landed independently while the retained lead
             // is on a later branch. Never commit or switch that lead's checkout for it.
             let historical =
-                shared.exists() && self.workspaces.current_branch(&shared).await? != run.branch;
+                ws.dir_exists(&shared).await && ws.current_branch(&shared).await? != run.branch;
             let integration = if historical {
                 crate::workspace::worktree_path(
-                    &self.config.worktrees,
+                    self.worktrees_root_for(run),
                     &crate::engine::short(run.id),
                     "landing",
                 )
             } else {
                 shared
             };
-            if !integration.exists() {
-                self.workspaces
-                    .checkout(&run.repo, &run.branch, &integration)
-                    .await?;
+            if !ws.dir_exists(&integration).await {
+                ws.checkout(&run.repo, &run.branch, &integration).await?;
             }
             if let Synced::Conflicts { files, detail } =
-                self.workspaces.sync_base(&integration, &baseline).await?
+                ws.sync_base(&integration, &baseline).await?
             {
                 if historical {
                     return Err(CoreError::Conflict(format!(

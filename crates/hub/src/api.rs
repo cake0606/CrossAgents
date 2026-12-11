@@ -1100,7 +1100,33 @@ async fn create_agent(
     }
     let mut profile = req.profile.normalized()?;
     crate::avatars::assign_new(&state.home, state.store(), &mut profile).await?;
-    if remote_node.is_none()
+    if let Some(node) = &remote_node
+        && let Some(account) = req
+            .config
+            .get("account")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        if !state
+            .remote_nodes
+            .has_capability(&node.id, crossagents_node::CAPABILITY_ACCOUNT_BINDING)
+            .await
+        {
+            return Err(AppError::bad_request(format!(
+                "节点 {} 版本较旧，不支持多账号隔离绑定（账号 {account:?}）；请先升级该节点，或清除账号绑定使用默认登录",
+                node.name
+            )));
+        }
+        if let Some(existing) = state.remote_nodes.find_account(&node.id, account).await
+            && existing.account.provider != req.plugin
+        {
+            return Err(AppError::bad_request(format!(
+                "节点 {} 上的账号 {account:?} 属于 {}，不能绑定到 {}",
+                node.name, existing.account.provider, req.plugin
+            )));
+        }
+    } else if remote_node.is_none()
         && let Some(account) = req.config.get("account").and_then(|v| v.as_str())
     {
         state.accounts.check_binding(&req.plugin, account).await?;
@@ -1108,13 +1134,49 @@ async fn create_agent(
     let id = AgentId::new();
     let mut config = req.config;
     let cwd = if let Some(node) = &remote_node {
-        if req.worktree == Some(true) {
-            return Err(AppError::bad_request(
-                "远程节点暂不支持自动创建独立 Git worktree",
-            ));
-        }
         let raw = req.cwd.trim();
-        if raw.is_empty() {
+        if req.worktree == Some(true) {
+            if raw.is_empty() {
+                return Err(AppError::bad_request(
+                    "创建远程独立 Git worktree 需要先指定仓库目录",
+                ));
+            }
+            if !state
+                .remote_nodes
+                .has_capability(&node.id, crossagents_node::CAPABILITY_WORKSPACES)
+                .await
+            {
+                return Err(AppError::bad_request(format!(
+                    "节点 {} 版本较旧，暂不支持远程创建独立 Git worktree（请升级该节点后重试）",
+                    node.name
+                )));
+            }
+            let short = id.to_string().chars().take(8).collect::<String>();
+            let resp: crossagents_api_types::NodeChatWorktreeResponse = state
+                .remote_nodes
+                .call(
+                    &node.id,
+                    crossagents_api_types::NodeRpcOp::Workspace(
+                        crossagents_api_types::NodeWorkspaceOp::ChatWorktreeCreate {
+                            repo: raw.to_owned(),
+                            short_id: short,
+                        },
+                    ),
+                    Duration::from_secs(60),
+                )
+                .await?;
+            if let Some(obj) = config.as_object_mut() {
+                obj.insert(
+                    "worktree".into(),
+                    serde_json::json!({
+                        "repo": resp.repo,
+                        "branch": resp.branch,
+                        "path": resp.path,
+                    }),
+                );
+            }
+            PathBuf::from(resp.path)
+        } else if raw.is_empty() {
             if let Some(chats) = node.chats_dir.as_deref().filter(|s| !s.is_empty()) {
                 let sep = if node.os.eq_ignore_ascii_case("windows") {
                     '\\'
@@ -2418,7 +2480,11 @@ async fn list_plugins(
     {
         let plugins = state
             .remote_nodes
-            .remote_plugins_with(node, Some(state.runtime.plugins()))
+            .remote_plugins_with(
+                node,
+                Some(state.runtime.plugins()),
+                Some(state.models.as_ref()),
+            )
             .await?;
         return Ok(Json(ListPluginsResponse { plugins }));
     }
@@ -2558,7 +2624,7 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
         name: name.to_owned(),
         models,
         all_models: all.clone(),
-        shown: state.models.shown(name),
+        shown: state.models.shown_for(name, &all),
         models_pinned: registry.models_pinned(name),
         driver: d.kind(),
         capabilities: d.capabilities(),
@@ -2592,38 +2658,173 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
     }
 }
 
-/// Picks the models a plugin offers (the settings page); `null` offers them all.
+#[derive(Debug, Default, Deserialize)]
+struct NodeQuery {
+    #[serde(default)]
+    node: Option<String>,
+}
+
+fn remote_node_param(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim)
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(crate::builtin_node::LOCAL))
+}
+
+async fn refresh_remote_accounts_snapshot(state: &AppState, node_id: &str) {
+    if let Ok(accounts) = state
+        .remote_nodes
+        .call::<Vec<AccountQuota>>(
+            node_id,
+            crossagents_api_types::NodeRpcOp::AccountQuotaSnapshot { refresh: true },
+            Duration::from_secs(30),
+        )
+        .await
+    {
+        let _ = state
+            .remote_nodes
+            .record_snapshot(
+                node_id,
+                crossagents_api_types::NodeSnapshotUpload {
+                    accounts: Some(accounts),
+                    observed_at: Some(Utc::now()),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+}
+
+/// Picks the models a plugin offers (the settings page): supports incremental `enable`/`disable`,
+/// `reset: true`, or legacy full-list `shown` (`null` offers them all), and optional target `node`.
 async fn set_plugin_models(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    Query(query): Query<NodeQuery>,
     Json(req): Json<SetPluginModelsRequest>,
 ) -> ApiResult<Json<PluginInfo>> {
-    let driver = state
-        .runtime
-        .plugins()
-        .get(&name)
-        .ok_or_else(|| CoreError::NotFound {
+    let target_node = remote_node_param(req.node.as_deref().or(query.node.as_deref())).map(str::to_owned);
+    let registry = state.runtime.plugins();
+
+    let visible_all: Vec<String> = if let Some(node) = target_node.as_deref() {
+        let remote_list = state
+            .remote_nodes
+            .remote_plugins_with(node, Some(registry), Some(state.models.as_ref()))
+            .await?;
+        let found = remote_list
+            .into_iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "plugin",
+                id: name.clone(),
+            })?;
+        found.all_models
+    } else {
+        let _driver = registry.get(&name).ok_or_else(|| CoreError::NotFound {
             kind: "plugin",
             id: name.clone(),
         })?;
-    state.models.set(&name, req.shown)?;
+        crate::models::available(registry, &state.accounts, &name).await
+    };
+
+    if req.reset == Some(true) {
+        state.models.reset(&name)?;
+    } else if req.enable.is_some() || req.disable.is_some() {
+        let enable = req.enable.unwrap_or_default();
+        let disable = req.disable.unwrap_or_default();
+        state
+            .models
+            .patch(&name, &enable, &disable, Some(&visible_all))?;
+    } else {
+        state.models.set(&name, req.shown)?;
+    }
+
     state
         .bus
         .publish(EventKind::PluginChanged { name: name.clone() })
         .await?;
+
+    if let Some(node) = target_node.as_deref() {
+        let remote_list = state
+            .remote_nodes
+            .remote_plugins_with(node, Some(registry), Some(state.models.as_ref()))
+            .await?;
+        let updated = remote_list
+            .into_iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "plugin",
+                id: name.clone(),
+            })?;
+        return Ok(Json(updated));
+    }
+
+    let driver = registry.get(&name).ok_or_else(|| CoreError::NotFound {
+        kind: "plugin",
+        id: name.clone(),
+    })?;
     Ok(Json(plugin_info(&state, driver.as_ref()).await))
 }
 
 /// `POST /v1/plugins/refresh`: looks for the CLIs again and asks each its version, in the
 /// background (docs/DESIGN.md §9.3). `202` at once, never waiting for a subprocess; every
 /// probe that ends publishes `plugin.changed`, so a client re-reads `GET /v1/plugins` and
-/// its rows turn into what the machine has now. `?plugin=<name>` looks for just that one.
+/// its rows turn into what the machine has now. `?plugin=<name>` looks for just that one,
+/// and `?node=<id>` targets a connected remote node.
 ///
-/// Admin: it runs the CLIs' version commands here, as install and upgrade do.
+/// Admin: it runs the CLIs' version commands on the target machine.
 async fn refresh_plugins(
     State(state): State<Arc<AppState>>,
     Query(query): Query<RefreshPluginsQuery>,
 ) -> ApiResult<StatusCode> {
+    if let Some(node) = remote_node_param(query.node.as_deref()) {
+        let info = state
+            .remote_nodes
+            .resolve_online(node)
+            .await
+            .ok_or_else(|| CoreError::Agent(format!("节点 {node:?} 当前离线，无法刷新插件")))?;
+        if !state
+            .remote_nodes
+            .has_capability(&info.id, crossagents_node::CAPABILITY_PLUGIN_OPS)
+            .await
+        {
+            return Err(CoreError::Unsupported(format!(
+                "节点 {} 版本较旧，暂不支持远程刷新插件",
+                info.name
+            ))
+            .into());
+        }
+        let state_bg = state.clone();
+        let node_id = info.id.clone();
+        let plugin_filter = query.plugin.clone();
+        tokio::spawn(async move {
+            if let Ok(plugins) = state_bg
+                .remote_nodes
+                .call::<Vec<crossagents_api_types::NodePluginInfo>>(
+                    &node_id,
+                    crossagents_api_types::NodeRpcOp::PluginRefresh {
+                        plugin: plugin_filter.clone(),
+                    },
+                    Duration::from_secs(45),
+                )
+                .await
+            {
+                let _ = state_bg
+                    .remote_nodes
+                    .record_snapshot(
+                        &node_id,
+                        crossagents_api_types::NodeSnapshotUpload {
+                            plugins: Some(plugins),
+                            observed_at: Some(Utc::now()),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                if let Some(name) = plugin_filter {
+                    let _ = state_bg.bus.publish(EventKind::PluginChanged { name }).await;
+                }
+            }
+        });
+        return Ok(StatusCode::ACCEPTED);
+    }
     let registry = state.runtime.plugins();
     let (changed, warnings) = {
         let trust = state.plugin_trust.clone();
@@ -2944,7 +3145,46 @@ async fn hub_update_apply(
 async fn self_check_plugin(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    Query(query): Query<NodeQuery>,
 ) -> ApiResult<StatusCode> {
+    if let Some(node) = remote_node_param(query.node.as_deref()) {
+        let info = state
+            .remote_nodes
+            .resolve_online(node)
+            .await
+            .ok_or_else(|| CoreError::Agent(format!("节点 {node:?} 当前离线，无法执行自检")))?;
+        if !state
+            .remote_nodes
+            .has_capability(&info.id, crossagents_node::CAPABILITY_PLUGIN_OPS)
+            .await
+        {
+            return Err(CoreError::Unsupported(format!(
+                "节点 {} 版本较旧，暂不支持远程插件自检",
+                info.name
+            ))
+            .into());
+        }
+        let state_bg = state.clone();
+        let node_id = info.id.clone();
+        let plugin_name = name.clone();
+        tokio::spawn(async move {
+            let _ = state_bg
+                .remote_nodes
+                .call::<serde_json::Value>(
+                    &node_id,
+                    crossagents_api_types::NodeRpcOp::PluginSelfCheck {
+                        plugin: plugin_name.clone(),
+                    },
+                    Duration::from_secs(90),
+                )
+                .await;
+            let _ = state_bg
+                .bus
+                .publish(EventKind::PluginChanged { name: plugin_name })
+                .await;
+        });
+        return Ok(StatusCode::ACCEPTED);
+    }
     let registry = state.runtime.plugins();
     let driver = registry.get(&name).ok_or_else(|| CoreError::NotFound {
         kind: "plugin",
@@ -2976,15 +3216,22 @@ async fn self_check_plugin(
 struct RefreshPluginsQuery {
     /// One plugin to look for again; every plugin when absent.
     plugin: Option<String>,
+    /// Target remote node id/name; local hub when absent.
+    #[serde(default)]
+    node: Option<String>,
 }
 
-/// `POST /v1/plugins/{name}/install`: runs the description's install command on this machine
-/// (admin: it executes a program here). `202` once it starts; the event stream says how it
+/// `POST /v1/plugins/{name}/install`: runs the description's install command on the target machine
+/// (admin: it executes a program there). `202` once it starts; the event stream says how it
 /// went (docs/DESIGN.md §9.3).
 async fn install_plugin(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    Query(query): Query<NodeQuery>,
 ) -> ApiResult<(StatusCode, Json<CliInstallAccepted>)> {
+    if let Some(node) = remote_node_param(query.node.as_deref()) {
+        return run_remote_cli_job(&state, node, &name, false).await;
+    }
     run_cli_job(&state, &name, crate::install::Action::Install).await
 }
 
@@ -2993,8 +3240,54 @@ async fn install_plugin(
 async fn upgrade_plugin(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
+    Query(query): Query<NodeQuery>,
 ) -> ApiResult<(StatusCode, Json<CliInstallAccepted>)> {
+    if let Some(node) = remote_node_param(query.node.as_deref()) {
+        return run_remote_cli_job(&state, node, &name, true).await;
+    }
     run_cli_job(&state, &name, crate::install::Action::Upgrade).await
+}
+
+async fn run_remote_cli_job(
+    state: &AppState,
+    node: &str,
+    name: &str,
+    upgrade: bool,
+) -> ApiResult<(StatusCode, Json<CliInstallAccepted>)> {
+    let info = state
+        .remote_nodes
+        .resolve_online(node)
+        .await
+        .ok_or_else(|| CoreError::Agent(format!("节点 {node:?} 当前离线，无法安装或升级插件")))?;
+    if !state
+        .remote_nodes
+        .has_capability(&info.id, crossagents_node::CAPABILITY_PLUGIN_OPS)
+        .await
+    {
+        return Err(CoreError::Unsupported(format!(
+            "节点 {} 版本较旧，暂不支持远程安装/升级插件",
+            info.name
+        ))
+        .into());
+    }
+    let accepted: CliInstallAccepted = state
+        .remote_nodes
+        .call(
+            &info.id,
+            crossagents_api_types::NodeRpcOp::PluginInstall {
+                plugin: name.to_owned(),
+                upgrade,
+            },
+            Duration::from_secs(180),
+        )
+        .await?;
+    let _ = state
+        .bus
+        .publish(EventKind::PluginChanged {
+            name: name.to_owned(),
+        })
+        .await;
+    Ok((StatusCode::ACCEPTED, Json(accepted)))
 }
 
 async fn run_cli_job(
@@ -4463,41 +4756,82 @@ async fn dismiss_question(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Every account with its status, models and agents, read concurrently.
-async fn quota(State(state): State<Arc<AppState>>) -> ApiResult<Json<QuotaResponse>> {
-    let accounts = state.store().list_accounts().await?;
-    let agents = state.store().list_agents().await?;
-    let mut owners: Vec<(String, Option<String>)> = Vec::new();
-    for agent in &agents {
-        owners.push((agent.name.clone(), state.accounts.account_for(agent).await));
-    }
-    let views = futures::future::join_all(accounts.into_iter().map(|account| {
-        let state = state.clone();
-        let users: Vec<String> = owners
-            .iter()
-            .filter(|(_, id)| id.as_deref() == Some(account.id.as_str()))
-            .map(|(name, _)| name.clone())
-            .collect();
-        async move {
-            let status = state.accounts.status(&account.id).await?;
-            let models = state.accounts.models(&account.id).await?;
-            let egress = state.accounts.fingerprint(&account.id).await;
-            let at_risk = state.accounts.risk_reason(&account.id);
-            let egress_block = state.accounts.egress_block(&account.id);
-            Ok::<_, CoreError>(AccountQuota {
-                account,
-                status,
-                models,
-                agents: users,
-                egress,
-                at_risk,
-                egress_block,
-            })
+/// Every account with its status, models and agents across local hub and remote nodes.
+/// Optional `?node=<id>` narrows to a single machine (`local` or remote device id/name).
+async fn quota(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<NodeQuery>,
+) -> ApiResult<Json<QuotaResponse>> {
+    let raw_node = query.node.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let include_local = raw_node.is_none()
+        || raw_node.is_some_and(|n| n.eq_ignore_ascii_case(crate::builtin_node::LOCAL));
+    let include_remote = raw_node.is_none()
+        || raw_node.is_some_and(|n| !n.eq_ignore_ascii_case(crate::builtin_node::LOCAL));
+
+    let mut views = Vec::new();
+    if include_local {
+        let local_name = std::env::var(if cfg!(windows) {
+            "COMPUTERNAME"
+        } else {
+            "HOSTNAME"
+        })
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "local".into());
+        let now = Utc::now();
+        let accounts = state.store().list_accounts().await?;
+        let agents = state.store().list_agents().await?;
+        let mut owners: Vec<(String, Option<String>)> = Vec::new();
+        for agent in &agents {
+            if !crate::runtime::is_remote_agent(agent) {
+                owners.push((agent.name.clone(), state.accounts.account_for(agent).await));
+            }
         }
-    }))
-    .await
-    .into_iter()
-    .collect::<Result<Vec<_>, _>>()?;
+        let local_views = futures::future::join_all(accounts.into_iter().map(|account| {
+            let state = state.clone();
+            let local_name = local_name.clone();
+            let users: Vec<String> = owners
+                .iter()
+                .filter(|(_, id)| id.as_deref() == Some(account.id.as_str()))
+                .map(|(name, _)| name.clone())
+                .collect();
+            async move {
+                let status = state.accounts.status(&account.id).await?;
+                let models = state.accounts.models(&account.id).await?;
+                let egress = state.accounts.fingerprint(&account.id).await;
+                let at_risk = state.accounts.risk_reason(&account.id);
+                let egress_block = state.accounts.egress_block(&account.id);
+                Ok::<_, CoreError>(AccountQuota {
+                    account,
+                    status,
+                    models,
+                    agents: users,
+                    egress,
+                    at_risk,
+                    egress_block,
+                    node: Some("local".into()),
+                    node_name: Some(local_name),
+                    node_online: Some(true),
+                    observed_at: Some(now),
+                })
+            }
+        }))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+        views.extend(local_views);
+    }
+
+    if include_remote {
+        let remote_filter = remote_node_param(raw_node);
+        let remote_views = state
+            .remote_nodes
+            .all_remote_accounts(state.store().as_ref(), remote_filter)
+            .await;
+        views.extend(remote_views);
+    }
+
     Ok(Json(QuotaResponse {
         accounts: views,
         providers: state.accounts.provider_names(),
@@ -4507,8 +4841,37 @@ async fn quota(State(state): State<Arc<AppState>>) -> ApiResult<Json<QuotaRespon
 
 async fn create_account(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<NodeQuery>,
     Json(req): Json<CreateAccountRequest>,
 ) -> ApiResult<(StatusCode, Json<Account>)> {
+    if let Some(node) = remote_node_param(query.node.as_deref()) {
+        let info = state
+            .remote_nodes
+            .resolve_online(node)
+            .await
+            .ok_or_else(|| CoreError::Agent(format!("节点 {node:?} 当前离线，无法添加账号")))?;
+        if !state
+            .remote_nodes
+            .has_capability(&info.id, crossagents_node::CAPABILITY_ACCOUNTS)
+            .await
+        {
+            return Err(CoreError::Unsupported(format!(
+                "节点 {} 版本较旧，暂不支持远程管理账号",
+                info.name
+            ))
+            .into());
+        }
+        let account: Account = state
+            .remote_nodes
+            .call(
+                &info.id,
+                crossagents_api_types::NodeRpcOp::AccountCreate(req),
+                Duration::from_secs(30),
+            )
+            .await?;
+        refresh_remote_accounts_snapshot(&state, &info.id).await;
+        return Ok((StatusCode::CREATED, Json(account)));
+    }
     Ok((StatusCode::CREATED, Json(state.accounts.create(req).await?)))
 }
 
@@ -4522,7 +4885,36 @@ async fn get_account(
 async fn delete_account_route(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(query): Query<NodeQuery>,
 ) -> ApiResult<StatusCode> {
+    if let Some(node) = remote_node_param(query.node.as_deref()) {
+        let info = state
+            .remote_nodes
+            .resolve_online(node)
+            .await
+            .ok_or_else(|| CoreError::Agent(format!("节点 {node:?} 当前离线，无法删除账号")))?;
+        if !state
+            .remote_nodes
+            .has_capability(&info.id, crossagents_node::CAPABILITY_ACCOUNTS)
+            .await
+        {
+            return Err(CoreError::Unsupported(format!(
+                "节点 {} 版本较旧，暂不支持远程管理账号",
+                info.name
+            ))
+            .into());
+        }
+        let _: serde_json::Value = state
+            .remote_nodes
+            .call(
+                &info.id,
+                crossagents_api_types::NodeRpcOp::AccountRemove { id },
+                Duration::from_secs(30),
+            )
+            .await?;
+        refresh_remote_accounts_snapshot(&state, &info.id).await;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     state.accounts.remove(&id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -4558,18 +4950,69 @@ async fn account_models(
 async fn account_login(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(query): Query<NodeQuery>,
     peer: Option<Extension<Peer<SocketAddr>>>,
     Extension(grant): Extension<crate::access::Grant>,
 ) -> ApiResult<Json<LoginStarted>> {
+    if let Some(node) = remote_node_param(query.node.as_deref()) {
+        let info = state
+            .remote_nodes
+            .resolve_online(node)
+            .await
+            .ok_or_else(|| CoreError::Agent(format!("节点 {node:?} 当前离线，无法发起登录")))?;
+        if !state
+            .remote_nodes
+            .has_capability(&info.id, crossagents_node::CAPABILITY_ACCOUNTS)
+            .await
+        {
+            return Err(CoreError::Unsupported(format!(
+                "节点 {} 版本较旧，暂不支持远程发起登录",
+                info.name
+            ))
+            .into());
+        }
+        let started: LoginStarted = state
+            .remote_nodes
+            .call(
+                &info.id,
+                crossagents_api_types::NodeRpcOp::AccountLogin { id, local: false },
+                Duration::from_secs(45),
+            )
+            .await?;
+        let state_bg = state.clone();
+        let node_id = info.id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            refresh_remote_accounts_snapshot(&state_bg, &node_id).await;
+        });
+        return Ok(Json(started));
+    }
     Ok(Json(state.accounts.login(&id, login_is_local(peer, &grant)).await?))
 }
 
 async fn account_login_cancel(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(query): Query<NodeQuery>,
     peer: Option<Extension<Peer<SocketAddr>>>,
     Extension(grant): Extension<crate::access::Grant>,
 ) -> ApiResult<StatusCode> {
+    if let Some(node) = remote_node_param(query.node.as_deref()) {
+        let info = state
+            .remote_nodes
+            .resolve_online(node)
+            .await
+            .ok_or_else(|| CoreError::Agent(format!("节点 {node:?} 当前离线，无法取消登录")))?;
+        let _: serde_json::Value = state
+            .remote_nodes
+            .call(
+                &info.id,
+                crossagents_api_types::NodeRpcOp::AccountCancelLogin { id },
+                Duration::from_secs(15),
+            )
+            .await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     if !login_is_local(peer, &grant) {
         return Err(CoreError::Unsupported(
             "cancel Qoder CN sign-in on the execution machine".into(),
@@ -4591,8 +5034,26 @@ fn login_is_local(
 async fn set_account_egress(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(query): Query<NodeQuery>,
     Json(req): Json<SetAccountEgressRequest>,
 ) -> ApiResult<Json<Account>> {
+    if let Some(node) = remote_node_param(query.node.as_deref()) {
+        let info = state
+            .remote_nodes
+            .resolve_online(node)
+            .await
+            .ok_or_else(|| CoreError::Agent(format!("节点 {node:?} 当前离线，无法修改出口策略")))?;
+        let account: Account = state
+            .remote_nodes
+            .call(
+                &info.id,
+                crossagents_api_types::NodeRpcOp::AccountSetEgress { id, req },
+                Duration::from_secs(30),
+            )
+            .await?;
+        refresh_remote_accounts_snapshot(&state, &info.id).await;
+        return Ok(Json(account));
+    }
     let proxy_changed = req.proxy.is_some();
     let account = state
         .accounts
@@ -4624,8 +5085,26 @@ async fn set_account_egress(
 async fn set_account_token(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(query): Query<NodeQuery>,
     Json(req): Json<SetAccountTokenRequest>,
 ) -> ApiResult<Json<Account>> {
+    if let Some(node) = remote_node_param(query.node.as_deref()) {
+        let info = state
+            .remote_nodes
+            .resolve_online(node)
+            .await
+            .ok_or_else(|| CoreError::Agent(format!("节点 {node:?} 当前离线，无法设置访问令牌")))?;
+        let account: Account = state
+            .remote_nodes
+            .call(
+                &info.id,
+                crossagents_api_types::NodeRpcOp::AccountSetToken { id, req },
+                Duration::from_secs(30),
+            )
+            .await?;
+        refresh_remote_accounts_snapshot(&state, &info.id).await;
+        return Ok(Json(account));
+    }
     let account = state.accounts.set_token(&id, req.token.as_deref()).await?;
     Ok(Json(account))
 }
@@ -4651,7 +5130,24 @@ async fn collect_configured_proxies(state: &AppState) -> Vec<String> {
 
 async fn egress_candidates(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<NodeQuery>,
 ) -> ApiResult<Json<EgressCandidatesResponse>> {
+    if let Some(node) = remote_node_param(query.node.as_deref()) {
+        let info = state
+            .remote_nodes
+            .resolve_online(node)
+            .await
+            .ok_or_else(|| CoreError::Agent(format!("节点 {node:?} 当前离线，无法探测出口代理")))?;
+        let resp: EgressCandidatesResponse = state
+            .remote_nodes
+            .call(
+                &info.id,
+                crossagents_api_types::NodeRpcOp::AccountEgressCandidates,
+                Duration::from_secs(30),
+            )
+            .await?;
+        return Ok(Json(resp));
+    }
     let configured = collect_configured_proxies(&state).await;
     let candidates =
         crate::egress::discover_candidates(&state.home, state.accounts.echo_url(), &configured)
@@ -4664,7 +5160,7 @@ async fn save_egress_proxy(
     Json(req): Json<SaveEgressProxyRequest>,
 ) -> ApiResult<Json<EgressCandidatesResponse>> {
     crate::egress::save_proxy(&state.home, req)?;
-    egress_candidates(State(state)).await
+    egress_candidates(State(state), Query(NodeQuery::default())).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -5185,6 +5681,7 @@ async fn revoke_device(
     Path(id): Path<String>,
 ) -> ApiResult<Json<crossagents_core::Device>> {
     let (device, newly_revoked) = state.devices.revoke(state.store().as_ref(), &id).await?;
+    state.remote_nodes.forget_device(&id).await;
     let terminals = state.terminals.clone();
     tokio::task::spawn_blocking(move || terminals.close_device(&id))
         .await
@@ -5242,6 +5739,8 @@ mod candidate_policy_tests {
         let mut run = Run {
             origin_chat_id: None,
             work_id: None,
+            node: None,
+            worktrees_root: None,
             continuation: None,
             id: RunId::new(),
             title: "plan".into(),

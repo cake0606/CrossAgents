@@ -16,6 +16,10 @@ pub const PROTOCOL_V1: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
 pub const CAPABILITY_TERMINAL: &str = "terminal";
 pub const CAPABILITY_ATTACHMENTS: &str = "attachments";
 pub const CAPABILITY_INSTALL_CLI: &str = "install_cli";
+pub const CAPABILITY_ACCOUNTS: &str = "accounts";
+pub const CAPABILITY_ACCOUNT_BINDING: &str = "account_binding";
+pub const CAPABILITY_PLUGIN_OPS: &str = "plugin_ops";
+pub const CAPABILITY_WORKSPACES: &str = "workspaces";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtocolMismatch {

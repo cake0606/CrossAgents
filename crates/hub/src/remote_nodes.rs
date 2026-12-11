@@ -1,9 +1,10 @@
-//! Registry of connected remote nodes, RPC dispatch, and `crates/node` driver bridging
-//! over the hub's HTTP/SSE node channel.
+//! Registry of connected remote nodes, persistent offline snapshots, RPC dispatch,
+//! remote terminal stream routing, and `crates/node` driver bridging over the hub's
+//! HTTP/SSE node channel.
 //!
 //! Each remote machine runs `crossagents node run --hub <url> --token <cad_...>` and holds an
 //! outbound SSE stream (`GET /v1/node/stream`). Two protocols multiplex cleanly on that stream:
-//! - `event: call` / `POST /v1/node/results/{call_id}`: stateless file/exec RPC (`NodeRpcOp`).
+//! - `event: call` / `POST /v1/node/results/{call_id}`: typed RPC (`NodeRpcOp`).
 //! - `event: frame` / `POST /v1/node/frames`: `crates/node` JSON-line frames (`ToNode` / `ToHub`)
 //!   driving real CLI sessions (`codex`, `claude`, etc.) natively on the remote machine via
 //!   [`RemoteNode`] + [`SnapshotDriverInfo`].
@@ -16,7 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use crossagents_api_types::{
-    CliInfo, NodePluginInfo, NodeRpcCall, NodeRpcOp, NodeRpcReply, PluginInfo, RemoteNodeInfo,
+    AccountQuota, CliInfo, NodePluginInfo, NodeRpcCall, NodeRpcOp, NodeRpcReply,
+    NodeSnapshotUpload, PluginInfo, RemoteNodeInfo, TerminalFrame,
 };
 use crossagents_core::{
     Capabilities, CoreError, DeviceKind, Driver, DriverKind, EventBus, EventKind, Store,
@@ -25,13 +27,52 @@ use crossagents_node::{
     HubLink, PluginSnapshot, RemoteNode, SnapshotDriverInfo, Transport, TransportError,
 };
 use crossagents_plugins::PluginRegistry;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch};
+
+use crate::models::ModelChoice;
 
 /// Messages pushed from the hub to a connected remote node over `GET /v1/node/stream`.
 pub enum NodeStreamMsg {
     Call(NodeRpcCall),
     Frame(String),
+}
+
+/// Persisted last-known sanitized observation of a remote node so offline nodes remain visible
+/// (with timestamps and last-known catalogs/quotas) across hub restarts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersistedNodeSnapshot {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub shell: String,
+    #[serde(default)]
+    pub default_cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chats_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktrees_dir: Option<String>,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub plugins: Vec<PluginSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins_updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub accounts: Vec<AccountQuota>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts_updated_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_connected_at: Option<DateTime<Utc>>,
 }
 
 /// Hub end of a single HTTP/SSE node control connection implementing [`Transport`].
@@ -95,14 +136,23 @@ struct ConnectedNode {
     connection_id: u64,
 }
 
-/// Tracks online remote nodes, bridges [`RemoteNode`] sessions, and matches in-flight RPC replies.
+struct RemoteTerminalRoute {
+    device_id: String,
+    tx: broadcast::Sender<TerminalFrame>,
+}
+
+/// Tracks online remote nodes, persisted snapshots, remote terminal streams, bridges
+/// [`RemoteNode`] sessions, and matches in-flight RPC replies.
 #[derive(Default)]
 pub struct RemoteNodes {
     nodes: RwLock<HashMap<String, ConnectedNode>>,
+    snapshots: RwLock<HashMap<String, PersistedNodeSnapshot>>,
     slots: RwLock<HashMap<String, Arc<NodeSlot>>>,
     pending: RwLock<HashMap<String, oneshot::Sender<NodeRpcReply>>>,
+    remote_terminals: RwLock<HashMap<String, RemoteTerminalRoute>>,
     next_conn: std::sync::atomic::AtomicU64,
     bus: std::sync::OnceLock<Weak<EventBus>>,
+    store: std::sync::OnceLock<Arc<dyn Store>>,
 }
 
 /// Guard returned by [`RemoteNodes::register`]; dropping it marks the node offline and closes its
@@ -134,6 +184,15 @@ impl Drop for NodeRegistration {
                 }
             };
             if removed {
+                // Close any live terminal broadcast channels owned by the disconnected node.
+                registry.remote_terminals.write().await.retain(|_, route| {
+                    if route.device_id == device_id {
+                        let _ = route.tx.send(TerminalFrame::Exit { code: None });
+                        false
+                    } else {
+                        true
+                    }
+                });
                 tracing::info!(node = %device_id, "remote node disconnected");
                 registry.notify_changed(&device_id).await;
             }
@@ -150,6 +209,61 @@ impl RemoteNodes {
         let this = Self::default();
         let _ = this.bus.set(bus);
         this
+    }
+
+    pub fn with_bus_and_store(bus: Weak<EventBus>, store: Arc<dyn Store>) -> Self {
+        let this = Self::default();
+        let _ = this.bus.set(bus);
+        let _ = this.store.set(store);
+        this
+    }
+
+    /// Loads persisted snapshots from the store at hub startup so offline nodes show their last
+    /// known plugins, capabilities, and sanitized account quotas immediately.
+    pub async fn hydrate_snapshots(&self) {
+        let Some(store) = self.store.get() else {
+            return;
+        };
+        let Ok(rows) = store.list_node_snapshots().await else {
+            return;
+        };
+        let mut map = self.snapshots.write().await;
+        for (device_id, _updated_at, raw) in rows {
+            match serde_json::from_str::<PersistedNodeSnapshot>(&raw) {
+                Ok(snap) => {
+                    map.insert(device_id, snap);
+                }
+                Err(err) => {
+                    tracing::warn!(node = %device_id, error = %err, "ignoring corrupt persisted node snapshot");
+                }
+            }
+        }
+    }
+
+    async fn persist_snapshot(&self, device_id: &str, snap: &PersistedNodeSnapshot) {
+        let Some(store) = self.store.get() else {
+            return;
+        };
+        let Ok(raw) = serde_json::to_string(snap) else {
+            return;
+        };
+        if let Err(err) = store.upsert_node_snapshot(device_id, Utc::now(), &raw).await {
+            tracing::warn!(node = %device_id, error = %err, "cannot persist node snapshot");
+        }
+    }
+
+    /// Removes all in-memory and persisted state for a revoked device.
+    pub async fn forget_device(&self, device_id: &str) {
+        self.snapshots.write().await.remove(device_id);
+        self.slots.write().await.remove(device_id);
+        self.remote_terminals
+            .write()
+            .await
+            .retain(|_, route| route.device_id != device_id);
+        if let Some(store) = self.store.get() {
+            let _ = store.delete_node_snapshot(device_id).await;
+        }
+        self.notify_changed(device_id).await;
     }
 
     async fn notify_changed(&self, device_id: &str) {
@@ -199,7 +313,36 @@ impl RemoteNodes {
         let slot = self.slot_for(&device_id).await;
         if let Some(reg) = slot.remote.register() {
             info.plugins = snapshots_to_api(&reg.plugins);
+            info.capabilities = reg.capabilities.clone();
+        } else if let Some(prev) = self.snapshots.read().await.get(&device_id).cloned() {
+            // Preserve last known snapshot until the fresh `Register` frame arrives.
+            if info.plugins.is_empty() && !prev.plugins.is_empty() {
+                info.plugins = snapshots_to_api(&prev.plugins);
+            }
+            if info.capabilities.is_empty() && !prev.capabilities.is_empty() {
+                info.capabilities = prev.capabilities;
+            }
+            info.plugins_updated_at = prev.plugins_updated_at;
+            info.accounts_updated_at = prev.accounts_updated_at;
         }
+
+        // Persist basic connection metadata immediately while keeping prior plugins/accounts.
+        let snap_to_save = {
+            let mut snaps = self.snapshots.write().await;
+            let entry = snaps.entry(device_id.clone()).or_default();
+            entry.name = info.name.clone();
+            entry.os = info.os.clone();
+            entry.arch = info.arch.clone();
+            entry.hostname = info.hostname.clone();
+            entry.shell = info.shell.clone();
+            entry.default_cwd = info.default_cwd.clone();
+            entry.chats_dir = info.chats_dir.clone();
+            entry.worktrees_dir = info.worktrees_dir.clone();
+            entry.version = info.version.clone();
+            entry.last_connected_at = Some(info.connected_at);
+            entry.clone()
+        };
+        self.persist_snapshot(&device_id, &snap_to_save).await;
 
         tracing::info!(
             node = %info.name,
@@ -232,7 +375,7 @@ impl RemoteNodes {
         let _ = slot.accept_tx.send(transport);
 
         // Watch for `Register` frames arriving on this connection so `GET /v1/nodes` and the GUI
-        // learn the node's installed plugins/models as soon as it finishes handshaking.
+        // learn the node's installed plugins/models/capabilities as soon as it finishes handshaking.
         let registry = self.clone();
         let watch_id = device_id.clone();
         let mut reg_rx = slot.remote.watch_register();
@@ -251,6 +394,7 @@ impl RemoteNodes {
                         }
                         let reg = reg_rx.borrow().clone();
                         if let Some(reg) = reg {
+                            let now = Utc::now();
                             let plugins = snapshots_to_api(&reg.plugins);
                             let updated = {
                                 let mut nodes = registry.nodes.write().await;
@@ -258,6 +402,8 @@ impl RemoteNodes {
                                     && conn.connection_id == connection_id
                                 {
                                     conn.info.plugins = plugins;
+                                    conn.info.capabilities = reg.capabilities.clone();
+                                    conn.info.plugins_updated_at = Some(now);
                                     if !reg.hostname.trim().is_empty() {
                                         conn.info.hostname = reg.hostname.clone();
                                     }
@@ -267,6 +413,18 @@ impl RemoteNodes {
                                 }
                             };
                             if updated {
+                                let snap = {
+                                    let mut snaps = registry.snapshots.write().await;
+                                    let entry = snaps.entry(watch_id.clone()).or_default();
+                                    entry.plugins = reg.plugins.clone();
+                                    entry.capabilities = reg.capabilities.clone();
+                                    entry.plugins_updated_at = Some(now);
+                                    if !reg.hostname.trim().is_empty() {
+                                        entry.hostname = reg.hostname.clone();
+                                    }
+                                    entry.clone()
+                                };
+                                registry.persist_snapshot(&watch_id, &snap).await;
                                 registry.notify_changed(&watch_id).await;
                             }
                         }
@@ -286,6 +444,96 @@ impl RemoteNodes {
                 close_tx,
             },
         )
+    }
+
+    /// Records a sanitized snapshot uploaded by an authenticated connected node
+    /// (`POST /v1/node/snapshot`). Never accepts raw proxy credentials.
+    pub async fn record_snapshot(
+        &self,
+        device_id: &str,
+        upload: NodeSnapshotUpload,
+    ) -> Result<(), CoreError> {
+        let now = upload.observed_at.unwrap_or_else(Utc::now);
+        let mut updated_accounts = false;
+        let mut updated_plugins = false;
+
+        let sanitized_accounts: Option<Vec<AccountQuota>> = upload.accounts.map(|list| {
+            list.into_iter()
+                .map(|q| sanitize_account_quota(q, device_id, now))
+                .collect()
+        });
+
+        let snap_to_save = {
+            let mut snaps = self.snapshots.write().await;
+            let entry = snaps.entry(device_id.to_owned()).or_default();
+            if let Some(caps) = &upload.capabilities {
+                entry.capabilities = caps.clone();
+            }
+            if let Some(plugins) = &upload.plugins {
+                entry.plugins = plugins
+                    .iter()
+                    .map(|p| {
+                        let existing_caps = entry
+                            .plugins
+                            .iter()
+                            .find(|e| e.name == p.name)
+                            .and_then(|e| e.capabilities.clone());
+                        PluginSnapshot {
+                            name: p.name.clone(),
+                            installed: p.installed,
+                            version: p.version.clone(),
+                            driver: p.driver.clone(),
+                            models: p.models.clone(),
+                            efforts: p.efforts.clone(),
+                            efforts_by_model: p.efforts_by_model.clone(),
+                            capabilities: existing_caps,
+                        }
+                    })
+                    .collect();
+                entry.plugins_updated_at = Some(now);
+                updated_plugins = true;
+            }
+            if let Some(accounts) = &sanitized_accounts {
+                entry.accounts = accounts.clone();
+                entry.accounts_updated_at = Some(now);
+                updated_accounts = true;
+            }
+            entry.clone()
+        };
+
+        {
+            let mut nodes = self.nodes.write().await;
+            if let Some(conn) = nodes.get_mut(device_id) {
+                if let Some(caps) = upload.capabilities {
+                    conn.info.capabilities = caps;
+                }
+                if let Some(plugins) = upload.plugins {
+                    conn.info.plugins = plugins;
+                    conn.info.plugins_updated_at = Some(now);
+                }
+                if updated_accounts {
+                    conn.info.accounts_updated_at = Some(now);
+                }
+            }
+        }
+
+        self.persist_snapshot(device_id, &snap_to_save).await;
+
+        if updated_plugins || updated_accounts {
+            self.notify_changed(device_id).await;
+        }
+        if updated_accounts
+            && let Some(bus) = self.bus.get().and_then(Weak::upgrade)
+        {
+            for q in &snap_to_save.accounts {
+                let _ = bus
+                    .publish(EventKind::AccountQuotaUpdated {
+                        id: format!("{device_id}:{}", q.account.id),
+                    })
+                    .await;
+            }
+        }
+        Ok(())
     }
 
     /// Feeds one or more newline-delimited `ToHub` JSON frames posted by a remote node.
@@ -309,6 +557,68 @@ impl RemoteNodes {
             }
         }
         true
+    }
+
+    /// Registers a broadcast channel for a remote terminal hosted on `device_id`.
+    pub async fn register_remote_terminal(
+        &self,
+        terminal_id: &str,
+        device_id: &str,
+    ) -> broadcast::Receiver<TerminalFrame> {
+        let mut map = self.remote_terminals.write().await;
+        if let Some(existing) = map.get(terminal_id)
+            && existing.device_id == device_id
+        {
+            return existing.tx.subscribe();
+        }
+        let (tx, rx) = broadcast::channel(512);
+        map.insert(
+            terminal_id.to_owned(),
+            RemoteTerminalRoute {
+                device_id: device_id.to_owned(),
+                tx,
+            },
+        );
+        rx
+    }
+
+    /// Returns the owning `device_id` for a remote terminal id, if known.
+    pub async fn remote_terminal_owner(&self, terminal_id: &str) -> Option<String> {
+        self.remote_terminals
+            .read()
+            .await
+            .get(terminal_id)
+            .map(|r| r.device_id.clone())
+    }
+
+    /// Delivers a live `TerminalFrame` pushed by `device_id` for `terminal_id`.
+    pub async fn feed_terminal_frame(
+        &self,
+        device_id: &str,
+        terminal_id: &str,
+        frame: TerminalFrame,
+    ) -> bool {
+        let is_exit = matches!(frame, TerminalFrame::Exit { .. });
+        let sent = {
+            let map = self.remote_terminals.read().await;
+            if let Some(route) = map.get(terminal_id)
+                && route.device_id == device_id
+            {
+                let _ = route.tx.send(frame);
+                true
+            } else {
+                false
+            }
+        };
+        if is_exit && sent {
+            self.remote_terminals.write().await.remove(terminal_id);
+        }
+        sent
+    }
+
+    /// Removes routing state for a closed remote terminal.
+    pub async fn remove_remote_terminal(&self, terminal_id: &str) {
+        self.remote_terminals.write().await.remove(terminal_id);
     }
 
     /// Best-effort synchronous OS lookup for a connected remote node by id, name, or hostname.
@@ -339,13 +649,185 @@ impl RemoteNodes {
             })
         })?;
         let mut info = found.info.clone();
-        if info.plugins.is_empty()
-            && let Some(slot) = self.slots.read().await.get(&info.id)
+        if let Some(slot) = self.slots.read().await.get(&info.id)
             && let Some(reg) = slot.remote.register()
         {
-            info.plugins = snapshots_to_api(&reg.plugins);
+            if info.plugins.is_empty() {
+                info.plugins = snapshots_to_api(&reg.plugins);
+            }
+            if info.capabilities.is_empty() {
+                info.capabilities = reg.capabilities.clone();
+            }
         }
         Some(info)
+    }
+
+    /// Resolves a remote node ID from either online nodes or persisted snapshots (for offline viewing).
+    async fn resolve_any_id(&self, key: &str) -> Option<(String, Option<RemoteNodeInfo>)> {
+        let key = key.trim();
+        if key.is_empty() || key.eq_ignore_ascii_case("local") {
+            return None;
+        }
+        if let Some(online) = self.resolve_online(key).await {
+            return Some((online.id.clone(), Some(online)));
+        }
+        let snaps = self.snapshots.read().await;
+        if snaps.contains_key(key) {
+            return Some((key.to_owned(), None));
+        }
+        snaps
+            .iter()
+            .find(|(_, s)| {
+                s.name.eq_ignore_ascii_case(key) || s.hostname.eq_ignore_ascii_case(key)
+            })
+            .map(|(id, _)| (id.clone(), None))
+    }
+
+    /// Whether the connected remote node `node_key` advertised `capability`.
+    pub async fn has_capability(&self, node_key: &str, capability: &str) -> bool {
+        let Some(info) = self.resolve_online(node_key).await else {
+            return false;
+        };
+        if info.capabilities.iter().any(|c| c == capability) {
+            return true;
+        }
+        if let Some(slot) = self.slots.read().await.get(&info.id)
+            && let Some(reg) = slot.remote.register()
+        {
+            return reg.contains(capability);
+        }
+        false
+    }
+
+    /// Looks up a sanitized account reported by `node_key` (online or persisted snapshot).
+    pub async fn find_account(&self, node_key: &str, account_id: &str) -> Option<AccountQuota> {
+        let (device_id, _) = self.resolve_any_id(node_key).await?;
+        let snaps = self.snapshots.read().await;
+        snaps
+            .get(&device_id)?
+            .accounts
+            .iter()
+            .find(|q| q.account.id == account_id)
+            .cloned()
+    }
+
+    /// Returns all sanitized remote accounts (online and offline snapshots) enriched with node
+    /// display name, online state, observation timestamp, and active agents bound to `(node, account)`.
+    pub async fn all_remote_accounts(
+        &self,
+        store: &dyn Store,
+        filter_node: Option<&str>,
+    ) -> Vec<AccountQuota> {
+        let online_nodes: HashMap<String, RemoteNodeInfo> = {
+            let nodes = self.nodes.read().await;
+            nodes
+                .iter()
+                .map(|(id, c)| (id.clone(), c.info.clone()))
+                .collect()
+        };
+        let devices: HashMap<String, crossagents_core::Device> = store
+            .list_devices()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.revoked_at.is_none())
+            .map(|d| (d.id.clone(), d))
+            .collect();
+        let agents = store.list_agents().await.unwrap_or_default();
+
+        let filter = filter_node
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+
+        let snaps = self.snapshots.read().await;
+        let mut out = Vec::new();
+        for (device_id, snap) in snaps.iter() {
+            // Skip revoked devices unless they somehow reconnected.
+            if !devices.contains_key(device_id) && !online_nodes.contains_key(device_id) {
+                continue;
+            }
+            let online = online_nodes.contains_key(device_id);
+            let node_name = online_nodes
+                .get(device_id)
+                .map(|n| n.name.clone())
+                .or_else(|| devices.get(device_id).map(|d| d.name.clone()))
+                .or_else(|| (!snap.name.is_empty()).then(|| snap.name.clone()))
+                .unwrap_or_else(|| device_id.clone());
+
+            if let Some(f) = filter
+                && !device_id.eq_ignore_ascii_case(f)
+                && !node_name.eq_ignore_ascii_case(f)
+                && !snap.hostname.eq_ignore_ascii_case(f)
+            {
+                continue;
+            }
+
+            for raw_q in &snap.accounts {
+                let mut q = raw_q.clone();
+                q.node = Some(device_id.clone());
+                q.node_name = Some(node_name.clone());
+                q.node_online = Some(online);
+                if q.observed_at.is_none() {
+                    q.observed_at = snap.accounts_updated_at;
+                }
+                let bound: Vec<String> = agents
+                    .iter()
+                    .filter(|a| {
+                        a.archived_at.is_none()
+                            && a.node
+                                .as_deref()
+                                .is_some_and(|n| n.eq_ignore_ascii_case(device_id))
+                            && (a
+                                .config
+                                .get("account")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|id| id == q.account.id)
+                                || (a.config.get("account").is_none()
+                                    && a.plugin == q.account.provider
+                                    && snap
+                                        .accounts
+                                        .iter()
+                                        .filter(|other| other.account.provider == a.plugin)
+                                        .count()
+                                        == 1))
+                    })
+                    .map(|a| a.name.clone())
+                    .collect();
+                q.agents = bound;
+                out.push(q);
+            }
+        }
+        out.sort_by(|a, b| {
+            b.node_online
+                .unwrap_or(false)
+                .cmp(&a.node_online.unwrap_or(false))
+                .then_with(|| a.node_name.cmp(&b.node_name))
+                .then_with(|| a.account.provider.cmp(&b.account.provider))
+                .then_with(|| a.account.id.cmp(&b.account.id))
+        });
+        out
+    }
+
+    /// Lists all online remote node device IDs (optionally filtering by capability).
+    pub async fn online_ids(&self, required_capability: Option<&str>) -> Vec<String> {
+        let nodes = self.nodes.read().await;
+        let slots = self.slots.read().await;
+        nodes
+            .iter()
+            .filter(|(id, conn)| {
+                let Some(cap) = required_capability else {
+                    return true;
+                };
+                if conn.info.capabilities.iter().any(|c| c == cap) {
+                    return true;
+                }
+                slots
+                    .get(*id)
+                    .and_then(|s| s.remote.register())
+                    .is_some_and(|r| r.contains(cap))
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Returns a [`Driver`] executing on the connected remote node `node_key`.
@@ -401,39 +883,83 @@ impl RemoteNodes {
         Ok(Arc::new(slot.remote.driver(plugin, kind, driver_info)))
     }
 
-    /// Returns `PluginInfo` entries reported by a connected remote node (empty if offline).
+    /// Returns `PluginInfo` entries reported by a remote node (online or persisted offline snapshot).
     pub async fn remote_plugins(&self, node_key: &str) -> Result<Vec<PluginInfo>, CoreError> {
-        self.remote_plugins_with(node_key, None).await
+        self.remote_plugins_with(node_key, None, None).await
     }
 
-    /// Returns `PluginInfo` entries reported by a connected remote node, enriching them with
-    /// profile metadata from `registry` (falling back to built-in plugin descriptions) evaluated
-    /// against the remote node's OS.
+    /// Returns `PluginInfo` entries reported by a remote node (online or persisted offline snapshot),
+    /// enriching them with profile metadata from `registry` and applying hub `model_choice` filters.
     pub async fn remote_plugins_with(
         &self,
         node_key: &str,
         registry: Option<&PluginRegistry>,
+        model_choice: Option<&ModelChoice>,
     ) -> Result<Vec<PluginInfo>, CoreError> {
-        let Some(info) = self.resolve_online(node_key).await else {
+        let Some((device_id, online_info)) = self.resolve_any_id(node_key).await else {
             return Ok(Vec::new());
         };
-        let Some(slot) = self.slots.read().await.get(&info.id).cloned() else {
+        let persisted = self.snapshots.read().await.get(&device_id).cloned();
+
+        // Prefer live uploaded snapshot (which includes account-reported models), else `Register`
+        // frame snapshot, else persisted offline snapshot.
+        let mut plugins: Option<Vec<PluginSnapshot>> = None;
+        if let Some(p) = &persisted
+            && !p.plugins.is_empty()
+        {
+            plugins = Some(p.plugins.clone());
+        }
+        if plugins.is_none()
+            && let Some(slot) = self.slots.read().await.get(&device_id).cloned()
+            && let Some(reg) = slot.remote.register()
+            && !reg.plugins.is_empty()
+        {
+            plugins = Some(reg.plugins);
+        }
+        let Some(plugins) = plugins else {
             return Ok(Vec::new());
         };
-        let Some(reg) = slot.remote.register() else {
-            return Ok(Vec::new());
-        };
-        let node_os = crossagents_core::DeviceOs::parse_reported(&info.os)
+
+        let raw_os = online_info
+            .as_ref()
+            .map(|i| i.os.as_str())
+            .or_else(|| persisted.as_ref().map(|p| p.os.as_str()))
+            .unwrap_or("unknown");
+        let node_os = crossagents_core::DeviceOs::parse_reported(raw_os)
             .unwrap_or(crossagents_core::DeviceOs::Other);
-        Ok(reg
-            .plugins
+
+        Ok(plugins
             .into_iter()
-            .map(|p| snapshot_to_plugin_info(p, node_os, registry))
+            .map(|p| snapshot_to_plugin_info(p, node_os, registry, model_choice))
             .collect())
     }
 
+    /// Returns filtered available models for `plugin` on remote node `node_key`, applying
+    /// `model_choice`. Used by orchestrator/collaboration model resolution.
+    pub async fn available_models(
+        &self,
+        node_key: &str,
+        plugin: &str,
+        registry: Option<&PluginRegistry>,
+        model_choice: &ModelChoice,
+    ) -> Vec<String> {
+        let Ok(plugins) = self
+            .remote_plugins_with(node_key, registry, Some(model_choice))
+            .await
+        else {
+            return Vec::new();
+        };
+        plugins
+            .into_iter()
+            .find(|p| p.name == plugin)
+            .filter(|p| p.cli.as_ref().is_none_or(|c| c.installed))
+            .map(|p| p.models)
+            .unwrap_or_default()
+    }
+
     /// Lists all known nodes: the hub's own `"local"` machine first, then connected remote nodes,
-    /// then any non-revoked offline `DeviceKind::Node` devices from the store.
+    /// then any non-revoked offline `DeviceKind::Node` / previously connected devices from store
+    /// enriched with their last persisted snapshots.
     pub async fn list(
         &self,
         store: &dyn Store,
@@ -442,6 +968,7 @@ impl RemoteNodes {
         version: &str,
     ) -> Vec<RemoteNodeInfo> {
         let mut out = vec![local_node_info(plugins, started_at, version)];
+        let snaps = self.snapshots.read().await.clone();
         let connected: HashMap<String, RemoteNodeInfo> = {
             let nodes = self.nodes.read().await;
             let slots = self.slots.read().await;
@@ -449,11 +976,28 @@ impl RemoteNodes {
                 .iter()
                 .map(|(id, n)| {
                     let mut info = n.info.clone();
+                    if let Some(snap) = snaps.get(id) {
+                        if !snap.plugins.is_empty() && info.plugins.is_empty() {
+                            info.plugins = snapshots_to_api(&snap.plugins);
+                        }
+                        if info.capabilities.is_empty() {
+                            info.capabilities = snap.capabilities.clone();
+                        }
+                        if info.plugins_updated_at.is_none() {
+                            info.plugins_updated_at = snap.plugins_updated_at;
+                        }
+                        if info.accounts_updated_at.is_none() {
+                            info.accounts_updated_at = snap.accounts_updated_at;
+                        }
+                    }
                     if info.plugins.is_empty()
                         && let Some(slot) = slots.get(id)
                         && let Some(reg) = slot.remote.register()
                     {
                         info.plugins = snapshots_to_api(&reg.plugins);
+                        if info.capabilities.is_empty() {
+                            info.capabilities = reg.capabilities.clone();
+                        }
                     }
                     (id.clone(), info)
                 })
@@ -480,38 +1024,57 @@ impl RemoteNodes {
                 if dev.revoked_at.is_some() || connected.contains_key(&dev.id) {
                     continue;
                 }
+                let snap = snaps.get(&dev.id);
                 let is_node_device = dev.kind == DeviceKind::Node
                     || known_slots.contains(&dev.id)
+                    || snap.is_some()
                     || agent_nodes.contains(&dev.id.to_ascii_lowercase())
                     || agent_nodes.contains(&dev.name.to_ascii_lowercase());
                 if !is_node_device {
                     continue;
                 }
+                let os = snap
+                    .map(|s| s.os.clone())
+                    .filter(|s| !s.is_empty() && s != "unknown")
+                    .unwrap_or_else(|| {
+                        dev.os
+                            .map(|o| match o {
+                                crossagents_core::DeviceOs::Windows => "windows",
+                                crossagents_core::DeviceOs::Macos => "macos",
+                                crossagents_core::DeviceOs::Linux => "linux",
+                                crossagents_core::DeviceOs::Ios => "ios",
+                                crossagents_core::DeviceOs::Android => "android",
+                                crossagents_core::DeviceOs::Other => "unknown",
+                            })
+                            .unwrap_or("unknown")
+                            .into()
+                    });
                 remote.push(RemoteNodeInfo {
                     id: dev.id,
                     name: dev.name.clone(),
-                    os: dev
-                        .os
-                        .map(|o| match o {
-                            crossagents_core::DeviceOs::Windows => "windows",
-                            crossagents_core::DeviceOs::Macos => "macos",
-                            crossagents_core::DeviceOs::Linux => "linux",
-                            crossagents_core::DeviceOs::Ios => "ios",
-                            crossagents_core::DeviceOs::Android => "android",
-                            crossagents_core::DeviceOs::Other => "unknown",
-                        })
-                        .unwrap_or("unknown")
-                        .into(),
-                    arch: String::new(),
-                    hostname: dev.name,
-                    shell: String::new(),
-                    default_cwd: String::new(),
-                    chats_dir: None,
-                    version: String::new(),
-                    connected_at: dev.last_seen_at.unwrap_or(dev.created_at),
+                    os,
+                    arch: snap.map(|s| s.arch.clone()).unwrap_or_default(),
+                    hostname: snap
+                        .map(|s| s.hostname.clone())
+                        .filter(|h| !h.is_empty())
+                        .unwrap_or(dev.name),
+                    shell: snap.map(|s| s.shell.clone()).unwrap_or_default(),
+                    default_cwd: snap.map(|s| s.default_cwd.clone()).unwrap_or_default(),
+                    chats_dir: snap.and_then(|s| s.chats_dir.clone()),
+                    worktrees_dir: snap.and_then(|s| s.worktrees_dir.clone()),
+                    version: snap.map(|s| s.version.clone()).unwrap_or_default(),
+                    connected_at: snap
+                        .and_then(|s| s.last_connected_at)
+                        .or(dev.last_seen_at)
+                        .unwrap_or(dev.created_at),
                     local: false,
                     online: false,
-                    plugins: Vec::new(),
+                    capabilities: snap.map(|s| s.capabilities.clone()).unwrap_or_default(),
+                    plugins: snap
+                        .map(|s| snapshots_to_api(&s.plugins))
+                        .unwrap_or_default(),
+                    plugins_updated_at: snap.and_then(|s| s.plugins_updated_at),
+                    accounts_updated_at: snap.and_then(|s| s.accounts_updated_at),
                 });
             }
         }
@@ -627,6 +1190,33 @@ impl RemoteNodes {
     }
 }
 
+/// Strips any embedded username/password from proxy URLs before persisting or returning remote
+/// account metadata on the hub.
+fn sanitize_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://")
+        && let Some((_userinfo, host)) = rest.split_once('@')
+    {
+        return format!("{scheme}://{host}");
+    }
+    trimmed.to_owned()
+}
+
+fn sanitize_account_quota(
+    mut q: AccountQuota,
+    device_id: &str,
+    observed_at: DateTime<Utc>,
+) -> AccountQuota {
+    if let Some(proxy) = q.account.proxy.take() {
+        q.account.proxy = Some(sanitize_proxy_url(&proxy));
+    }
+    q.node = Some(device_id.to_owned());
+    if q.observed_at.is_none() {
+        q.observed_at = Some(observed_at);
+    }
+    q
+}
+
 fn snapshots_to_api(snapshots: &[PluginSnapshot]) -> Vec<NodePluginInfo> {
     snapshots
         .iter()
@@ -646,6 +1236,7 @@ fn snapshot_to_plugin_info(
     p: PluginSnapshot,
     node_os: crossagents_core::DeviceOs,
     registry: Option<&PluginRegistry>,
+    model_choice: Option<&ModelChoice>,
 ) -> PluginInfo {
     let config = registry
         .and_then(|r| r.config(&p.name))
@@ -662,16 +1253,21 @@ fn snapshot_to_plugin_info(
         set_model: true,
         ..Capabilities::default()
     });
+    let all_models = p.models;
+    let shown = model_choice.and_then(|mc| mc.shown_for(&p.name, &all_models));
     let models = if p.installed {
-        p.models.clone()
+        match model_choice {
+            Some(mc) => mc.filter(&p.name, all_models.clone()),
+            None => all_models.clone(),
+        }
     } else {
         Vec::new()
     };
     PluginInfo {
         name: p.name,
         models,
-        all_models: p.models,
-        shown: None,
+        all_models,
+        shown,
         models_pinned: false,
         driver,
         capabilities,
@@ -783,10 +1379,20 @@ fn local_node_info(
         shell,
         default_cwd,
         chats_dir: None,
+        worktrees_dir: None,
         version: version.into(),
         connected_at: started_at,
         local: true,
         online: true,
+        capabilities: vec![
+            crossagents_node::CAPABILITY_ACCOUNTS.into(),
+            crossagents_node::CAPABILITY_ACCOUNT_BINDING.into(),
+            crossagents_node::CAPABILITY_PLUGIN_OPS.into(),
+            crossagents_node::CAPABILITY_TERMINAL.into(),
+            crossagents_node::CAPABILITY_WORKSPACES.into(),
+        ],
         plugins: local_plugins,
+        plugins_updated_at: Some(started_at),
+        accounts_updated_at: None,
     }
 }

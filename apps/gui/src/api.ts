@@ -66,6 +66,7 @@ import type { HubUpdateStatus } from "@bindings/HubUpdateStatus";
 import type { ListAgentsResponse } from "@bindings/ListAgentsResponse";
 import type { ListPluginsResponse } from "@bindings/ListPluginsResponse";
 import type { PluginInfo } from "@bindings/PluginInfo";
+import type { SetPluginModelsRequest } from "@bindings/SetPluginModelsRequest";
 import type { ApprovePluginRequest } from "@bindings/ApprovePluginRequest";
 import type { SetPluginAutoTrustRequest } from "@bindings/SetPluginAutoTrustRequest";
 import type { VendorSourcesResponse } from "@bindings/VendorSourcesResponse";
@@ -440,16 +441,40 @@ export const api = {
   listPlugins: (node?: string) =>
     request<ListPluginsResponse>("GET", `/v1/plugins${node ? `?node=${enc(node)}` : ""}`),
   /** Looks for the CLIs again and asks their versions, in the background: 202 at once, and
-   * `plugin.changed` as each probe ends. `name` narrows it to one plugin. */
-  refreshPlugins: (name?: string) =>
-    request<void>("POST", `/v1/plugins/refresh${name ? `?plugin=${enc(name)}` : ""}`),
-  setPluginModels: (name: string, shown: string[] | null) => request<PluginInfo>("POST", `/v1/plugins/${enc(name)}/models`, { shown }),
-  /** Runs the description's install command on this machine; progress comes on the event stream. */
-  installPlugin: (name: string) => request<CliInstallAccepted>("POST", `/v1/plugins/${enc(name)}/install`),
+   * `plugin.changed` as each probe ends. `name` narrows it to one plugin; `node` targets a remote node. */
+  refreshPlugins: (name?: string, node?: string) => {
+    const q = new URLSearchParams();
+    if (name) q.set("plugin", name);
+    if (node) q.set("node", node);
+    const qs = q.toString();
+    return request<void>("POST", `/v1/plugins/refresh${qs ? `?${qs}` : ""}`);
+  },
+  setPluginModels: (
+    name: string,
+    req: string[] | null | { shown?: string[] | null; enable?: string[]; disable?: string[]; node?: string; reset?: boolean },
+  ) => {
+    const body: SetPluginModelsRequest =
+      req === null || Array.isArray(req)
+        ? { shown: req }
+        : {
+            shown: req.shown ?? null,
+            ...(req.enable !== undefined ? { enable: req.enable } : {}),
+            ...(req.disable !== undefined ? { disable: req.disable } : {}),
+            ...(req.node ? { node: req.node } : {}),
+            ...(req.reset ? { reset: true } : {}),
+          };
+    const qs = !Array.isArray(req) && req?.node ? `?node=${enc(req.node)}` : "";
+    return request<PluginInfo>("POST", `/v1/plugins/${enc(name)}/models${qs}`, body);
+  },
+  /** Runs the description's install command on the centre or target remote node; progress comes on the event stream. */
+  installPlugin: (name: string, node?: string) =>
+    request<CliInstallAccepted>("POST", `/v1/plugins/${enc(name)}/install${node ? `?node=${enc(node)}` : ""}`),
   /** The same for its upgrade command. */
-  upgradePlugin: (name: string) => request<CliInstallAccepted>("POST", `/v1/plugins/${enc(name)}/upgrade`),
+  upgradePlugin: (name: string, node?: string) =>
+    request<CliInstallAccepted>("POST", `/v1/plugins/${enc(name)}/upgrade${node ? `?node=${enc(node)}` : ""}`),
   /** Starts the CLI for one tiny session to see whether this version still speaks our protocol (202). */
-  selfCheckPlugin: (name: string) => request<void>("POST", `/v1/plugins/${enc(name)}/self-check`),
+  selfCheckPlugin: (name: string, node?: string) =>
+    request<void>("POST", `/v1/plugins/${enc(name)}/self-check${node ? `?node=${enc(node)}` : ""}`),
   /** Approves one exact snapshot fingerprint of an external plugin directory (`admin`, person). */
   approvePlugin: (name: string, fingerprint: string) =>
     request<PluginInfo>("POST", `/v1/plugins/${enc(name)}/approve`, { fingerprint } satisfies ApprovePluginRequest),
@@ -652,7 +677,8 @@ export const api = {
   browserResult: (id: string, result: { ok: boolean; output?: unknown; error?: string }) =>
     request<void>("POST", `/v1/browser/requests/${enc(id)}/result`, result),
 
-  quota: () => request<QuotaResponse>("GET", "/v1/quota"),
+  quota: (node?: string) =>
+    request<QuotaResponse>("GET", `/v1/quota${node ? `?node=${enc(node)}` : ""}`),
   /** Online execution nodes (built-in local hub + connected remote `crossagents node run` daemons). */
   listNodes: () => request<import("@bindings/ListNodesResponse").ListNodesResponse>("GET", "/v1/nodes"),
   /** Browse subdirectories on `"local"` (the hub machine) or an online remote node. */
@@ -672,23 +698,28 @@ export const api = {
   /** A one-time pairing code, shown only in this answer (`admin`). */
   createLinkInvite: (level?: DeviceLevel) =>
     request<LinkInvite>("POST", "/v1/link/invites", level ? { level } : {}),
-  createAccount: (req: CreateAccountRequest) => request<Account>("POST", "/v1/accounts", req),
+  createAccount: (req: CreateAccountRequest, node?: string) =>
+    request<Account>("POST", `/v1/accounts${node ? `?node=${enc(node)}` : ""}`, req),
   importCandidates: () => request<ImportAccountsResponse>("GET", "/v1/accounts/import"),
   importAccount: (req: ImportAccountRequest) => request<Account>("POST", "/v1/accounts/import", req),
-  deleteAccount: (id: string) => request<void>("DELETE", `/v1/accounts/${enc(id)}`),
+  deleteAccount: (id: string, node?: string) =>
+    request<void>("DELETE", `/v1/accounts/${enc(id)}${node ? `?node=${enc(node)}` : ""}`),
   accountUsage: (id: string, by: AccountUsageGroup) =>
     request<AccountUsageResponse>("GET", `/v1/accounts/${enc(id)}/usage?by=${by}`),
-  login: (id: string) => request<LoginStarted>("POST", `/v1/accounts/${enc(id)}/login`),
-  /** Stops a sign-in this desktop started on the hub machine (Qoder CN opens its page locally). */
-  cancelLogin: (id: string) => request<void>("DELETE", `/v1/accounts/${enc(id)}/login`),
-  setAccountEgress: (id: string, req: SetAccountEgressRequest) =>
-    request<Account>("POST", `/v1/accounts/${enc(id)}/egress`, req),
+  login: (id: string, node?: string) =>
+    request<LoginStarted>("POST", `/v1/accounts/${enc(id)}/login${node ? `?node=${enc(node)}` : ""}`),
+  /** Stops a sign-in this desktop started on the hub or target remote node. */
+  cancelLogin: (id: string, node?: string) =>
+    request<void>("DELETE", `/v1/accounts/${enc(id)}/login${node ? `?node=${enc(node)}` : ""}`),
+  setAccountEgress: (id: string, req: SetAccountEgressRequest, node?: string) =>
+    request<Account>("POST", `/v1/accounts/${enc(id)}/egress${node ? `?node=${enc(node)}` : ""}`, req),
   /** Hands a personal access token to the account's provider (Qoder CN reads its quota with
-   * one); an empty value forgets it. The hub keeps it in the account's own directory and
+   * one); an empty value forgets it. The owning node keeps it in the account's own directory and
    * never returns it. */
-  setAccountToken: (id: string, token: string) =>
-    request<Account>("POST", `/v1/accounts/${enc(id)}/token`, { token }),
-  egressCandidates: () => request<EgressCandidatesResponse>("GET", "/v1/egress/candidates"),
+  setAccountToken: (id: string, token: string, node?: string) =>
+    request<Account>("POST", `/v1/accounts/${enc(id)}/token${node ? `?node=${enc(node)}` : ""}`, { token }),
+  egressCandidates: (node?: string) =>
+    request<EgressCandidatesResponse>("GET", `/v1/egress/candidates${node ? `?node=${enc(node)}` : ""}`),
   saveEgressProxy: (req: SaveEgressProxyRequest) =>
     request<EgressCandidatesResponse>("POST", "/v1/egress/proxies", req),
 

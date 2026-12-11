@@ -1,6 +1,7 @@
 //! Persistence abstraction. See docs/DESIGN.md §5.
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 
 use crate::account::{Account, EgressRecord};
 use crate::claim::AgentClaim;
@@ -336,6 +337,26 @@ pub trait Store: Send + Sync {
     ) -> Result<crate::Device, CoreError> {
         let _ = (id, level);
         Err(CoreError::Unsupported("devices".into()))
+    }
+
+    /// Persists the latest sanitized capability/plugin/account snapshot reported by a remote node.
+    async fn upsert_node_snapshot(
+        &self,
+        device_id: &str,
+        updated_at: DateTime<Utc>,
+        data: &str,
+    ) -> Result<(), CoreError> {
+        let _ = (device_id, updated_at, data);
+        Ok(())
+    }
+    /// Lists all persisted remote node snapshots as `(device_id, updated_at, json_data)`.
+    async fn list_node_snapshots(&self) -> Result<Vec<(String, DateTime<Utc>, String)>, CoreError> {
+        Ok(Vec::new())
+    }
+    /// Removes a persisted remote node snapshot (e.g. when the device is revoked).
+    async fn delete_node_snapshot(&self, device_id: &str) -> Result<(), CoreError> {
+        let _ = device_id;
+        Ok(())
     }
 
     async fn insert_account(&self, account: &Account) -> Result<(), CoreError>;

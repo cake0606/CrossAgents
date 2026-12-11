@@ -115,6 +115,34 @@ pub trait WorkspaceProvider: Send + Sync {
         let _ = repo;
         Ok(())
     }
+    /// Whether `path` exists as a directory on the machine that owns this workspace.
+    async fn dir_exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+    /// Reads the project's `crossagents.toml` checks from `dir` on the machine owning this workspace.
+    async fn read_checks(&self, dir: &Path) -> Result<crate::project::RunChecks, String> {
+        crate::project::run_checks(dir)
+    }
+    /// Executes one check command in `dir` on a remote workspace provider. Returns `None` for local
+    /// providers (which run through the hub's local `Verifier` instead).
+    async fn exec_check(
+        &self,
+        dir: &Path,
+        command: &str,
+        timeout: std::time::Duration,
+    ) -> Option<crossagents_core::CheckResult> {
+        let _ = (dir, command, timeout);
+        None
+    }
+}
+
+/// Resolves a [`WorkspaceProvider`] and worktrees root directory for a remote execution node.
+#[async_trait]
+pub trait NodeWorkspaceResolver: Send + Sync {
+    /// Returns a [`WorkspaceProvider`] that executes git & check operations on remote node `node_id`.
+    fn workspace_for(&self, node_id: &str) -> std::sync::Arc<dyn WorkspaceProvider>;
+    /// Returns the worktrees root directory on remote node `node_id` (refusing if offline or unsupported).
+    async fn worktrees_root(&self, node_id: &str) -> Result<PathBuf, CoreError>;
 }
 
 /// Bytes of conflict hunks a failed merge reports.
@@ -744,6 +772,12 @@ fn tempfile_dir(repo: &Path) -> Result<PathBuf, CoreError> {
 
 /// `<home>/worktrees/<run>/<name>`.
 pub fn worktree_path(root: &Path, run: &str, name: &str) -> PathBuf {
+    let raw = root.to_string_lossy();
+    // Preserve Windows separators when a Unix hub computes worktree paths for a Windows remote node.
+    if raw.contains('\\') || raw.contains(":/") || raw.contains(":\\") {
+        let base = raw.trim_end_matches(['\\', '/']);
+        return PathBuf::from(format!("{base}\\{run}\\{name}"));
+    }
     root.join(run).join(name)
 }
 

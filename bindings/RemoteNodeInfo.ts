@@ -25,7 +25,11 @@ default_cwd: string,
 /**
  * Directory where standalone chats live on this node, when known.
  */
-chats_dir?: string, version: string, connected_at: string, 
+chats_dir?: string, 
+/**
+ * Directory where git worktrees live on this node, when known.
+ */
+worktrees_dir?: string, version: string, connected_at: string, 
 /**
  * True for the hub's own machine.
  */
@@ -35,6 +39,18 @@ local: boolean,
  */
 online: boolean, 
 /**
- * Plugins reported by this node.
+ * Capabilities advertised by this node (e.g. `accounts`, `account_binding`, `plugin_ops`, `terminal`, `workspaces`).
  */
-plugins: Array<NodePluginInfo>, };
+capabilities: Array<string>, 
+/**
+ * Plugins reported by this node (retained from the latest persisted snapshot while offline).
+ */
+plugins: Array<NodePluginInfo>, 
+/**
+ * When this node's plugin snapshot was last updated.
+ */
+plugins_updated_at?: string, 
+/**
+ * When this node's sanitized account/quota snapshot was last updated.
+ */
+accounts_updated_at?: string, };

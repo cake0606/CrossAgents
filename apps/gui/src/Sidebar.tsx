@@ -1941,10 +1941,11 @@ function QuotaPill() {
   const cells = accounts.map((a) => {
     const top = tightest([{ ...a, windows: a.status.rate_limits }])?.window;
     const used = top ? Math.max(0, Math.min(100, Math.round(top.used_percent))) : 0;
-    const unavailable = !a.status.logged_in || a.at_risk || a.egress_block || a.status.limit_reached || used >= 100;
+    const offline = a.node_online === false;
+    const unavailable = offline || !a.status.logged_in || a.at_risk || a.egress_block || a.status.limit_reached || used >= 100;
     const tone = unavailable ? "danger" : top ? level(top.used_percent, a.status.limit_reached) : "ok";
     const rank = tone === "ok" ? 0 : tone === "warn" ? 1 : 2;
-    return { a, top, used, tone, unavailable, rank };
+    return { a, top, used, tone, offline, unavailable, rank };
   });
 
   const okCount = cells.filter((c) => !c.unavailable).length;
@@ -2005,24 +2006,31 @@ function QuotaPill() {
                 </span>
               </div>
               <div className="quota-peek-list">
-                {g.items.map(({ a, top, used, tone, unavailable }) => {
-                  const statusLabel = a.at_risk
-                    ? t("quota.atRisk")
-                    : a.egress_block
-                      ? "出口异常"
-                      : !a.status.logged_in
-                        ? t("quota.unlogged")
-                        : a.status.limit_reached || used >= 100
-                          ? "已耗尽"
-                          : top
-                            ? `已用 ${used}%`
-                            : "充足";
+                {g.items.map(({ a, top, used, tone, offline, unavailable }) => {
+                  const statusLabel = offline
+                    ? "节点离线"
+                    : a.at_risk
+                      ? t("quota.atRisk")
+                      : a.egress_block
+                        ? "出口异常"
+                        : !a.status.logged_in
+                          ? t("quota.unlogged")
+                          : a.status.limit_reached || used >= 100
+                            ? "已耗尽"
+                            : top
+                              ? `已用 ${used}%`
+                              : "充足";
                   const reset = top?.resets_at ? resetText(top.resets_at) : undefined;
+                  const label = a.account.label || a.account.id;
+                  const nodeSuffix = a.node && a.node !== "local" ? ` · ${a.node_name || a.node}` : "";
                   return (
-                    <div key={a.account.id} className={"quota-peek-item" + (unavailable ? " is-down" : "")}>
+                    <div key={`${a.node ?? "local"}:${a.account.id}`} className={"quota-peek-item" + (unavailable ? " is-down" : "")}>
                       <div className="quota-peek-row">
                         <span className={`dot ${tone}`} aria-hidden="true" />
-                        <span className="quota-peek-name">{a.account.label || a.account.id}</span>
+                        <span className="quota-peek-name" title={`${label}${nodeSuffix}`}>
+                          {label}
+                          {nodeSuffix}
+                        </span>
                         <span className={`quota-peek-val ${tone}`}>{statusLabel}</span>
                       </div>
                       {(a.agents.length > 0 || reset) && (

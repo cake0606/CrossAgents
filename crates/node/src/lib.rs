@@ -21,7 +21,9 @@ pub mod stdio;
 pub mod transport;
 
 pub use protocol::{
-    Op, PluginSnapshot, RegisterInfo, SessionInfo, ToHub, ToNode, WireCliStatus, WireError,
+    CAPABILITY_ACCOUNT_BINDING, CAPABILITY_ACCOUNTS, CAPABILITY_ATTACHMENTS,
+    CAPABILITY_INSTALL_CLI, CAPABILITY_PLUGIN_OPS, CAPABILITY_TERMINAL, CAPABILITY_WORKSPACES, Op,
+    PluginSnapshot, RegisterInfo, SessionInfo, ToHub, ToNode, WireCliStatus, WireError,
     WireLocated, WirePrompt, WireReply, WireResult, WireSpec,
 };
 pub use remote::{
@@ -29,7 +31,8 @@ pub use remote::{
     RemoteSession, SnapshotDriverInfo,
 };
 pub use service::{
-    ANSWER_TIMEOUT, DriverSource, NodeService, SingleDriverSource, SpecRewriter, UNACKED_LIMIT,
+    ANSWER_TIMEOUT, DriverSource, NodeService, SingleDriverSource, SpecPreparer, SpecRewriter,
+    UNACKED_LIMIT,
 };
 pub use stdio::{StdioDriverInfo, StdioHubLink, StdioTransport, stdio_driver};
 pub use transport::{

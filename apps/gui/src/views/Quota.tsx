@@ -15,6 +15,8 @@ import { api, errorText } from "../api";
 import { DayColumns, RankBars, compact, dailySeries } from "../charts";
 import { ErrorBox, Field, Icon, VendorMark, ago, vendorName } from "../components";
 import { onHubEvent, useHubData, usePlugins } from "../hub";
+import { accountNodeId, nodeHasCapability, pickDefaultCatalogNode, useNodes } from "../nodes";
+import type { RemoteNodeInfo } from "@bindings/RemoteNodeInfo";
 import { creditText, egressOf, level, planLabel, resetText, windowLabel, type Level } from "../lib/quota";
 import { prettyModel, providerLabel, regionLabel, vendorRegion } from "../lib/models";
 import { cursorMode, usesVariantReasoning } from "../lib/reasoning";
@@ -31,7 +33,12 @@ function quotaWindowActive() {
 
 export function useQuota() {
   // Even the sidebar's quota summary can start vendor CLIs through the hub.
-  const quota = useHubData(() => api.quota(), [], (e) => e.type.startsWith("account."), quotaWindowActive);
+  const quota = useHubData(
+    () => api.quota(),
+    [],
+    (e) => e.type.startsWith("account.") || e.type === "node.changed" || e.type === "device.revoked",
+    quotaWindowActive,
+  );
   useEffect(() => {
     const reload = quota.reload;
     const timer = setInterval(reload, REFRESH_MS);
@@ -63,14 +70,22 @@ function accountHealth({ status, at_risk, egress_block }: AccountQuota): Account
   return windows.length ? level(Math.max(...windows.map((w) => w.used_percent))) : "unknown";
 }
 
+function accountRowKey(a: AccountQuota): string {
+  return `${accountNodeId(a) || "local"}:${a.account.id}`;
+}
+
 export function QuotaSection() {
   const quota = useQuota();
+  const nodes = useNodes();
+  const nodeList = nodes.data ?? [];
+  const localNodeName = nodeList.find((n) => n.local)?.hostname || "中心";
   const [adding, setAdding] = useState(false);
   const [open, setOpen] = useState<string>();
   const [layout, setLayout] = useState<ViewLayout>("deck");
   const [meterMode, setMeterMode] = useState<MeterMode>("remain");
   const [statusFilter, setStatusFilter] = useState<AccountHealth | "all">("all");
   const [vendorFilter, setVendorFilter] = useState("all");
+  const [nodeFilter, setNodeFilter] = useState("all");
   // Accounts whose sign-in is running on the hub, tracked from before their row exists: the
   // add form starts a login for an account the list only picks up a moment later, and the row
   // must not offer to start a second one (the hub answers `already running`).
@@ -88,12 +103,34 @@ export function QuotaSection() {
   );
   const accounts = quota.data?.accounts ?? [];
   const providerMeta = quota.data?.provider_meta ?? {};
-  const vendors = [...new Set(accounts.map(({ account }) => account.provider))];
+  const hasMultipleNodes = nodeList.length > 1 || accounts.some((a) => !!accountNodeId(a));
+  const nodeOptions = (() => {
+    const map = new Map<string, { id: string; label: string; online: boolean }>();
+    for (const n of nodeList) {
+      const id = n.local ? "local" : n.id;
+      map.set(id, { id, label: n.local ? `${n.hostname || "中心"}（中心）` : n.name, online: n.online });
+    }
+    for (const a of accounts) {
+      const nid = accountNodeId(a) || "local";
+      if (!map.has(nid)) {
+        map.set(nid, {
+          id: nid,
+          label: nid === "local" ? `${localNodeName}（中心）` : (a.node_name || nid),
+          online: a.node_online ?? true,
+        });
+      }
+    }
+    return [...map.values()];
+  })();
+  const activeNodeFilter = nodeFilter === "all" || nodeOptions.some((n) => n.id === nodeFilter) ? nodeFilter : "all";
+  const byNode = accounts.filter((a) => activeNodeFilter === "all" || (accountNodeId(a) || "local") === activeNodeFilter);
+  const vendors = [...new Set(byNode.map(({ account }) => account.provider))];
   const vendor = vendors.includes(vendorFilter) ? vendorFilter : "all";
-  const filtered = accounts.filter((a) => vendor === "all" || a.account.provider === vendor);
+  const filtered = byNode.filter((a) => vendor === "all" || a.account.provider === vendor);
   const counts = { ok: 0, warn: 0, danger: 0, unknown: 0 };
   for (const a of filtered) counts[accountHealth(a)]++;
   const visible = filtered.filter((a) => statusFilter === "all" || accountHealth(a) === statusFilter);
+  const localAccounts = accounts.filter((a) => !accountNodeId(a));
 
   return (
     <section className="settings-section quota-section">
@@ -110,13 +147,31 @@ export function QuotaSection() {
         {!adding && <button className="primary" onClick={() => setAdding(true)}>添加账号</button>}
       </div>
       <ErrorBox error={quota.error} />
-      {adding && <AddAccount providers={quota.data?.providers ?? []} providerMeta={providerMeta} onDone={() => (setAdding(false), quota.reload())} />}
+      {adding && (
+        <AddAccount
+          providers={quota.data?.providers ?? []}
+          providerMeta={providerMeta}
+          nodes={nodeList}
+          defaultNode={activeNodeFilter === "all" ? undefined : activeNodeFilter === "local" ? "" : activeNodeFilter}
+          onDone={() => (setAdding(false), quota.reload())}
+        />
+      )}
       {quota.data && !accounts.length && !adding && (
-        <p className="muted">还没有账号。已在本机登录过的 CLI 账号会在 hub 启动时自动发现，也可以手动添加。</p>
+        <p className="muted">还没有账号。各执行节点已登录的 CLI 账号会在接入后自动上报，也可以手动添加。</p>
       )}
       {accounts.length > 0 && (
         <>
           <div className="quota-filters">
+            {hasMultipleNodes && (
+              <select aria-label="按节点筛选" value={activeNodeFilter} onChange={(e) => setNodeFilter(e.target.value)}>
+                <option value="all">全部节点（{accounts.length}）</option>
+                {nodeOptions.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.label} {!n.online ? "· 离线" : ""}
+                  </option>
+                ))}
+              </select>
+            )}
             {vendors.length > 1 && (
               <select aria-label="按服务筛选" value={vendor} onChange={(e) => setVendorFilter(e.target.value)}>
                 <option value="all">全部服务</option>
@@ -138,22 +193,27 @@ export function QuotaSection() {
 
           {visible.length > 0 ? (
             <div className={`accounts accounts-${layout}`}>
-              {visible.map((a) => (
-                <AccountRow
-                  key={a.account.id}
-                  quota={a}
-                  meta={providerMeta[a.account.provider]}
-                  color={seriesColor(accounts.indexOf(a))}
-                  meterMode={meterMode}
-                  open={open === a.account.id}
-                  signingIn={signingIn.includes(a.account.id)}
-                  onToggle={() => setOpen(open === a.account.id ? undefined : a.account.id)}
-                  onChange={quota.reload}
-                />
-              ))}
+              {visible.map((a) => {
+                const rowKey = accountRowKey(a);
+                return (
+                  <AccountRow
+                    key={rowKey}
+                    quota={a}
+                    meta={providerMeta[a.account.provider]}
+                    showNodeBadge={hasMultipleNodes}
+                    localNodeName={localNodeName}
+                    color={seriesColor(accounts.indexOf(a))}
+                    meterMode={meterMode}
+                    open={open === rowKey}
+                    signingIn={signingIn.includes(a.account.id)}
+                    onToggle={() => setOpen(open === rowKey ? undefined : rowKey)}
+                    onChange={quota.reload}
+                  />
+                );
+              })}
             </div>
           ) : <p className="muted quota-no-match">没有匹配的账号。</p>}
-          <AllUsage accounts={accounts} providerMeta={providerMeta} />
+          {localAccounts.length > 0 && <AllUsage accounts={localAccounts} providerMeta={providerMeta} />}
         </>
       )}
     </section>
@@ -203,6 +263,8 @@ function QuotaMeter({ window: w, reached, mode, group }: { window: RateWindow; r
 function AccountRow({
   quota,
   meta,
+  showNodeBadge,
+  localNodeName,
   color,
   meterMode,
   open,
@@ -212,6 +274,8 @@ function AccountRow({
 }: {
   quota: AccountQuota;
   meta?: AccountProviderMeta;
+  showNodeBadge: boolean;
+  localNodeName: string;
   color: string;
   meterMode: MeterMode;
   open: boolean;
@@ -220,6 +284,12 @@ function AccountRow({
   onChange: () => void;
 }) {
   const { account, status, at_risk: atRisk, egress_block: blocked } = quota;
+  const rowNode = accountNodeId(quota);
+  const isRemoteAccount = !!rowNode;
+  const nodeOnline = quota.node_online ?? true;
+  const nodeLabel = isRemoteAccount ? (quota.node_name || rowNode) : localNodeName;
+  const offlineReadOnly = isRemoteAccount && !nodeOnline;
+  const offlineReason = offlineReadOnly ? `节点「${nodeLabel}」当前离线，仅展示最近一次上报的快照` : undefined;
   const [login, setLogin] = useState<LoginStarted>();
   const [error, setError] = useState<string>();
   const [cancelling, setCancelling] = useState(false);
@@ -229,13 +299,13 @@ function AccountRow({
   // A discovered CLI only means the program is there; whether the account is signed in is
   // `status`, never `cli.installed`.
   const plugin = plugins.data?.find((p) => p.name === account.provider);
-  const cli = plugin?.cli;
+  const cli = isRemoteAccount ? undefined : plugin?.cli;
   const cliMissing = !!cli && !cli.installed;
   const providerLabelText = vendorName(account.provider, meta ?? plugin);
   const region = vendorRegion(meta ?? plugin);
-  // Providers with `local_browser_only` sign in on the hub machine only, and only once the CLI is installed.
+  // Providers with `local_browser_only` sign in on the owning machine's desktop browser.
   const localBrowserOnly = meta?.local_browser_only ?? false;
-  const remoteLocalOnly = localBrowserOnly && connection?.mode === "remote";
+  const remoteLocalOnly = !isRemoteAccount && localBrowserOnly && connection?.mode === "remote";
   const siteLabel = account.codebuddy_site
     ? (meta?.sites?.find((s) => s.id === account.codebuddy_site)?.label ??
         (account.codebuddy_site === "china" ? "国内站" : "国际站"))
@@ -253,9 +323,22 @@ function AccountRow({
   const models = cursor ? byBase(quota.models) : quota.models;
   const egress = egressOf(quota.egress);
   const health = accountHealth(quota);
-  const stateLabel = atRisk ? "风控暂停" : blocked ? "出口待确认" : !status.logged_in ? "未登录"
-    : status.limit_reached ? "已达限额" : health === "danger" ? "快用完" : health === "warn" ? "偏紧" : undefined;
-  const detailId = `quota-detail-${account.id}`;
+  const stateLabel = offlineReadOnly
+    ? "离线快照"
+    : atRisk
+      ? "风控暂停"
+      : blocked
+        ? "出口待确认"
+        : !status.logged_in
+          ? "未登录"
+          : status.limit_reached
+            ? "已达限额"
+            : health === "danger"
+              ? "快用完"
+              : health === "warn"
+                ? "偏紧"
+                : undefined;
+  const detailId = `quota-detail-${rowNode || "local"}-${account.id}`;
 
   // 1 while a sign-in this row started is in flight, else 0. The hub can publish
   // `login_finished` before the POST answer comes back (a CLI that fails at once, or one
@@ -305,7 +388,7 @@ function AccountRow({
     attempt.current = 1;
     setStarting(true);
     try {
-      const started = await api.login(account.id);
+      const started = await api.login(account.id, rowNode || undefined);
       // A finish already arrived for this attempt: leave the card down.
       if (attempt.current === 1) setLogin(started);
     } catch (err) {
@@ -323,7 +406,7 @@ function AccountRow({
     setError(undefined);
     cancelRequested.current = true;
     try {
-      await api.cancelLogin(account.id);
+      await api.cancelLogin(account.id, rowNode || undefined);
       // The hub then publishes `login_finished`; the listener above clears the card.
       setLogin(undefined);
     } catch (err) {
@@ -339,7 +422,7 @@ function AccountRow({
     setSavingToken(true);
     setError(undefined);
     try {
-      await api.setAccountToken(account.id, value);
+      await api.setAccountToken(account.id, value, rowNode || undefined);
       setToken("");
       onChange();
     } catch (err) {
@@ -359,13 +442,18 @@ function AccountRow({
           <div className="account-identity">
             <h3 className="account-name" title={name}>{name}</h3>
             <p className="account-meta">
+              {showNodeBadge && (
+                <span className={`chip small ${offlineReadOnly ? "muted" : ""}`} style={{ marginRight: 6 }}>
+                  {nodeLabel}
+                </span>
+              )}
               {providerLabelText}
               {region && ` · ${regionLabel(region)}`}
               {siteLabel && ` · ${siteLabel}`}
               {plan && ` · ${plan}`}
             </p>
           </div>
-          {stateLabel && <span className={`health ${blocked && !atRisk ? "warn" : health}`}>{stateLabel}</span>}
+          {stateLabel && <span className={`health ${offlineReadOnly ? "unknown" : blocked && !atRisk ? "warn" : health}`}>{stateLabel}</span>}
         </header>
 
         {status.logged_in && hasWindows && (
@@ -389,7 +477,10 @@ function AccountRow({
         )}
 
         <footer className="account-summary-footer">
-          <span className="muted small">{quota.agents.length} 个智能体</span>
+          <span className="muted small">
+            {quota.agents.length} 个智能体
+            {quota.observed_at ? ` · 采样于 ${ago(quota.observed_at)}` : ""}
+          </span>
           <button
             className="ghost small account-who"
             type="button"
@@ -406,13 +497,14 @@ function AccountRow({
       {open && (
         <div className="account-detail" id={detailId}>
           <div className="account-detail-heading">
-            <h4>账号管理</h4>
+            <h4>账号管理{showNodeBadge ? ` · ${nodeLabel}` : ""}</h4>
             <button
               className="ghost small"
               onClick={startLogin}
-              disabled={!!atRisk || remoteLocalOnly || (localBrowserOnly && cliMissing) || localSigningIn}
+              disabled={offlineReadOnly || !!atRisk || remoteLocalOnly || (localBrowserOnly && cliMissing) || localSigningIn}
               title={
-                atRisk
+                offlineReason ??
+                (atRisk
                   ? "账号因风控暂停，请先完成厂商验证，再手动解除暂停"
                   : remoteLocalOnly
                     ? `${providerLabelText} 授权只能在本机（Hub 所在电脑）上完成，请到中心电脑发起登录`
@@ -420,19 +512,25 @@ function AccountRow({
                       ? `本机没有找到 ${providerLabelText} CLI，先在「本机的 CLI」里安装，或确认它在 Hub 所在电脑的 PATH 中`
                       : localSigningIn
                         ? `${providerLabelText} 授权正在进行：请在厂商页面上完成，或先取消当前授权`
-                        : undefined
+                        : undefined)
               }
             >
               {status.logged_in ? "重新登录" : "登录"}
             </button>
             <button
               className={`ghost small danger ${remove.armed ? "armed" : ""}`}
-              onClick={() => remove.click(() => api.deleteAccount(account.id).then(onChange, (err) => setError(errorText(err))))}
-              title="从 CrossAgents 移除账号，保留账号目录里的文件"
+              disabled={offlineReadOnly}
+              onClick={() => remove.click(() => api.deleteAccount(account.id, rowNode || undefined).then(onChange, (err) => setError(errorText(err))))}
+              title={offlineReason ?? "从 CrossAgents 移除账号，保留账号目录里的文件"}
             >
               {remove.armed ? "再点一次移除" : "移除"}
             </button>
           </div>
+          {offlineReadOnly && (
+            <div className="notice">
+              节点「{nodeLabel}」当前离线。这里展示的是上次在线时上报的只读快照；登录、移除或修改代理需要等该节点重新连线。
+            </div>
+          )}
           {atRisk && (
             <div className="account-alert danger">
               <span className="account-alert-title">
@@ -521,11 +619,14 @@ function AccountRow({
             )}
             <EgressPicker
               value={account.proxy ?? null}
+              node={rowNode || undefined}
+              disabled={offlineReadOnly}
+              title={offlineReason}
               defaultLabel="默认代理"
               onChange={(next) => {
                 setError(undefined);
                 api
-                  .setAccountEgress(account.id, { proxy: next })
+                  .setAccountEgress(account.id, { proxy: next }, rowNode || undefined)
                   .then(onChange, (err) => setError(errorText(err)));
               }}
             />
@@ -552,12 +653,13 @@ function AccountRow({
                 />
                 <button
                   className="ghost small"
-                  disabled={savingToken || !token.trim()}
+                  disabled={offlineReadOnly || savingToken || !token.trim()}
+                  title={offlineReason}
                   onClick={() => saveToken(token.trim())}
                 >
                   {savingToken ? "保存中…" : "保存令牌"}
                 </button>
-                <button className="ghost small" disabled={savingToken} onClick={() => saveToken("")}>
+                <button className="ghost small" disabled={offlineReadOnly || savingToken} title={offlineReason} onClick={() => saveToken("")}>
                   清除
                 </button>
               </div>
@@ -581,10 +683,11 @@ function AccountRow({
             <span>
               {status.source === "live" ? "实时" : status.source === "snapshot" ? "来自本地会话记录" : "暂无额度数据"}
               {status.as_of ? ` · ${ago(status.as_of)}更新` : ""}
+              {quota.observed_at ? ` · 节点上报于 ${ago(quota.observed_at)}` : ""}
             </span>
             {status.note && <p className="account-detail-note">{status.note}</p>}
           </div>
-          <TokenUsage id={account.id} />
+          {!isRemoteAccount && <TokenUsage id={account.id} />}
         </div>
       )}
     </article>
@@ -767,15 +870,29 @@ type LoginWait = { id: string; providerName: string; loginNotice?: string };
 function AddAccount({
   providers,
   providerMeta,
+  nodes,
+  defaultNode,
   onDone,
 }: {
   providers: string[];
   providerMeta: Record<string, AccountProviderMeta>;
+  nodes: RemoteNodeInfo[];
+  defaultNode?: string;
   onDone: () => void;
 }) {
   const connection = useConnectionState();
   const isRemote = connection?.mode === "remote";
   const plugins = usePlugins();
+  const selectableNodes = nodes.filter((n) => n.local || (n.online && nodeHasCapability(n, "accounts")));
+  const [targetNode, setTargetNode] = useState<string>(() => {
+    if (defaultNode !== undefined) return defaultNode;
+    const picked = pickDefaultCatalogNode(nodes);
+    if (!picked) return "";
+    return selectableNodes.some((n) => !n.local && n.id === picked) ? picked : "";
+  });
+  const isTargetRemote = !!targetNode;
+  const targetNodeObj = targetNode ? nodes.find((n) => !n.local && n.id === targetNode) : nodes.find((n) => n.local);
+  const targetNodeName = isTargetRemote ? targetNodeObj?.name || targetNode : targetNodeObj?.hostname || "中心";
   const [provider, setProvider] = useState("");
   const [id, setId] = useState("");
   const [label, setLabel] = useState("");
@@ -803,7 +920,7 @@ function AddAccount({
   // Older hubs omit `provider_meta`: fall back to allowing all three sources cleanly.
   const supportsNew = meta ? meta.supports_new_home : true;
   const supportsLocal = meta ? meta.supports_local_home : true;
-  const supportsCopy = meta ? meta.supports_copy_import : true;
+  const supportsCopy = !isTargetRemote && (meta ? meta.supports_copy_import : true);
   const localBrowserOnly = meta?.local_browser_only ?? false;
   const sites = meta?.sites ?? [];
   const activeSite = sites.length > 0 ? (sites.some((s) => s.id === site) ? site : sites[0].id) : null;
@@ -820,9 +937,9 @@ function AddAccount({
               ? "local"
               : "copy";
   const candidate = candidates?.find((c) => c.provider === chosen);
-  const cli = chosenPlugin?.cli;
+  const cli = isTargetRemote ? undefined : chosenPlugin?.cli;
   const localCliMissing = localBrowserOnly && !!cli && !cli.installed;
-  const localRemote = localBrowserOnly && isRemote;
+  const localRemote = !isTargetRemote && localBrowserOnly && isRemote;
   const copyImportProviders = providers
     .map((p) => ({ id: p, meta: providerMeta[p] }))
     .filter((x) => x.meta?.supports_copy_import);
@@ -879,7 +996,7 @@ function AddAccount({
     setError(undefined);
     cancelRequested.current = true;
     try {
-      await api.cancelLogin(w.id);
+      await api.cancelLogin(w.id, targetNode || undefined);
       // The hub answers with `login_finished`; the listener closes the card. If it never
       // arrives, stay put so the person can try again.
     } catch (err) {
@@ -907,16 +1024,19 @@ function AddAccount({
         chosen === "codebuddy" && source === "new" && (activeSite === "china" || activeSite === "international")
           ? activeSite
           : null;
-      const account = await api.createAccount({
-        codebuddy_site: codebuddySite,
-        id: id.trim(),
-        provider: chosen,
-        label: label.trim() || null,
-        home: null,
-        import_default: source === "local",
-      });
+      const account = await api.createAccount(
+        {
+          codebuddy_site: codebuddySite,
+          id: id.trim(),
+          provider: chosen,
+          label: label.trim() || null,
+          home: null,
+          import_default: source === "local",
+        },
+        targetNode || undefined,
+      );
       if (codebuddySite && account.codebuddy_site !== codebuddySite) {
-        await api.deleteAccount(account.id);
+        await api.deleteAccount(account.id, targetNode || undefined);
         throw new Error("当前 hub 不支持独立站点登录；请同时更新 hub 和 GUI。此次未启动登录，刚登记的账号已撤回。");
       }
       // A fresh login home starts logged out: open the login right away. With a local-browser
@@ -929,7 +1049,7 @@ function AddAccount({
         cancelRequested.current = false;
         let started: LoginStarted;
         try {
-          started = await api.login(account.id);
+          started = await api.login(account.id, targetNode || undefined);
         } catch (err) {
           waitRef.current = null;
           throw err;
@@ -987,9 +1107,21 @@ function AddAccount({
 
   return (
     <form className="card form" onSubmit={submit}>
-      {isRemote && (
+      {selectableNodes.length > 1 && (
+        <Field label="归属节点">
+          <select value={targetNode} onChange={(e) => setTargetNode(e.target.value)}>
+            {selectableNodes.map((n) => (
+              <option key={n.local ? "local" : n.id} value={n.local ? "" : n.id}>
+                {n.local ? `${n.hostname || "中心"}（中心）` : `${n.name}（${n.os}）`}
+              </option>
+            ))}
+          </select>
+          <span className="muted">凭据只保存在「{targetNodeName}」本机，不会上传到中心或其他节点。</span>
+        </Field>
+      )}
+      {isRemote && !isTargetRemote && selectableNodes.length <= 1 && (
         <div className="notice">
-          当前处于远程模式：这里管理的是<strong>中心电脑</strong>上的账号（需要 admin 权限）。要使用当前这台电脑本地已登录的 CLI，连上中心后会自动作为执行节点接入，不需要在这里添加账号。
+          当前处于远程模式：这里管理的是<strong>中心电脑</strong>上的账号（需要 admin 权限）。要使用其他执行节点上的账号，请确认该节点已连线并升级到支持账号托管的新版本。
         </div>
       )}
       <div className="row" style={{ alignItems: "flex-start" }}>

@@ -225,11 +225,18 @@ impl Orchestrator {
         repo: std::path::PathBuf,
         lead: AgentId,
     ) -> Result<Work, CoreError> {
+        let node = self
+            .store()
+            .get_agent(&AgentKey::Id(lead))
+            .await
+            .ok()
+            .and_then(|a| a.node);
         let now = Utc::now();
         let work = Work {
             id: WorkId::new(),
             title: title.to_owned(),
             repo,
+            node,
             lead,
             created_at: now,
             updated_at: now,
@@ -421,7 +428,7 @@ impl Orchestrator {
                  Work, call work_start again with separate: true"
             )));
         }
-        if !self.workspaces.versioned(&caller.cwd).await {
+        if !self.ws_for_node(caller.node.as_deref()).versioned(&caller.cwd).await {
             return Err(CoreError::Conflict(format!(
                 "{} is not a git repository, so there is no branch to work on: do the work here",
                 caller.cwd.display()

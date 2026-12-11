@@ -421,7 +421,7 @@ impl AgentHost for HubHost {
         let mut config = template.config.clone();
         crossagents_orchestrator::relations::mark_session(&mut config, &template, None);
         let agent = Agent {
-            node: None,
+            node: template.node.clone(),
             id: AgentId::new(),
             name_source: crossagents_core::NameSource::Chosen,
             topic: None,
@@ -461,7 +461,9 @@ impl AgentHost for HubHost {
     }
 
     async fn spawn_agent(&self, agent: Agent) -> Result<Agent, CoreError> {
-        if !self.runtime.plugins().contains(&agent.plugin) {
+        if !crate::runtime::is_remote_agent(&agent)
+            && !self.runtime.plugins().contains(&agent.plugin)
+        {
             return Err(CoreError::Conflict(format!(
                 "unknown plugin {:?} (available: {})",
                 agent.plugin,
@@ -493,6 +495,25 @@ impl AgentHost for HubHost {
             })
             .await?;
         Ok(agent)
+    }
+
+    async fn available_models_on(
+        &self,
+        node: Option<&str>,
+        plugin: &str,
+    ) -> Result<Vec<String>, CoreError> {
+        if let Some(node) = node
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(crate::builtin_node::LOCAL))
+        {
+            if let Some(remote) = self.runtime.remote_nodes() {
+                return Ok(remote
+                    .available_models(node, plugin, Some(self.runtime.plugins()), &self.models)
+                    .await);
+            }
+            return Ok(Vec::new());
+        }
+        self.available_models(plugin).await
     }
 
     async fn available_models(&self, plugin: &str) -> Result<Vec<String>, CoreError> {

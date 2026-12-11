@@ -42,6 +42,7 @@ import {
 import { ChipMenu, type MenuItem } from "../menu";
 import { sessionStateKey } from "../lib/sessionChoice";
 import { onHubEvent, useHubData, type HubEvent, usePlugins } from "../hub";
+import { accountNodeId, useNodePlugins } from "../nodes";
 import { BUCKET_LABEL, groupTasks, progress, taskState } from "../lib/taskState";
 import { PRESETS, budgetText, presetOf, presetPolicy, type Preset } from "../lib/policy";
 import {
@@ -996,7 +997,8 @@ const capOf = (text: string) => (text.trim() ? Number(text) : null);
  */
 export function usePlanApproval(run: Run, busy: boolean) {
   const agents = useAgents();
-  const plugins = usePlugins();
+  const runNode = accountNodeId(run);
+  const plugins = useNodePlugins(runNode);
   const quota = useQuota();
   // What each workspace session is doing and did last, so the person can pick by it. The run
   // names the plan being settled: `unusable` follows its approvals policy, and a session this
@@ -1028,9 +1030,14 @@ export function usePlanApproval(run: Run, busy: boolean) {
   // The run's team and the workspace's other sessions, chats included: any session may take a
   // task (docs/AGENT-WORKSPACE.md §2.1). Not its lead, nor the conversation that started it.
   const teammates = everyone.filter(
-    (a) => a.id !== run.planner && a.id !== run.origin_chat_id && !a.archived_at && (run.config.team.includes(a.id) || wsKey(a.cwd) === wsKey(run.repo)),
+    (a) =>
+      a.id !== run.planner &&
+      a.id !== run.origin_chat_id &&
+      !a.archived_at &&
+      accountNodeId(a) === runNode &&
+      (run.config.team.includes(a.id) || wsKey(a.cwd) === wsKey(run.repo)),
   );
-  const accounts = quota.data?.accounts ?? [];
+  const accounts = (quota.data?.accounts ?? []).filter((a) => accountNodeId(a) === runNode);
   const leadRef = lead ? { plugin: lead.plugin, account: accountOf(lead) } : undefined;
   // Every installed plugin's models, by family; a plugin with no signed-in login stays listed
   // but disabled, with the reason.
@@ -1071,7 +1078,7 @@ export function usePlanApproval(run: Run, busy: boolean) {
       const base = template ?? (parsed ? workerAgentRequest(workerTarget(parsed.plugin, parsed.model, accounts, leadRef), run.repo) : undefined);
       if (!base) throw new Error("无法确定任务执行者，请重新选择");
       const built = reasoningWorkerRequest(base, run.repo, override, pluginInfoOf(base.plugin));
-      const body = { ...built, config: configWithPermission(built.config, permission) };
+      const body = { ...built, config: configWithPermission(built.config, permission), ...(runNode ? { node: runNode } : {}) };
       const key = JSON.stringify([pick, body]);
       const known = made.get(key);
       if (known) return known;
@@ -1090,10 +1097,22 @@ export function usePlanApproval(run: Run, busy: boolean) {
     // offers it, and only a same-plugin worker may use the lead's login.
     const target = workerTarget(parsed.plugin, parsed.model, accounts, leadRef);
     const found = everyone.find(
-      (a) => a.id !== run.planner && a.plugin === target.plugin && a.model === target.model && accountOf(a) === target.account && wsKey(a.cwd) === wsKey(run.repo),
+      (a) =>
+        a.id !== run.planner &&
+        accountNodeId(a) === runNode &&
+        a.plugin === target.plugin &&
+        a.model === target.model &&
+        accountOf(a) === target.account &&
+        wsKey(a.cwd) === wsKey(run.repo),
     );
     const request = workerAgentRequest(target, run.repo);
-    const agent = found ?? (await api.createAgent({ ...request, config: configWithPermission(request.config, permission) }));
+    const agent =
+      found ??
+      (await api.createAgent({
+        ...request,
+        config: configWithPermission(request.config, permission),
+        ...(runNode ? { node: runNode } : {}),
+      }));
     if (!found) created.set(agent.id, agent);
     made.set(pick, agent.id);
     return agent.id;

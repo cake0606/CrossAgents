@@ -374,6 +374,14 @@ pub struct Run {
     pub config: RunConfig,
     /// The repository the run works on (the planner's directory).
     pub repo: PathBuf,
+    /// Execution node this run is pinned to (`None` or `"local"` = centre hub machine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub node: Option<String>,
+    /// Remote node's worktrees root directory when `node` names a remote node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub worktrees_root: Option<PathBuf>,
     /// Branch the run started from.
     pub base_branch: String,
     /// Integration branch that collects every merged task. Empty when the run works in the
@@ -547,6 +555,10 @@ pub struct Work {
     pub id: crate::ids::WorkId,
     pub title: String,
     pub repo: PathBuf,
+    /// Execution node this work group is pinned to (`None` or `"local"` = centre hub machine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub node: Option<String>,
     pub lead: AgentId,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

@@ -1,6 +1,7 @@
 //! `crossagents node`: run a lightweight cross-platform execution node (Windows/macOS/Linux)
 //! connected to a hub, or inspect and control connected remote nodes from the command line.
 
+use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,25 +9,37 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use chrono::Utc;
 use clap::Subcommand;
 use crossagents_api_types::{
-    ListNodesResponse, NodeEditFileRequest, NodeEditFileResponse, NodeExecRequest,
-    NodeExecResponse, NodeFileEntry, NodeListFilesRequest, NodeListFilesResponse,
-    NodeReadFileRequest, NodeReadFileResponse, NodeRpcCall, NodeRpcOp, NodeRpcReply,
-    NodeSearchFilesRequest, NodeSearchFilesResponse, NodeSearchMatch, NodeWriteFileRequest,
-    NodeWriteFileResponse,
+    CliInstallAccepted, EgressCandidatesResponse, ListNodesResponse, ListTerminalsResponse,
+    NodeChatWorktreeResponse, NodeCheckSpec, NodeEditFileRequest, NodeEditFileResponse,
+    NodeExecRequest, NodeExecResponse, NodeFileEntry, NodeListFilesRequest, NodeListFilesResponse,
+    NodePluginInfo, NodeReadFileRequest, NodeReadFileResponse, NodeRpcCall, NodeRpcOp,
+    NodeRpcReply, NodeRunChecksConfig, NodeSearchFilesRequest, NodeSearchFilesResponse,
+    NodeSearchMatch, NodeSnapshotUpload, NodeTerminalAttachResponse, NodeWorkspaceOp,
+    NodeWorkspaceSynced, NodeWriteFileRequest, NodeWriteFileResponse, TerminalFrame,
+    TerminalInputResponse,
 };
 use crossagents_core::process::NoWindow;
-use crossagents_core::{CoreError, Driver, SessionSpec};
+use crossagents_core::{CoreError, Driver, EventBus, SessionSpec, Store};
+use crossagents_hub::accounts::Accounts;
+use crossagents_hub::cli_runs::CliRuns;
+use crossagents_hub::install::{Action as InstallAction, Installer, JobSpec};
+use crossagents_hub::self_check::SelfCheck;
+use crossagents_hub::terminal::Terminals;
 use crossagents_hub::{HubConfig, Paths};
 use crossagents_node::{
-    DriverSource, NodeService, PluginSnapshot, RegisterInfo, Transport, TransportError,
-    TransportServer,
+    CAPABILITY_ACCOUNT_BINDING, CAPABILITY_ACCOUNTS, CAPABILITY_PLUGIN_OPS, CAPABILITY_TERMINAL,
+    CAPABILITY_WORKSPACES, DriverSource, NodeService, PluginSnapshot, RegisterInfo, SpecPreparer,
+    Transport, TransportError, TransportServer,
 };
-use crossagents_plugins::PluginRegistry;
+use crossagents_orchestrator::workspace::{GitWorkspaces, Synced, WorkspaceProvider};
+use crossagents_plugins::{PluginRegistry, VendorContext, VendorRegistry};
+use crossagents_store_sqlite::SqliteStore;
 use futures::StreamExt;
 use tokio::process::Command;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use super::Context;
 use crate::output::{print_json, print_table};
@@ -323,12 +336,109 @@ pub async fn run(ctx: &Context, cmd: NodeCommand) -> Result<()> {
     }
 }
 
-struct LocalRegistrySource(PluginRegistry);
+struct LocalRegistrySource(Arc<PluginRegistry>);
 
 impl DriverSource for LocalRegistrySource {
     fn driver(&self, plugin: &str, driver: Option<&str>) -> Result<Arc<dyn Driver>, CoreError> {
         self.0.local_driver(plugin, driver)
     }
+}
+
+/// Shared execution-node runtime context backed by the machine's local store, accounts,
+/// plugins, terminals, and git workspace provider.
+struct NodeRuntime {
+    default_cwd: PathBuf,
+    paths: Paths,
+    plugins: Arc<PluginRegistry>,
+    accounts: Arc<Accounts>,
+    bus: Arc<EventBus>,
+    terminals: Arc<Terminals>,
+    terminal_streams: Arc<Mutex<HashMap<(String, String), tokio::task::JoinHandle<()>>>>,
+    installer: Arc<Installer>,
+    self_check: Arc<SelfCheck>,
+    cli_runs: Arc<CliRuns>,
+    http: reqwest::Client,
+    hub_base: String,
+    token: String,
+}
+
+/// Enforces local account binding, version gates, egress proxy policy, and exit fingerprint checks
+/// directly on the execution node right before launching any driver session (`Open`, `Resume`,
+/// `Adopt`, `Fork`). Never falls back silently when an explicit account binding or mandatory proxy
+/// cannot be satisfied.
+struct NodeSpecPreparer {
+    plugins: Arc<PluginRegistry>,
+    accounts: Arc<Accounts>,
+}
+
+#[async_trait]
+impl SpecPreparer for NodeSpecPreparer {
+    async fn prepare(&self, spec: &mut SessionSpec) -> Result<(), CoreError> {
+        let agent = &spec.agent;
+        // 1. Validate explicit account binding on this machine before spawning.
+        if let Some(account_id) = agent
+            .config
+            .get("account")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.accounts.check_binding(&agent.plugin, account_id).await?;
+        }
+        // 2. Resolve local account home, site, proxy, and egress policy.
+        let agent_env = self.accounts.agent_env(agent).await?;
+        // 3. Enforce CLI version floor on this execution machine.
+        crossagents_hub::version_gate::check(agent, &self.plugins).await?;
+        // 4. Enforce egress policy (refuse direct connection when ProxyOnly and no proxy is set).
+        if crossagents_drivers::process::effective_proxy_url(&agent_env).is_none() {
+            let policy = crossagents_core::EgressPolicy::from_env(&agent_env).unwrap_or_else(|| {
+                self.plugins
+                    .config(&agent.plugin)
+                    .and_then(|c| c.default_egress)
+                    .unwrap_or_else(|| self.accounts.default_egress_for(&agent.plugin))
+            });
+            crossagents_drivers::process::check_proxy(&agent_env, None, policy).await?;
+        }
+        // 5. Enforce account egress fingerprint / country-change guard.
+        self.accounts.check_fingerprint(agent, &agent_env).await?;
+
+        // Merge resolved local account environment into `spec.env` (preserving any keys already
+        // injected by `rewrite_remote_spec` such as enriched PATH).
+        for (k, v) in agent_env {
+            if let Some(existing) = spec.env.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(&k))
+            {
+                existing.1 = v;
+            } else {
+                spec.env.push((k, v));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn node_capabilities() -> Vec<String> {
+    vec![
+        CAPABILITY_ACCOUNTS.into(),
+        CAPABILITY_ACCOUNT_BINDING.into(),
+        CAPABILITY_PLUGIN_OPS.into(),
+        CAPABILITY_TERMINAL.into(),
+        CAPABILITY_WORKSPACES.into(),
+    ]
+}
+
+fn snapshots_to_node_plugins(snapshots: &[PluginSnapshot]) -> Vec<NodePluginInfo> {
+    snapshots
+        .iter()
+        .map(|p| NodePluginInfo {
+            name: p.name.clone(),
+            installed: p.installed,
+            version: p.version.clone(),
+            driver: p.driver.clone(),
+            models: p.models.clone(),
+            efforts: p.efforts.clone(),
+            efforts_by_model: p.efforts_by_model.clone(),
+        })
+        .collect()
 }
 
 struct ChannelTransportServer {
@@ -369,8 +479,15 @@ impl Transport for HttpClientTransport {
     }
 }
 
-async fn collect_plugin_snapshots(registry: &PluginRegistry) -> Vec<PluginSnapshot> {
-    let drivers = registry.defaults();
+async fn collect_plugin_snapshots(
+    registry: &PluginRegistry,
+    accounts: Option<&Accounts>,
+    only_plugin: Option<&str>,
+) -> Vec<PluginSnapshot> {
+    let drivers: Vec<Arc<dyn Driver>> = match only_plugin {
+        Some(name) => registry.get(name).into_iter().collect(),
+        None => registry.defaults(),
+    };
     let mut handles = Vec::with_capacity(drivers.len());
     for d in &drivers {
         let d = d.clone();
@@ -391,15 +508,27 @@ async fn collect_plugin_snapshots(registry: &PluginRegistry) -> Vec<PluginSnapsh
             .and_then(|s| s.located.as_ref())
             .and_then(|l| l.version.clone());
         let installed = d.installed();
-        let models = if installed { d.models() } else { Vec::new() };
+        let models = if installed {
+            match accounts {
+                Some(accts) => crossagents_hub::models::available(registry, accts, &name).await,
+                None => d.models(),
+            }
+        } else {
+            Vec::new()
+        };
         let efforts = registry
             .config(&name)
             .map(|c| c.efforts.clone())
             .unwrap_or_default();
-        let efforts_by_model = models
+        let mut efforts_by_model: std::collections::BTreeMap<String, Vec<String>> = models
             .iter()
             .filter_map(|m| d.model_efforts(m).map(|e| (m.clone(), e)))
             .collect();
+        if installed && let Some(accts) = accounts {
+            for (model, levels) in accts.offered_model_efforts(&name).await {
+                efforts_by_model.insert(model, levels);
+            }
+        }
         snapshots.push(PluginSnapshot {
             name,
             installed,
@@ -570,19 +699,92 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
     let _ = std::fs::create_dir_all(&paths.home);
     let hub_cfg =
         HubConfig::load(paths.clone()).unwrap_or_else(|_| HubConfig::new(paths.clone(), 0));
-    let (plugins, warnings) = PluginRegistry::load(&hub_cfg.plugins, &paths.plugins());
+
+    // Open this machine's local SQLite store so the node and any local hub share one single
+    // writable account metadata source (protected by SQLite WAL + per-home OS credential locks).
+    let store = Arc::new(
+        SqliteStore::open(&paths.db())
+            .await
+            .with_context(|| format!("cannot open local node store {}", paths.db().display()))?,
+    );
+    let bus = Arc::new(EventBus::new(store.clone() as Arc<dyn Store>));
+
+    let plugin_trust = crossagents_hub::plugin_trust::PluginTrust::load(
+        paths.home.clone(),
+        hub_cfg.plugins.clone(),
+    );
+    let (trusted_dir_plugins, warnings) = plugin_trust.scan();
     for w in warnings {
         eprintln!("warning: skipping plugin: {w}");
     }
-    eprintln!("probing local CLI plugins on this machine...");
-    let snapshots = collect_plugin_snapshots(&plugins).await;
+    let plugins = Arc::new(PluginRegistry::from_sources(
+        &hub_cfg.plugins,
+        &trusted_dir_plugins,
+    ));
+
+    let login_helper = |vendor: &str| -> Option<Vec<String>> {
+        let exe = std::env::current_exe()
+            .ok()
+            .map(|exe| exe.display().to_string())?;
+        Some(vec![
+            exe,
+            "vendor-login".to_owned(),
+            "--vendor".to_owned(),
+            vendor.to_owned(),
+        ])
+    };
+    let mut vendor_overrides = std::collections::BTreeMap::new();
+    if let Some(url) = &hub_cfg.codex_usage_url {
+        vendor_overrides.insert("codex.usage_url".to_owned(), url.clone());
+    }
+    let vendor_ctx = VendorContext {
+        plugins: &plugins,
+        login_helper: &login_helper,
+        overrides: vendor_overrides,
+    };
+    let accounts = Arc::new(
+        Accounts::new(
+            bus.clone(),
+            VendorRegistry::builtin().account_providers(&vendor_ctx),
+            paths.accounts(),
+        )
+        .with_egress(
+            hub_cfg.egress_default,
+            hub_cfg.egress_by_provider.clone(),
+            hub_cfg.egress_by_account.clone(),
+        )
+        .with_fingerprint(
+            hub_cfg.egress_echo_url.clone(),
+            hub_cfg.egress_history_days,
+            hub_cfg.egress_block_country_change,
+        ),
+    );
+    crossagents_hub::plugin_trust::sync_external_accounts(&plugins, &accounts);
+    if let Err(err) = accounts.detect_defaults().await {
+        eprintln!("warning: detecting local CLI logins failed: {err}");
+    }
+
+    eprintln!("probing local CLI plugins and accounts on this machine...");
+    // Kick off initial account model reads so the initial catalog has real account-probed models.
+    if let Ok(list) = store.list_accounts().await {
+        let warm = list.into_iter().map(|acc| {
+            let accounts = accounts.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(6), accounts.models(&acc.id)).await;
+            })
+        });
+        for h in warm {
+            let _ = h.await;
+        }
+    }
+    let snapshots = collect_plugin_snapshots(&plugins, Some(&accounts), None).await;
     let ready: Vec<String> = snapshots
         .iter()
         .filter(|p| p.installed)
         .map(|p| format!("{} ({} models)", p.name, p.models.len()))
         .collect();
     if ready.is_empty() {
-        eprintln!("no local agent CLIs detected (file/exec tools still available)");
+        eprintln!("no local agent CLIs detected (file/exec/terminal/workspace tools still available)");
     } else {
         eprintln!("ready local CLIs: {}", ready.join(", "));
     }
@@ -591,10 +793,39 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
     let hostname = node_hostname();
     let shell = default_shell();
     let chats_dir = paths.home.join("chats");
+    let worktrees_dir = paths.home.join("worktrees");
     let _ = std::fs::create_dir_all(&chats_dir);
+    let _ = std::fs::create_dir_all(&worktrees_dir);
+
+    let terminals = Terminals::new(hub_cfg.terminal_shell.clone(), hub_cfg.terminal_idle);
+    let installer = Arc::new(Installer::new());
+    let self_check = Arc::new(SelfCheck::new());
+    let cli_runs = Arc::new(CliRuns::load(paths.cli_runs()));
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .context("cannot build HTTP client")?;
+
+    let node_rt = Arc::new(NodeRuntime {
+        default_cwd: default_cwd.clone(),
+        paths: paths.clone(),
+        plugins: plugins.clone(),
+        accounts: accounts.clone(),
+        bus: bus.clone(),
+        terminals: terminals.clone(),
+        terminal_streams: Arc::new(Mutex::new(HashMap::new())),
+        installer,
+        self_check,
+        cli_runs,
+        http: http.clone(),
+        hub_base: base.clone(),
+        token: token.to_owned(),
+    });
 
     let mut register = RegisterInfo::local();
     register.hostname = hostname.clone();
+    register.capabilities = node_capabilities();
     register.plugins = snapshots;
 
     let (accept_tx, accepted_rx) = mpsc::unbounded_channel::<Arc<dyn Transport>>();
@@ -604,22 +835,24 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
     let rewriter_base = base.clone();
     let rewriter_cwd = default_cwd.clone();
     let rewriter_path = extra_path.clone();
+    let preparer = Arc::new(NodeSpecPreparer {
+        plugins: plugins.clone(),
+        accounts: accounts.clone(),
+    });
     let service = NodeService::new(Arc::new(LocalRegistrySource(plugins)))
         .with_register(register)
         .with_spec_rewriter(Arc::new(move |spec| {
             rewrite_remote_spec(spec, &rewriter_base, &rewriter_cwd, rewriter_path.as_deref());
-        }));
+        }))
+        .with_spec_preparer(preparer);
     let service_task = tokio::spawn(service.run(server));
 
-    let http = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .context("cannot build HTTP client")?;
     let mut attempt = 0usize;
 
     loop {
         let cwd_str = default_cwd.to_string_lossy();
         let chats_str = chats_dir.to_string_lossy();
+        let worktrees_str = worktrees_dir.to_string_lossy();
         let query = encode_query(&[
             ("os", std::env::consts::OS),
             ("arch", std::env::consts::ARCH),
@@ -627,6 +860,7 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
             ("shell", shell.as_str()),
             ("cwd", cwd_str.as_ref()),
             ("chats_dir", chats_str.as_ref()),
+            ("worktrees_dir", worktrees_str.as_ref()),
             ("version", env!("CARGO_PKG_VERSION")),
         ]);
         let resp = http
@@ -656,6 +890,34 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
                     closed: close_rx.clone(),
                 });
                 let _ = accept_tx.send(transport);
+
+                // Periodic sanitized plugin + account/quota snapshot uploader.
+                let snap_rt = node_rt.clone();
+                let mut snap_closed = close_rx.clone();
+                let snap_task = tokio::spawn(async move {
+                    // Initial push right after connecting (gives `Register` a brief moment).
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    push_node_snapshot(&snap_rt).await;
+                    let mut interval = tokio::time::interval(Duration::from_secs(60));
+                    interval.tick().await; // consume immediate tick
+                    loop {
+                        if *snap_closed.borrow() {
+                            break;
+                        }
+                        let should_push = tokio::select! {
+                            res = snap_closed.changed() => {
+                                if res.is_err() || *snap_closed.borrow() {
+                                    break;
+                                }
+                                false
+                            }
+                            _ = interval.tick() => true,
+                        };
+                        if should_push {
+                            push_node_snapshot(&snap_rt).await;
+                        }
+                    }
+                });
 
                 // Ordered HTTP writer: drains queued JSON-line frames into one POST batch per RTT.
                 let writer_http = http.clone();
@@ -717,8 +979,10 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {
                             let _ = close_tx.send(true);
+                            snap_task.abort();
                             writer_task.abort();
                             service_task.abort();
+                            node_rt.terminals.stop_all();
                             eprintln!("node shutting down");
                             return Ok(());
                         }
@@ -740,12 +1004,9 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
                                 if let Some(data) = line.strip_prefix("data:") {
                                     let raw = data.trim().to_owned();
                                     if current_event == "call" {
-                                        let http = http.clone();
-                                        let base = base.clone();
-                                        let token = token.to_owned();
-                                        let cwd = default_cwd.clone();
+                                        let rt = node_rt.clone();
                                         tokio::spawn(async move {
-                                            handle_call(http, base, token, cwd, raw).await;
+                                            handle_call(rt, raw).await;
                                         });
                                     } else if current_event == "frame" {
                                         let _ = frame_in_tx.send(raw);
@@ -756,11 +1017,13 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
                     }
                 }
                 let _ = close_tx.send(true);
+                snap_task.abort();
                 writer_task.abort();
                 eprintln!("disconnected from hub; reconnecting...");
             }
             Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
                 service_task.abort();
+                node_rt.terminals.stop_all();
                 let status = r.status();
                 let body = r.text().await.unwrap_or_default();
                 bail!("hub rejected node token ({status}): {body}");
@@ -778,6 +1041,7 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 service_task.abort();
+                node_rt.terminals.stop_all();
                 return Ok(());
             }
             _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
@@ -785,13 +1049,30 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
     }
 }
 
-async fn handle_call(
-    http: reqwest::Client,
-    base: String,
-    token: String,
-    default_cwd: PathBuf,
-    raw: String,
-) {
+async fn push_node_snapshot(rt: &NodeRuntime) {
+    let snapshots = collect_plugin_snapshots(&rt.plugins, Some(&rt.accounts), None).await;
+    let plugins = snapshots_to_node_plugins(&snapshots);
+    let accounts = rt.accounts.quota_snapshots().await.ok();
+    let upload = NodeSnapshotUpload {
+        capabilities: Some(node_capabilities()),
+        plugins: Some(plugins),
+        accounts,
+        observed_at: Some(Utc::now()),
+    };
+    let url = format!("{}/v1/node/snapshot", rt.hub_base);
+    if let Err(err) = rt
+        .http
+        .post(url)
+        .bearer_auth(&rt.token)
+        .json(&upload)
+        .send()
+        .await
+    {
+        eprintln!("warning: failed to upload node snapshot: {err}");
+    }
+}
+
+async fn handle_call(rt: Arc<NodeRuntime>, raw: String) {
     let call: NodeRpcCall = match serde_json::from_str(&raw) {
         Ok(c) => c,
         Err(err) => {
@@ -799,14 +1080,21 @@ async fn handle_call(
             return;
         }
     };
-    let reply = execute_op(&default_cwd, call.op).await;
-    let url = format!("{base}/v1/node/results/{}", call.call_id);
-    if let Err(err) = http.post(url).bearer_auth(&token).json(&reply).send().await {
+    let reply = execute_op_with_runtime(&rt, call.op).await;
+    let url = format!("{}/v1/node/results/{}", rt.hub_base, call.call_id);
+    if let Err(err) = rt
+        .http
+        .post(url)
+        .bearer_auth(&rt.token)
+        .json(&reply)
+        .send()
+        .await
+    {
         eprintln!("failed to post result for {}: {err}", call.call_id);
     }
 }
 
-/// Executes one remote node operation locally on this machine.
+/// Executes one remote node operation locally on this machine (stateless subset for tests).
 pub async fn execute_op(default_cwd: &Path, op: NodeRpcOp) -> NodeRpcReply {
     match op {
         NodeRpcOp::Exec(req) => to_reply(exec_local(default_cwd, req).await),
@@ -816,6 +1104,485 @@ pub async fn execute_op(default_cwd: &Path, op: NodeRpcOp) -> NodeRpcReply {
         NodeRpcOp::EditFile(req) => to_reply(edit_local(default_cwd, req)),
         NodeRpcOp::ListFiles(req) => to_reply(list_local(default_cwd, req)),
         NodeRpcOp::SearchFiles(req) => to_reply(search_local(default_cwd, req)),
+        NodeRpcOp::Workspace(wop) => {
+            to_reply(execute_workspace_op(default_cwd, None, wop).await)
+        }
+        _ => NodeRpcReply {
+            ok: false,
+            payload: None,
+            error: Some("operation requires a full node daemon runtime".into()),
+        },
+    }
+}
+
+async fn execute_op_with_runtime(rt: &Arc<NodeRuntime>, op: NodeRpcOp) -> NodeRpcReply {
+    match op {
+        NodeRpcOp::Exec(req) => to_reply(exec_local(&rt.default_cwd, req).await),
+        NodeRpcOp::ReadFile(req) => to_reply(read_local(&rt.default_cwd, req)),
+        NodeRpcOp::ReadMedia(req) => to_reply(read_media_local(&rt.default_cwd, req)),
+        NodeRpcOp::WriteFile(req) => to_reply(write_local(&rt.default_cwd, req)),
+        NodeRpcOp::EditFile(req) => to_reply(edit_local(&rt.default_cwd, req)),
+        NodeRpcOp::ListFiles(req) => to_reply(list_local(&rt.default_cwd, req)),
+        NodeRpcOp::SearchFiles(req) => to_reply(search_local(&rt.default_cwd, req)),
+
+        // --- Accounts ---
+        NodeRpcOp::AccountQuotaSnapshot { refresh } => {
+            if refresh {
+                let _ = rt.accounts.detect_defaults().await;
+            }
+            to_reply(rt.accounts.quota_snapshots().await.map_err(Into::into))
+        }
+        NodeRpcOp::AccountCreate(req) => {
+            to_reply(rt.accounts.create(req).await.map_err(Into::into))
+        }
+        NodeRpcOp::AccountRemove { id } => {
+            to_reply(
+                rt.accounts
+                    .remove(&id)
+                    .await
+                    .map(|()| serde_json::json!({ "ok": true }))
+                    .map_err(Into::into),
+            )
+        }
+        NodeRpcOp::AccountLogin { id, local } => {
+            to_reply(rt.accounts.login(&id, local).await.map_err(Into::into))
+        }
+        NodeRpcOp::AccountCancelLogin { id } => {
+            rt.accounts.cancel_local_login(&id).await;
+            to_reply(Ok(serde_json::json!({ "ok": true })))
+        }
+        NodeRpcOp::AccountSetEgress { id, req } => to_reply(
+            rt.accounts
+                .update_egress(&id, req.proxy, req.egress)
+                .await
+                .map_err(Into::into),
+        ),
+        NodeRpcOp::AccountSetToken { id, req } => to_reply(
+            rt.accounts
+                .set_token(&id, req.token.as_deref())
+                .await
+                .map_err(Into::into),
+        ),
+        NodeRpcOp::AccountEgressCandidates => {
+            let configured: Vec<String> = rt
+                .accounts
+                .quota_snapshots()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|q| q.account.proxy)
+                .collect();
+            let candidates = crossagents_hub::egress::discover_candidates(
+                &rt.paths.home,
+                rt.accounts.echo_url(),
+                &configured,
+            )
+            .await;
+            to_reply(Ok(EgressCandidatesResponse { candidates }))
+        }
+
+        // --- Plugins ---
+        NodeRpcOp::PluginRefresh { plugin } => {
+            let snapshots =
+                collect_plugin_snapshots(&rt.plugins, Some(&rt.accounts), plugin.as_deref()).await;
+            to_reply(Ok(snapshots_to_node_plugins(&snapshots)))
+        }
+        NodeRpcOp::PluginInstall { plugin, upgrade } => {
+            to_reply(run_node_plugin_install(rt, &plugin, upgrade).await)
+        }
+        NodeRpcOp::PluginSelfCheck { plugin } => {
+            to_reply(run_node_plugin_self_check(rt, &plugin).await)
+        }
+
+        // --- Terminals ---
+        NodeRpcOp::TerminalCreate(req) => {
+            let terminals = rt.terminals.clone();
+            let res = tokio::task::spawn_blocking(move || terminals.create(&req, None))
+                .await
+                .map_err(|e| anyhow::anyhow!("terminal create task failed: {e}"))
+                .and_then(|r| r.map_err(Into::into));
+            to_reply(res)
+        }
+        NodeRpcOp::TerminalList {
+            tier,
+            include_system,
+        } => to_reply(Ok(ListTerminalsResponse {
+            terminals: rt.terminals.list_filtered(tier, include_system),
+        })),
+        NodeRpcOp::TerminalAttach { id, connection } => {
+            to_reply(attach_node_terminal(rt, id, connection).await)
+        }
+        NodeRpcOp::TerminalDetach { id, connection } => {
+            if let Some(handle) = rt.terminal_streams.lock().await.remove(&(id, connection)) {
+                handle.abort();
+            }
+            to_reply(Ok(serde_json::json!({ "ok": true })))
+        }
+        NodeRpcOp::TerminalInput { id, req } => {
+            let terminals = rt.terminals.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                terminals.input(&id, &req.connection, req.seq, &req.data)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("terminal input task failed: {e}"))
+            .and_then(|r| r.map(|acked| TerminalInputResponse { acked }).map_err(Into::into));
+            to_reply(res)
+        }
+        NodeRpcOp::TerminalResize { id, req } => {
+            let terminals = rt.terminals.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                terminals.resize(&id, &req.connection, req.cols, req.rows)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("terminal resize task failed: {e}"))
+            .and_then(|r| r.map(|()| serde_json::json!({ "ok": true })).map_err(Into::into));
+            to_reply(res)
+        }
+        NodeRpcOp::TerminalTakeover { id, req } => {
+            let terminals = rt.terminals.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                terminals.takeover(&id, &req.connection)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("terminal takeover task failed: {e}"))
+            .and_then(|r| r.map(|()| serde_json::json!({ "ok": true })).map_err(Into::into));
+            to_reply(res)
+        }
+        NodeRpcOp::TerminalClose { id } => {
+            {
+                let mut streams = rt.terminal_streams.lock().await;
+                streams.retain(|(tid, _), handle| {
+                    if tid == &id {
+                        handle.abort();
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            let terminals = rt.terminals.clone();
+            let res = tokio::task::spawn_blocking(move || terminals.close(&id))
+                .await
+                .map_err(|e| anyhow::anyhow!("terminal close task failed: {e}"))
+                .and_then(|r| r.map(|()| serde_json::json!({ "ok": true })).map_err(Into::into));
+            to_reply(res)
+        }
+
+        // --- Workspaces ---
+        NodeRpcOp::Workspace(wop) => {
+            let wt_root = rt.paths.home.join("worktrees");
+            to_reply(execute_workspace_op(&rt.default_cwd, Some(&wt_root), wop).await)
+        }
+    }
+}
+
+async fn run_node_plugin_install(
+    rt: &Arc<NodeRuntime>,
+    plugin: &str,
+    upgrade: bool,
+) -> Result<CliInstallAccepted> {
+    let driver = rt
+        .plugins
+        .get(plugin)
+        .ok_or_else(|| anyhow::anyhow!("unknown plugin {plugin:?}"))?;
+    let status = driver
+        .cli_status()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("{plugin} launches no CLI that this node installs"))?;
+    let action = if upgrade {
+        InstallAction::Upgrade
+    } else {
+        InstallAction::Install
+    };
+    let argv = match action {
+        InstallAction::Install => status.install_command.clone(),
+        InstallAction::Upgrade => status.upgrade_command.clone(),
+    }
+    .ok_or_else(|| anyhow::anyhow!("no {} command declared for {plugin}", action.as_str()))?;
+    let job = JobSpec {
+        plugin: plugin.to_owned(),
+        action,
+        argv: argv.clone(),
+        described_by: status.described_by.clone(),
+    };
+    rt.installer
+        .start(rt.bus.clone(), driver, job)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Refresh node snapshot shortly after install kicks off / completes.
+    let rt_bg = rt.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        push_node_snapshot(&rt_bg).await;
+    });
+    Ok(CliInstallAccepted {
+        plugin: plugin.to_owned(),
+        action: action.as_str().to_owned(),
+        argv,
+    })
+}
+
+async fn run_node_plugin_self_check(
+    rt: &Arc<NodeRuntime>,
+    plugin: &str,
+) -> Result<serde_json::Value> {
+    let driver = rt
+        .plugins
+        .get(plugin)
+        .ok_or_else(|| anyhow::anyhow!("unknown plugin {plugin:?}"))?;
+    let model = crossagents_hub::models::available(&rt.plugins, &rt.accounts, plugin)
+        .await
+        .into_iter()
+        .find(|m| m.contains("haiku") || m.contains("mini"));
+    let started = rt
+        .self_check
+        .start(rt.bus.clone(), rt.cli_runs.clone(), driver, model)
+        .await;
+    if !started {
+        bail!("{plugin} cannot be checked now: a check is running, or its CLI reports no version");
+    }
+    Ok(serde_json::json!({ "started": true }))
+}
+
+async fn attach_node_terminal(
+    rt: &Arc<NodeRuntime>,
+    id: String,
+    connection: String,
+) -> Result<NodeTerminalAttachResponse> {
+    let terminals = rt.terminals.clone();
+    let tid = id.clone();
+    let conn = connection.clone();
+    let attached = tokio::task::spawn_blocking(move || terminals.attach(&tid, &conn))
+        .await
+        .map_err(|e| anyhow::anyhow!("terminal attach task failed: {e}"))?
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let snapshot = attached.snapshot.clone();
+    let exit = attached.exit.clone();
+
+    if exit.is_none() {
+        let http = rt.http.clone();
+        let url = format!("{}/v1/node/terminal-frames/{}", rt.hub_base, id);
+        let token = rt.token.clone();
+        let mut live = attached.live;
+        let terminal = attached.terminal;
+        let _guard = attached.guard;
+        let task = tokio::spawn(async move {
+            let _keep_guard = _guard;
+            loop {
+                let frame = match live.recv().await {
+                    Ok(frame) => frame,
+                    Err(broadcast::error::RecvError::Lagged(_)) => Terminals::resnapshot(&terminal),
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                let is_exit = matches!(frame, TerminalFrame::Exit { .. });
+                if http
+                    .post(&url)
+                    .bearer_auth(&token)
+                    .json(&frame)
+                    .send()
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if is_exit {
+                    break;
+                }
+            }
+        });
+        let mut streams = rt.terminal_streams.lock().await;
+        if let Some(prev) = streams.insert((id, connection), task) {
+            prev.abort();
+        }
+    }
+    Ok(NodeTerminalAttachResponse { snapshot, exit })
+}
+
+async fn execute_workspace_op(
+    default_cwd: &Path,
+    worktrees_root: Option<&Path>,
+    op: NodeWorkspaceOp,
+) -> Result<serde_json::Value> {
+    let ws = GitWorkspaces;
+    match op {
+        NodeWorkspaceOp::Versioned { dir } => {
+            Ok(serde_json::to_value(ws.versioned(Path::new(&dir)).await)?)
+        }
+        NodeWorkspaceOp::CurrentBranch { repo } => {
+            Ok(serde_json::to_value(ws.current_branch(Path::new(&repo)).await?)?)
+        }
+        NodeWorkspaceOp::CreateBranch { path, branch, base } => {
+            ws.create_branch(Path::new(&path), &branch, &base).await?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        NodeWorkspaceOp::Create {
+            repo,
+            branch,
+            base,
+            path,
+        } => {
+            ws.create(Path::new(&repo), &branch, &base, Path::new(&path))
+                .await?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        NodeWorkspaceOp::Checkout { repo, branch, path } => {
+            ws.checkout(Path::new(&repo), &branch, Path::new(&path))
+                .await?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        NodeWorkspaceOp::CommitAll { path, message } => Ok(serde_json::to_value(
+            ws.commit_all(Path::new(&path), &message).await?,
+        )?),
+        NodeWorkspaceOp::DiffStat { path, base } => Ok(serde_json::to_value(
+            ws.diff_stat(Path::new(&path), &base).await?,
+        )?),
+        NodeWorkspaceOp::Diff { path, base, paths } => Ok(serde_json::to_value(
+            ws.diff(Path::new(&path), &base, &paths).await?,
+        )?),
+        NodeWorkspaceOp::BranchDiff { repo, base, branch } => Ok(serde_json::to_value(
+            ws.branch_diff(Path::new(&repo), &base, &branch).await?,
+        )?),
+        NodeWorkspaceOp::Merge {
+            into,
+            branch,
+            message,
+        } => {
+            ws.merge(Path::new(&into), &branch, &message).await?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        NodeWorkspaceOp::Land {
+            repo,
+            base,
+            branch,
+            mode,
+            message,
+        } => Ok(serde_json::to_value(
+            ws.land(Path::new(&repo), &base, &branch, mode, &message)
+                .await?,
+        )?),
+        NodeWorkspaceOp::SyncBase { into, base } => {
+            let synced = ws.sync_base(Path::new(&into), &base).await?;
+            let wire = match synced {
+                Synced::UpToDate => NodeWorkspaceSynced::UpToDate,
+                Synced::Merged => NodeWorkspaceSynced::Merged,
+                Synced::Conflicts { files, detail } => {
+                    NodeWorkspaceSynced::Conflicts { files, detail }
+                }
+            };
+            Ok(serde_json::to_value(wire)?)
+        }
+        NodeWorkspaceOp::Remove { repo, path, branch } => {
+            ws.remove(Path::new(&repo), Path::new(&path), branch.as_deref())
+                .await?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        NodeWorkspaceOp::DeleteBranch { repo, branch } => {
+            ws.delete_branch(Path::new(&repo), &branch).await?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        NodeWorkspaceOp::HasBranch { repo, branch } => Ok(serde_json::to_value(
+            ws.has_branch(Path::new(&repo), &branch).await,
+        )?),
+        NodeWorkspaceOp::Uncommitted { path } => {
+            Ok(serde_json::to_value(ws.uncommitted(Path::new(&path)).await?)?)
+        }
+        NodeWorkspaceOp::ChangedFiles { path, base } => Ok(serde_json::to_value(
+            ws.changed_files(Path::new(&path), &base).await?,
+        )?),
+        NodeWorkspaceOp::Head { path } => {
+            Ok(serde_json::to_value(ws.head(Path::new(&path)).await?)?)
+        }
+        NodeWorkspaceOp::Remote { repo } => {
+            Ok(serde_json::to_value(ws.remote(Path::new(&repo)).await)?)
+        }
+        NodeWorkspaceOp::Prune { repo } => {
+            ws.prune(Path::new(&repo)).await?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        NodeWorkspaceOp::RunChecksConfig { dir } => {
+            let cfg = crossagents_orchestrator::project::run_checks(Path::new(&dir))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let wire = NodeRunChecksConfig {
+                setup: Vec::new(),
+                checks: cfg
+                    .checks
+                    .into_iter()
+                    .map(|c| NodeCheckSpec {
+                        command: c.command,
+                        dir: None,
+                        paths: c.paths,
+                    })
+                    .collect(),
+                timeout_secs: cfg.timeout.as_secs(),
+            };
+            Ok(serde_json::to_value(wire)?)
+        }
+        NodeWorkspaceOp::ExecCheck {
+            dir,
+            command,
+            timeout_secs,
+        } => {
+            let cwd = resolve_path(default_cwd, &dir);
+            let timeout = Duration::from_secs(timeout_secs.clamp(1, 3600));
+            let mut cmd = if cfg!(windows) {
+                let mut c = Command::new("cmd");
+                c.args(["/C", &command]);
+                c
+            } else {
+                let mut c = Command::new("sh");
+                c.args(["-c", &command]);
+                c
+            };
+            cmd.current_dir(&cwd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            cmd.no_window();
+            let start = Instant::now();
+            let child = cmd
+                .spawn()
+                .with_context(|| format!("cannot spawn check command in {}", cwd.display()))?;
+            let resp = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+                Ok(Ok(output)) => NodeExecResponse {
+                    exit_code: output.status.code(),
+                    stdout: clamp_utf8(&output.stdout, MAX_OUTPUT_BYTES),
+                    stderr: clamp_utf8(&output.stderr, MAX_OUTPUT_BYTES),
+                    timed_out: false,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                },
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => NodeExecResponse {
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: format!("check timed out after {}s", timeout.as_secs()),
+                    timed_out: true,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                },
+            };
+            Ok(serde_json::to_value(resp)?)
+        }
+        NodeWorkspaceOp::ChatWorktreeCreate { repo, short_id } => {
+            let base = dunce::canonicalize(Path::new(&repo))
+                .with_context(|| format!("repo {repo:?} does not exist on this node"))?;
+            if !base.is_dir() {
+                bail!("repo {repo:?} is not a directory");
+            }
+            let branch = format!("ca/chat-{short_id}");
+            let wt_root = match worktrees_root {
+                Some(r) => r.to_path_buf(),
+                None => Paths::from_env()?.home.join("worktrees"),
+            };
+            let _ = std::fs::create_dir_all(&wt_root);
+            let wt_dir = wt_root.join(format!("chat-{short_id}"));
+            let base_branch = ws.current_branch(&base).await?;
+            ws.create(&base, &branch, &base_branch, &wt_dir).await?;
+            Ok(serde_json::to_value(NodeChatWorktreeResponse {
+                repo: base.to_string_lossy().into_owned(),
+                path: wt_dir.to_string_lossy().into_owned(),
+                branch,
+            })?)
+        }
     }
 }
 

@@ -25,6 +25,14 @@ request: string, planner: AgentId, status: RunStatus, config: RunConfig,
  */
 repo: string, 
 /**
+ * Execution node this run is pinned to (`None` or `"local"` = centre hub machine).
+ */
+node?: string, 
+/**
+ * Remote node's worktrees root directory when `node` names a remote node.
+ */
+worktrees_root?: string, 
+/**
  * Branch the run started from.
  */
 base_branch: string, 

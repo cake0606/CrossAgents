@@ -16,6 +16,7 @@ import { useHubData } from "./hub";
 import { DEFAULT_TERMINAL_DOCK, fromBase64, takeBatch, termLabels } from "./lib/terminals";
 import { closeBottom, closeTools, isTermTab, peekTab, placeTab, shutTab, termTab, useLayout, type DockTarget, type TabId, type TermTab } from "./panes";
 import { CHATS, homeOf, isChat, wsKey } from "./workspace";
+import { isRemoteNodeId } from "./nodes";
 
 /** What a terminal's connection is doing, for the line above its screen. */
 type Status =
@@ -43,10 +44,10 @@ type RelayFrame = TerminalFrame | { type: "reconnecting" } | { type: "gone" };
 const terms = new Map<string, Term>();
 const listeners = new Set<() => void>();
 let snapshot: Term[] = [];
-/** Where a new terminal opens: the focused conversation's, or the run's, directory and project. */
-let scope: { project: string; cwd: string } | null = null;
+/** Where a new terminal opens: the focused conversation's, or the run's, directory, project, and execution node. */
+let scope: { project: string; cwd: string; node: string | null } | null = null;
 let problem: string | null = null;
-let view: { terms: Term[]; scope: { project: string; cwd: string } | null; problem: string | null } = { terms: snapshot, scope, problem };
+let view: { terms: Term[]; scope: { project: string; cwd: string; node: string | null } | null; problem: string | null } = { terms: snapshot, scope, problem };
 
 function changed() {
   snapshot = [...terms.values()].sort((a, b) => a.info.created_at.localeCompare(b.info.created_at));
@@ -237,7 +238,7 @@ export const terminalsAvailable = () => !!getBridge()?.terminalStart;
 export async function newTerminal(dock: DockTarget = DEFAULT_TERMINAL_DOCK) {
   if (!scope || !terminalsAvailable()) return;
   try {
-    const info = await api.createTerminal({ cwd: scope.cwd, project: scope.project, cols: 100, rows: 30, node: null });
+    const info = await api.createTerminal({ cwd: scope.cwd, project: scope.project, cols: 100, rows: 30, node: scope.node });
     const term = adopt(info);
     term.focusOnShow = true;
     placeTab(termTab(info.id), dock);
@@ -260,15 +261,16 @@ export function closeTerminal(tab: TermTab) {
   if (term.status.kind !== "gone") void api.closeTerminal(id).catch(fail);
 }
 
-const belongs = (term: Term, project: string | null) => term.info.project === project;
+const normNode = (node?: string | null) => (isRemoteNodeId(node) ? node.trim() : null);
+const belongs = (term: Term, target: { project: string; node: string | null } | null) =>
+  !!target && term.info.project === target.project && normNode(term.info.node) === target.node;
 
 /** Ctrl+`: to this project's terminal, away from it, or a first one. */
 export function toggleTerminal(open: DockTarget | null) {
   if (!scope) return;
   if (open === "right") return closeTools();
   if (open === "bottom") return closeBottom();
-  const project = scope.project;
-  const own = snapshot.filter((t) => belongs(t, project));
+  const own = snapshot.filter((t) => belongs(t, scope));
   const last = own[own.length - 1];
   if (!last) return void newTerminal();
   last.focusOnShow = true;
@@ -278,20 +280,20 @@ export function toggleTerminal(open: DockTarget | null) {
 /** The project and directory of this page; null where it has neither. */
 export const useTerminalScope = () => useTerms().scope;
 
-/** Whether a tab shows on this page: terminals only in their own project. */
+/** Whether a tab shows on this page: terminals only in their own project and execution node. */
 export function useTabShows(): (tab: TabId) => boolean {
   const { terms: all, scope: here } = useTerms();
   return (tab) => {
     if (!isTermTab(tab)) return true;
     const term = all.find((t) => termTab(t.info.id) === tab);
-    return !!term && belongs(term, here?.project ?? null);
+    return !!term && belongs(term, here);
   };
 }
 
 /** A terminal tab's name: its number in its project. */
-export function useTabLabel(): (tab: TermTab) => string {
+export function useTabLabel(): (tab: TabId) => string {
   const { terms: all } = useTerms();
-  const labels = termLabels(all.map((t) => ({ id: t.info.id, project: t.info.project ?? "" })));
+  const labels = termLabels(all.map((t) => ({ id: t.info.id, project: `${normNode(t.info.node) ?? "local"}:${t.info.project ?? ""}` })));
   return (tab) => labels.get(tab.slice("term:".length)) ?? "终端";
 }
 
@@ -303,13 +305,15 @@ export function TerminalScope({ follow, run }: { follow?: string; run?: string }
   const agents = useAgents();
   const agent = follow ? agents.data?.find((a) => isAgent(a, follow)) : undefined;
   const detail = useHubData(() => (run ? api.getRun(run) : Promise.resolve(null)), [run], () => false);
-  const repo = run && detail.data?.run.id === run ? detail.data.run.repo : undefined;
+  const runRec = run && detail.data?.run.id === run ? detail.data.run : undefined;
+  const repo = runRec?.repo;
   const project = agent ? (isChat(agent) ? CHATS : wsKey(homeOf(agent))) : repo ? wsKey(repo) : null;
   const cwd = agent?.cwd ?? repo ?? null;
+  const node = agent ? normNode(agent.node) : normNode(runRec?.node);
   useEffect(() => {
-    scope = project && cwd ? { project, cwd } : null;
+    scope = project && cwd ? { project, cwd, node } : null;
     changed();
-  }, [project, cwd]);
+  }, [project, cwd, node]);
   return null;
 }
 

@@ -157,6 +157,7 @@ pub struct Orchestrator {
     pub(crate) bus: Arc<EventBus>,
     pub(crate) host: Arc<dyn AgentHost>,
     pub(crate) workspaces: Arc<dyn WorkspaceProvider>,
+    pub(crate) node_workspaces: std::sync::OnceLock<Arc<dyn crate::workspace::NodeWorkspaceResolver>>,
     pub(crate) verifier: Arc<dyn Verifier>,
     pub(crate) config: OrchestratorConfig,
     locks: Mutex<HashMap<RunId, Arc<Mutex<()>>>>,
@@ -270,6 +271,7 @@ impl Orchestrator {
             bus,
             host,
             workspaces,
+            node_workspaces: std::sync::OnceLock::new(),
             verifier,
             config,
             locks: Mutex::default(),
@@ -299,6 +301,15 @@ impl Orchestrator {
     /// is ignored.
     pub fn set_extensions(&self, host: Arc<dyn crate::host::ExtensionHost>) {
         let _ = self.extensions.set(host);
+    }
+
+    /// Attaches a resolver so Works/Runs pinned to a remote execution node run all git,
+    /// worktree, and check operations on that remote node. Takes effect once.
+    pub fn set_node_workspaces(
+        &self,
+        resolver: Arc<dyn crate::workspace::NodeWorkspaceResolver>,
+    ) {
+        let _ = self.node_workspaces.set(resolver);
     }
 
     pub fn store(&self) -> &Arc<dyn Store> {
@@ -411,6 +422,12 @@ impl Orchestrator {
         Ok((run.branch.clone(), self.integration_path(run)))
     }
 
+    pub(crate) fn worktrees_root_for<'a>(&'a self, run: &'a Run) -> &'a Path {
+        run.worktrees_root
+            .as_deref()
+            .unwrap_or(&self.config.worktrees)
+    }
+
     pub(crate) fn integration_path(&self, run: &Run) -> PathBuf {
         if run.leads_in_place() {
             // There is no checkout of the hub's: the directory the lead works in is the one
@@ -418,7 +435,7 @@ impl Orchestrator {
             return run.repo.clone();
         }
         worktree_path(
-            &self.config.worktrees,
+            self.worktrees_root_for(run),
             &self.integration_key(run),
             "integration",
         )
@@ -454,21 +471,37 @@ impl Orchestrator {
         Ok((base, parents))
     }
 
-    async fn switch_round(&self, path: &Path, branch: &str, base: &str) -> Result<(), CoreError> {
-        if !self.workspaces.uncommitted(path).await?.is_empty() {
+    async fn switch_round(
+        &self,
+        ws: &dyn WorkspaceProvider,
+        path: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<(), CoreError> {
+        if !ws.uncommitted(path).await?.is_empty() {
             return Err(CoreError::Conflict("the retained checkout has uncommitted changes; commit them on the previous round before starting the next round".into()));
         }
-        self.workspaces.create_branch(path, branch, base).await
+        ws.create_branch(path, branch, base).await
     }
 
-    /// Where `run`'s tasks work: git worktrees, or the directory itself. By what the
-    /// workspace is, not where the lead works: a lead in place in a repository still needs
-    /// git to read the content its checks ran on (docs/tasks/LEAD.md §11).
-    pub(crate) fn ws_for(&self, run: &Run) -> &dyn WorkspaceProvider {
+    /// Returns the workspace provider for `node` (`None` / `"local"` = hub local git workspaces).
+    pub(crate) fn ws_for_node(&self, node: Option<&str>) -> Arc<dyn WorkspaceProvider> {
+        if let Some(node_id) = node
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("local"))
+            && let Some(resolver) = self.node_workspaces.get()
+        {
+            return resolver.workspace_for(node_id);
+        }
+        self.workspaces.clone()
+    }
+
+    /// Where `run`'s tasks work: git worktrees (on local hub or pinned remote node), or in-place.
+    pub(crate) fn ws_for(&self, run: &Run) -> Arc<dyn WorkspaceProvider> {
         if run.versioned() {
-            self.workspaces.as_ref()
+            self.ws_for_node(run.node.as_deref())
         } else {
-            &InPlaceWorkspaces
+            Arc::new(InPlaceWorkspaces)
         }
     }
 
@@ -721,6 +754,23 @@ impl Orchestrator {
             .repo
             .clone()
             .unwrap_or_else(|| planner.home().to_path_buf());
+        let run_node = planner
+            .node
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("local"))
+            .map(str::to_owned);
+        let run_worktrees_root = if let Some(node_id) = run_node.as_deref() {
+            let resolver = self.node_workspaces.get().ok_or_else(|| {
+                CoreError::Unsupported(format!(
+                    "远程节点 {node_id:?} 暂未配置工作区解析器，无法启动 Work/Run"
+                ))
+            })?;
+            Some(resolver.worktrees_root(node_id).await?)
+        } else {
+            None
+        };
+        let ws = self.ws_for_node(run_node.as_deref());
         let mut new = new;
         let team = self.gather_team(&new.config, &repo).await?;
         new.config.team = team.iter().map(|a| a.id).collect();
@@ -728,7 +778,7 @@ impl Orchestrator {
         // version control has its lead and its work in it; a repository follows the
         // person's choice. `in_place` stays the flag runs were recorded with: a directory
         // with no branch of the hub's at all.
-        let versioned = self.workspaces.versioned(&repo).await;
+        let versioned = ws.versioned(&repo).await;
         let mode = if versioned {
             match new.lead_place {
                 LeadPlace::InPlace => RunMode::in_place(WorkspaceVcs::Git),
@@ -754,7 +804,7 @@ impl Orchestrator {
         } else if let Some(base) = new.base_branch.clone() {
             base
         } else {
-            self.workspaces.current_branch(&repo).await?
+            ws.current_branch(&repo).await?
         };
         let id = RunId::new();
         let now = Utc::now();
@@ -773,6 +823,8 @@ impl Orchestrator {
             status: RunStatus::Planning,
             config: new.config,
             repo: repo.clone(),
+            node: run_node,
+            worktrees_root: run_worktrees_root,
             base_branch: base_branch.clone(),
             branch: if !versioned || mode.lead == LeadPlace::InPlace {
                 // In place, the person's own branch is the branch: the hub makes none.
@@ -798,7 +850,7 @@ impl Orchestrator {
         if versioned && !run.branch.is_empty() {
             let original = run.branch.clone();
             let mut suffix = 2;
-            while self.workspaces.has_branch(&repo, &run.branch).await {
+            while ws.has_branch(&repo, &run.branch).await {
                 run.branch = format!("{original}-{suffix}");
                 suffix += 1;
             }
@@ -813,21 +865,18 @@ impl Orchestrator {
                 run.config.max_parallel.max(1)
             };
         run.config.max_attempts = run.config.max_attempts.max(1);
-        let reused = previous
-            .as_ref()
-            .is_some_and(|old| old.works_in_checkout() && self.integration_path(old).exists());
-        // The previous round's checkout can be gone (an explicit cleanup released it): the
-        // round still starts from its branch, but the lead's session lived in a directory
-        // that no longer exists, so a copy continues there instead of moving it.
-        let previous_home = previous
-            .as_ref()
-            .is_some_and(|old| old.works_in_checkout() && self.integration_path(old).exists());
+        let reused = if let Some(old) = previous.as_ref().filter(|old| old.works_in_checkout()) {
+            ws.dir_exists(&self.integration_path(old)).await
+        } else {
+            false
+        };
+        let previous_home = reused;
         if reused {
             // Claim the same session before touching its checkout. No place/copy is needed.
             self.lead_self(&run, &planner, restore, source.is_some())
                 .await?;
             if let Err(err) = self
-                .switch_round(&self.integration_path(&run), &run.branch, &base_branch)
+                .switch_round(ws.as_ref(), &self.integration_path(&run), &run.branch, &base_branch)
                 .await
             {
                 self.store.release_agent(planner.id, run.id).await?;
@@ -847,7 +896,7 @@ impl Orchestrator {
         // (dependencies, docs/tasks/TOOLCHAIN.md §7). A reused checkout and a run whose lead
         // works in the person's own directory are not fresh: nothing to prepare, and nothing
         // of the hub's to run there (docs/tasks/LEAD.md §4).
-        let setup = if mode.lead == LeadPlace::InPlace || reused {
+        let setup = if mode.lead == LeadPlace::InPlace || reused || run.node.is_some() {
             None
         } else {
             Some(
@@ -948,11 +997,12 @@ impl Orchestrator {
                 .unwrap_or_default(),
             Err(_) => Default::default(),
         };
+        let kickoff_checks = ws.read_checks(&checkout).await;
         let mut kickoff_text = brief::kickoff(
             &run,
             &team,
             run.config.worker,
-            &crate::project::run_checks(&checkout),
+            &kickoff_checks,
             env.as_ref(),
             &sessions,
             &strengths,
@@ -1944,9 +1994,10 @@ The person changed: {}",
             let mut name = task.key.clone();
             let mut attempt = 1;
             let (path, branch) = loop {
-                let path = worktree_path(&self.config.worktrees, &short(run.id), &name);
+                let path = worktree_path(self.worktrees_root_for(run), &short(run.id), &name);
                 let branch = format!("{}-{name}", self.task_base_branch(run));
-                if !path.exists() && !self.ws_for(run).has_branch(&run.repo, &branch).await {
+                let ws = self.ws_for(run);
+                if !ws.dir_exists(&path).await && !ws.has_branch(&run.repo, &branch).await {
                     break (path, branch);
                 }
                 attempt += 1;
@@ -2481,13 +2532,14 @@ The person changed: {}",
     /// neither commits nor stages (docs/tasks/LEAD.md §4).
     pub(crate) async fn commit_lead(&self, run: &Run, message: &str) -> Result<bool, CoreError> {
         let dir = self.integration_path(run);
+        let ws = self.ws_for(run);
         if !run.works_in_checkout()
-            || !dir.exists()
-            || (run.work_id.is_some() && self.workspaces.current_branch(&dir).await? != run.branch)
+            || !ws.dir_exists(&dir).await
+            || (run.work_id.is_some() && ws.current_branch(&dir).await? != run.branch)
         {
             return Ok(false);
         }
-        self.ws_for(run).commit_all(&dir, message).await
+        ws.commit_all(&dir, message).await
     }
 
     /// Whether the run brings anything into its base: a merged task, or the lead's own

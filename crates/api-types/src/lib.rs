@@ -1324,11 +1324,31 @@ pub struct CliInstallAccepted {
     pub argv: Vec<String>,
 }
 
-/// `POST /v1/plugins/{name}/models`: the models to offer; `null` offers them all.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+/// `POST /v1/plugins/{name}/models`: pick which models a plugin offers.
+/// Supports incremental `enable` / `disable` patches (preferred in multi-node setups so editing
+/// on one node never clobbers models unique to another node), `reset: true` to offer all models,
+/// or the legacy full-replacement `shown` list (`null` offers them all).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct SetPluginModelsRequest {
+    #[serde(default)]
     pub shown: Option<Vec<String>>,
+    /// Models to enable (removed from the plugin's hidden set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub enable: Option<Vec<String>>,
+    /// Models to disable (added to the plugin's hidden set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub disable: Option<Vec<String>>,
+    /// Target node context for validation and for the returned [`PluginInfo`] view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node: Option<String>,
+    /// When true, clears all model filters for this plugin (offers every model again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reset: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3149,6 +3169,22 @@ pub struct AccountQuota {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub egress_block: Option<String>,
+    /// Execution node that owns this account (`None` or `"local"` = centre hub machine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node: Option<String>,
+    /// Human-readable display name of the node owning this account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_name: Option<String>,
+    /// Whether the node owning this account is currently online (`true` for local hub).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_online: Option<bool>,
+    /// When this account's quota/status snapshot was last observed on its owning node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub observed_at: Option<DateTime<Utc>>,
 }
 
 /// Latest observed network exit for an account.
@@ -3984,6 +4020,10 @@ pub struct RemoteNodeInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub chats_dir: Option<String>,
+    /// Directory where git worktrees live on this node, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub worktrees_dir: Option<String>,
     pub version: String,
     pub connected_at: DateTime<Utc>,
     /// True for the hub's own machine.
@@ -3991,9 +4031,20 @@ pub struct RemoteNodeInfo {
     /// Whether the node currently has an active connection to the hub.
     #[serde(default = "default_true")]
     pub online: bool,
-    /// Plugins reported by this node.
+    /// Capabilities advertised by this node (e.g. `accounts`, `account_binding`, `plugin_ops`, `terminal`, `workspaces`).
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Plugins reported by this node (retained from the latest persisted snapshot while offline).
     #[serde(default)]
     pub plugins: Vec<NodePluginInfo>,
+    /// When this node's plugin snapshot was last updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub plugins_updated_at: Option<DateTime<Utc>>,
+    /// When this node's sanitized account/quota snapshot was last updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub accounts_updated_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -4175,6 +4226,167 @@ pub struct NodeReadMediaRequest {
     pub limit: Option<u64>,
 }
 
+/// Periodic or on-demand sanitized snapshot pushed by a connected node to `POST /v1/node/snapshot`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NodeSnapshotUpload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugins: Option<Vec<NodePluginInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Vec<AccountQuota>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<DateTime<Utc>>,
+}
+
+/// Reply returned by `NodeRpcOp::TerminalAttach`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeTerminalAttachResponse {
+    pub snapshot: TerminalFrame,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<TerminalFrame>,
+}
+
+/// Reply returned by `NodeRpcOp::Workspace(NodeWorkspaceOp::SyncBase { .. })`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum NodeWorkspaceSynced {
+    UpToDate,
+    Merged,
+    Conflicts { files: Vec<String>, detail: String },
+}
+
+/// One declared check/setup command read from `crossagents.toml` on a remote node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCheckSpec {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+/// Parsed `[run]` setup/checks config read from a remote node's checkout.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRunChecksConfig {
+    #[serde(default)]
+    pub setup: Vec<NodeCheckSpec>,
+    #[serde(default)]
+    pub checks: Vec<NodeCheckSpec>,
+    pub timeout_secs: u64,
+}
+
+/// Reply returned when a remote node creates a chat git worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeChatWorktreeResponse {
+    pub repo: String,
+    pub path: String,
+    pub branch: String,
+}
+
+/// Workspace/git/check operations executed on a remote node for remote Work runs and chat worktrees.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum NodeWorkspaceOp {
+    Versioned {
+        dir: String,
+    },
+    CurrentBranch {
+        repo: String,
+    },
+    CreateBranch {
+        path: String,
+        branch: String,
+        base: String,
+    },
+    Create {
+        repo: String,
+        branch: String,
+        base: String,
+        path: String,
+    },
+    Checkout {
+        repo: String,
+        branch: String,
+        path: String,
+    },
+    CommitAll {
+        path: String,
+        message: String,
+    },
+    DiffStat {
+        path: String,
+        base: String,
+    },
+    Diff {
+        path: String,
+        base: String,
+        paths: Vec<String>,
+    },
+    BranchDiff {
+        repo: String,
+        base: String,
+        branch: String,
+    },
+    Merge {
+        into: String,
+        branch: String,
+        message: String,
+    },
+    Land {
+        repo: String,
+        base: String,
+        branch: String,
+        mode: crossagents_core::LandMode,
+        message: String,
+    },
+    SyncBase {
+        into: String,
+        base: String,
+    },
+    Remove {
+        repo: String,
+        path: String,
+        branch: Option<String>,
+    },
+    DeleteBranch {
+        repo: String,
+        branch: String,
+    },
+    HasBranch {
+        repo: String,
+        branch: String,
+    },
+    Uncommitted {
+        path: String,
+    },
+    ChangedFiles {
+        path: String,
+        base: String,
+    },
+    Head {
+        path: String,
+    },
+    Remote {
+        repo: String,
+    },
+    Prune {
+        repo: String,
+    },
+    RunChecksConfig {
+        dir: String,
+    },
+    ExecCheck {
+        dir: String,
+        command: String,
+        timeout_secs: u64,
+    },
+    ChatWorktreeCreate {
+        repo: String,
+        short_id: String,
+    },
+}
+
 /// Remote operation executed by a connected node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -4186,6 +4398,76 @@ pub enum NodeRpcOp {
     EditFile(NodeEditFileRequest),
     ListFiles(NodeListFilesRequest),
     SearchFiles(NodeSearchFilesRequest),
+    // --- P1: Node-local account & plugin operations ---
+    AccountQuotaSnapshot {
+        #[serde(default)]
+        refresh: bool,
+    },
+    AccountCreate(CreateAccountRequest),
+    AccountRemove {
+        id: String,
+    },
+    AccountLogin {
+        id: String,
+        #[serde(default)]
+        local: bool,
+    },
+    AccountCancelLogin {
+        id: String,
+    },
+    AccountSetEgress {
+        id: String,
+        req: SetAccountEgressRequest,
+    },
+    AccountSetToken {
+        id: String,
+        req: SetAccountTokenRequest,
+    },
+    AccountEgressCandidates,
+    PluginRefresh {
+        #[serde(default)]
+        plugin: Option<String>,
+    },
+    PluginInstall {
+        plugin: String,
+        #[serde(default)]
+        upgrade: bool,
+    },
+    PluginSelfCheck {
+        plugin: String,
+    },
+    // --- P2: Node-local terminal & workspace operations ---
+    TerminalCreate(CreateTerminalRequest),
+    TerminalList {
+        #[serde(default)]
+        tier: Option<TerminalTier>,
+        #[serde(default)]
+        include_system: bool,
+    },
+    TerminalAttach {
+        id: String,
+        connection: String,
+    },
+    TerminalDetach {
+        id: String,
+        connection: String,
+    },
+    TerminalInput {
+        id: String,
+        req: TerminalInputRequest,
+    },
+    TerminalResize {
+        id: String,
+        req: TerminalResizeRequest,
+    },
+    TerminalTakeover {
+        id: String,
+        req: TerminalTakeoverRequest,
+    },
+    TerminalClose {
+        id: String,
+    },
+    Workspace(NodeWorkspaceOp),
 }
 
 /// Result posted by a remote node to `POST /v1/node/results/{call_id}`.

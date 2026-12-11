@@ -458,9 +458,9 @@ export class MockBridge implements CrossAgentsBridge {
   private terminalRoute(method: string, p: string, body: unknown): HubResponse | undefined {
     if (p === "/v1/terminals" && method === "GET") return json(200, { terminals: [...this.terminals.values()].map((t) => t.info) });
     if (p === "/v1/terminals" && method === "POST") {
-      const req = body as { cwd: string; project?: string; tier?: "user" | "agent" | "system"; owner_agent?: string; cols: number; rows: number };
+      const req = body as { cwd: string; project?: string; tier?: "user" | "agent" | "system"; owner_agent?: string; cols: number; rows: number; node?: string | null };
       const id = crypto.randomUUID();
-      const info = { id, tier: req.tier ?? "user", owner_agent: req.owner_agent, project: req.project ?? null, cwd: req.cwd, shell: "mock", cols: req.cols, rows: req.rows, created_at: new Date().toISOString(), exited: false, exit_code: null, connections: 0, node: null };
+      const info = { id, tier: req.tier ?? "user", owner_agent: req.owner_agent, project: req.project ?? null, cwd: req.cwd, shell: "mock", cols: req.cols, rows: req.rows, created_at: new Date().toISOString(), exited: false, exit_code: null, connections: 0, node: req.node ?? null };
       const prompt = `${req.cwd}> `;
       this.terminals.set(id, { info, log: `\x1b[2mmock 终端：只回显，不执行。输入 exit 退出。\x1b[m\r\n${prompt}`, line: "", relayed: false });
       return json(201, info);
@@ -1153,6 +1153,7 @@ export class MockBridge implements CrossAgentsBridge {
             connected_at: new Date().toISOString(),
             local: true,
             online: true,
+            capabilities: ["accounts", "account_binding", "plugin_ops", "terminal", "workspaces"],
             plugins: s.plugins.map((pl) => ({
               name: pl.name,
               installed: pl.cli?.installed ?? pl.models.length > 0,
@@ -1686,12 +1687,27 @@ export class MockBridge implements CrossAgentsBridge {
         return this.installCli(decodeURIComponent(m[1]), m[2] as "install" | "upgrade");
       if ((m = p.match(/^\/v1\/plugins\/([^/]+)\/self-check$/))) return this.selfCheck(decodeURIComponent(m[1]));
       if ((m = p.match(/^\/v1\/plugins\/([^/]+)\/models$/))) {
-        const plugin = s.plugins.find((x) => x.name === decodeURIComponent(m![1]));
+        const name = decodeURIComponent(m![1]);
+        const req = body as { shown?: string[] | null; enable?: string[]; disable?: string[]; node?: string; reset?: boolean };
+        const node = req.node || url.searchParams.get("node");
+        const targetList = node && node !== "local" ? (s.nodePlugins?.[node] ?? []) : s.plugins;
+        const plugin = targetList.find((x) => x.name === name);
         if (!plugin) return json(404, { error: { code: "not_found", message: "no such plugin" } });
-        const shown = (body as { shown: string[] | null }).shown;
-        plugin.shown = shown;
-        // As the hub does: in the vendor's own order, the first one being the default.
-        plugin.models = shown ? plugin.all_models.filter((x) => shown.includes(x)) : [...plugin.all_models];
+        if (req.reset) {
+          plugin.shown = null;
+          plugin.models = [...plugin.all_models];
+        } else if (req.enable !== undefined || req.disable !== undefined) {
+          const on = new Set(plugin.models);
+          for (const id of req.enable ?? []) on.add(id);
+          for (const id of req.disable ?? []) on.delete(id);
+          const next = plugin.all_models.filter((x) => on.has(x));
+          plugin.models = next;
+          plugin.shown = next.length === plugin.all_models.length ? null : next;
+        } else {
+          const shown = req.shown ?? null;
+          plugin.shown = shown;
+          plugin.models = shown ? plugin.all_models.filter((x) => shown.includes(x)) : [...plugin.all_models];
+        }
         return json(200, plugin);
       }
       return json(204);

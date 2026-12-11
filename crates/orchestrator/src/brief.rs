@@ -791,6 +791,8 @@ mod tests {
         let mut run = Run {
             origin_chat_id: None,
             work_id: None,
+            node: None,
+            worktrees_root: None,
             continuation: None,
             id: RunId::new(),
             title: "title".into(),
@@ -902,6 +904,8 @@ mod tests {
         let previous = Run {
             origin_chat_id: None,
             work_id: None,
+            node: None,
+            worktrees_root: None,
             continuation: None,
             id: RunId::new(),
             title: "first round".into(),

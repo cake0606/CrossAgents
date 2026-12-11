@@ -19,6 +19,7 @@ import {
   useAgents,
 } from "../components";
 import { onHubEvent, useHubData, usePlugins } from "../hub";
+import { nodeHasCapability, useNodePlugins, useSettingsNode } from "../nodes";
 import { useArmed } from "../parts";
 import { AvatarChoice } from "./AvatarGallery";
 import { ConnectExternal, ConnectInstructions } from "./External";
@@ -156,7 +157,16 @@ const PROBE_POLLS = 40;
  * so a CLI installed in a terminal shows up without restarting the hub.
  */
 function VendorClis() {
-  const plugins = usePlugins();
+  const { list: nodeList, targetNodeId, setTargetNodeId, activeNode, isRemote, isOnline } =
+    useSettingsNode("crossagents.settings.cliNode");
+  const plugins = useNodePlugins(targetNodeId);
+  const canOperate = isOnline && nodeHasCapability(activeNode, "plugin_ops");
+  const opDisabledReason = !isOnline
+    ? "该节点当前离线，仅展示最近一次上报的 CLI 快照"
+    : !nodeHasCapability(activeNode, "plugin_ops")
+      ? "该节点版本较旧，不支持远程探测/安装/自检，请先更新该机器上的 crossagents"
+      : undefined;
+  const activeName = isRemote ? activeNode?.name || targetNodeId : activeNode?.hostname || "本机";
   const [confirm, setConfirm] = useState<Job>();
   const [jobs, setJobs] = useState<Record<string, Progress>>({});
   // A click the hub refused because that plugin already has a job: said in words, per row.
@@ -174,14 +184,14 @@ function VendorClis() {
       setChecking(plugin);
       setCheckError(undefined);
       api
-        .selfCheckPlugin(plugin)
+        .selfCheckPlugin(plugin, targetNodeId || undefined)
         .catch((err) => setCheckError({ plugin, text: errorText(err) }))
         .finally(() => {
           setChecking(undefined);
           reload();
         });
     },
-    [reload],
+    [reload, targetNodeId],
   );
 
   // Asking the hub to look again (`POST /v1/plugins/refresh`) forgets what it remembered for
@@ -191,7 +201,7 @@ function VendorClis() {
   const refresh = useCallback(() => {
     setAsking(true);
     api
-      .refreshPlugins()
+      .refreshPlugins(undefined, targetNodeId || undefined)
       .then(() => setAskError(undefined))
       .catch((err) => setAskError(errorText(err)))
       // The probes answer one at a time on the event stream; this read picks up the ones
@@ -200,7 +210,7 @@ function VendorClis() {
         setAsking(false);
         reload();
       });
-  }, [reload]);
+  }, [reload, targetNodeId]);
 
   // hub.ts shares focus/visibility refreshes with Home and the other pickers. These
   // only read the list; a full version probe remains the person's explicit action.
@@ -253,14 +263,14 @@ function VendorClis() {
     return () => clearInterval(timer);
   }, [probing, reload]);
 
-  if (!list.length) return null;
+  if (!list.length && nodeList.length <= 1) return null;
 
   async function start(job: Job) {
     setConfirm(undefined);
     setRefused(undefined);
     try {
-      if (job.action === "install") await api.installPlugin(job.plugin);
-      else await api.upgradePlugin(job.plugin);
+      if (job.action === "install") await api.installPlugin(job.plugin, targetNodeId || undefined);
+      else await api.upgradePlugin(job.plugin, targetNodeId || undefined);
     } catch (err) {
       // Already running (409): no job of ours to show. Say to wait, and read the list again
       // so the row says what the hub is doing and keeps its buttons disabled.
@@ -279,16 +289,45 @@ function VendorClis() {
   return (
     <section className="settings-section">
       <div className="settings-head">
-        <h2>本机的 CLI</h2>
+        <h2>{isRemote ? `${activeName} 的 CLI` : "本机的 CLI"}</h2>
         <span className="chip">
           {installed} / {list.length} 已安装
         </span>
+        {isRemote && (
+          <span className={`chip small ${isOnline ? "ok" : "muted"}`}>
+            {isOnline ? "在线" : "离线快照"}
+          </span>
+        )}
         <div className="spacer" />
+        {nodeList.length > 1 && (
+          <select
+            aria-label="选择节点查看 CLI"
+            value={targetNodeId}
+            onChange={(e) => {
+              setTargetNodeId(e.target.value);
+              setJobs({});
+              setRefused(undefined);
+              setAskError(undefined);
+              setCheckError(undefined);
+            }}
+          >
+            {nodeList.map((n) => {
+              const val = n.local ? "" : n.id;
+              const label = n.local ? `${n.hostname || "中心"}（中心）` : n.name;
+              const count = (n.plugins ?? []).filter((p) => p.installed).length;
+              return (
+                <option key={val || "local"} value={val}>
+                  {label} · {n.online ? "在线" : "离线"} · {count} 已装
+                </option>
+              );
+            })}
+          </select>
+        )}
         <button
           className="ghost"
           onClick={() => refresh()}
-          disabled={detecting}
-          title="重新在 PATH 和安装目录里查找这些 CLI，并重新探测版本"
+          disabled={detecting || !canOperate}
+          title={opDisabledReason ?? "重新在 PATH 和安装目录里查找这些 CLI，并重新探测版本"}
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <RefreshCw
@@ -300,6 +339,7 @@ function VendorClis() {
           </span>
         </button>
       </div>
+      {opDisabledReason && <p className="setting-hint">{opDisabledReason}</p>}
       <ErrorBox error={plugins.error ?? askError} />
       <div className="setting-card">
         {list.map((p) => {
@@ -350,9 +390,9 @@ function VendorClis() {
                         {cli.version && !cli.below_minimum && (
                           <button
                             className="ghost"
-                            disabled={!!busy || cli.self_checking || checking === p.name}
+                            disabled={!canOperate || !!busy || cli.self_checking || checking === p.name}
                             onClick={() => selfCheck(p.name)}
-                            title="用这个 CLI 开一个很短的会话（会用掉一点额度），看这个版本还能不能和 CrossAgents 对上"
+                            title={opDisabledReason ?? "用这个 CLI 开一个很短的会话（会用掉一点额度），看这个版本还能不能和 CrossAgents 对上"}
                           >
                             {cli.self_checking || checking === p.name ? "自检中…" : "立即自检"}
                           </button>
@@ -360,7 +400,8 @@ function VendorClis() {
                         {cli.can_upgrade ? (
                           <button
                             className="ghost"
-                            disabled={!!busy}
+                            disabled={!canOperate || !!busy}
+                            title={opDisabledReason}
                             onClick={() =>
                               setConfirm({
                                 plugin: p.name,
@@ -397,7 +438,8 @@ function VendorClis() {
                       <>
                         <button
                           className="primary"
-                          disabled={!!busy}
+                          disabled={!canOperate || !!busy}
+                          title={opDisabledReason}
                           onClick={() =>
                             setConfirm({
                               plugin: p.name,

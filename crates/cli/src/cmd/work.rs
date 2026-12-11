@@ -218,6 +218,7 @@ mod tests {
             title: title.into(),
             repo: "C:/repo".into(),
             lead: AgentId::new(),
+            node: None,
             created_at: now,
             updated_at: now,
             archived_at: None,

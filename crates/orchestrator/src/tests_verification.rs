@@ -333,6 +333,8 @@ impl Fixture {
         let run = Run {
             origin_chat_id: None,
             work_id: None,
+            node: None,
+            worktrees_root: None,
             continuation: None,
             id: RunId::new(),
             title: "a run".into(),

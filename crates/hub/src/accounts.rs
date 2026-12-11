@@ -22,6 +22,41 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+/// Acquires an OS-level advisory lock keyed by the canonical credential directory (`home`),
+/// preventing a local Hub and a co-located remote Node from concurrently mutating or
+/// refreshing tokens in the same CLI profile directory.
+async fn acquire_credential_lock(accounts_root: &Path, home: &Path) -> Option<std::fs::File> {
+    use sha2::{Digest, Sha256};
+
+    let locks_dir = accounts_root
+        .parent()
+        .unwrap_or(accounts_root)
+        .join("locks");
+    let canonical = dunce::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let key_str = canonical.to_string_lossy();
+    let normalized = if cfg!(windows) {
+        key_str.to_ascii_lowercase()
+    } else {
+        key_str.into_owned()
+    };
+    let digest = format!("{:x}", Sha256::digest(normalized.as_bytes()));
+    let lock_path = locks_dir.join(format!("account-{}.lock", &digest[..16]));
+    tokio::task::spawn_blocking(move || {
+        let _ = std::fs::create_dir_all(&locks_dir);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .ok()?;
+        file.lock().ok()?;
+        Some(file)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// The `originator` Claude Code and Codex record for a session CrossAgents started.
 pub(crate) const ORIGIN_CROSSAGENTS: &str = "crossagents";
 const LOGIN_URL_WAIT: Duration = Duration::from_secs(20);
@@ -238,12 +273,44 @@ impl Accounts {
     pub async fn set_token(&self, id: &str, token: Option<&str>) -> Result<Account, CoreError> {
         let account = self.store().get_account(id).await?;
         let provider = self.provider(&account.provider)?;
+        let _lock = acquire_credential_lock(&self.root, &account.home).await;
         provider.set_token(&account, token).await?;
         self.statuses.lock().unwrap().remove(id);
         self.model_reads.lock().unwrap().entries.remove(id);
         provider.forget_status(&account);
         self.refresh_status(account.clone(), provider);
         Ok(account)
+    }
+
+    /// Collects sanitized quota & model snapshots for all local accounts managed by this
+    /// [`Accounts`] instance (reused by both the hub and remote execution nodes).
+    pub async fn quota_snapshots(&self) -> Result<Vec<crossagents_api_types::AccountQuota>, CoreError> {
+        let accounts = self.store().list_accounts().await?;
+        let now = Utc::now();
+        let views = futures::future::join_all(accounts.into_iter().map(|account| async move {
+            let status = self.status(&account.id).await?;
+            let models = self.models(&account.id).await?;
+            let egress = self.fingerprint(&account.id).await;
+            let at_risk = self.risk_reason(&account.id);
+            let egress_block = self.egress_block(&account.id);
+            Ok::<_, CoreError>(crossagents_api_types::AccountQuota {
+                account,
+                status,
+                models,
+                agents: Vec::new(),
+                egress,
+                at_risk,
+                egress_block,
+                node: None,
+                node_name: None,
+                node_online: Some(true),
+                observed_at: Some(now),
+            })
+        }))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+        Ok(views)
     }
 
     /// The latest observation, without assuming an unknown proxy state survived a restart.
@@ -1170,7 +1237,9 @@ impl Accounts {
         let bus = self.bus.clone();
         let defaults = self.default_models.clone();
         let risk = self.risk.clone();
+        let lock_root = self.root.clone();
         tokio::spawn(async move {
+            let _cred_lock = acquire_credential_lock(&lock_root, &account.home).await;
             let fresh = provider.status(&account).await;
             if provider_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
                 refreshing.lock().unwrap().remove(&account.id);

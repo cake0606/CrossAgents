@@ -152,6 +152,15 @@ pub trait AgentHost: Send + Sync {
     async fn spawn_agent(&self, agent: Agent) -> Result<Agent, CoreError>;
     /// The models an account that is logged in can run for `plugin` (empty: no such account).
     async fn available_models(&self, plugin: &str) -> Result<Vec<String>, CoreError>;
+    /// The models runnable for `plugin` on `node` (`None` or `"local"` = centre hub machine).
+    async fn available_models_on(
+        &self,
+        node: Option<&str>,
+        plugin: &str,
+    ) -> Result<Vec<String>, CoreError> {
+        let _ = node;
+        self.available_models(plugin).await
+    }
     /// The plugins agents can run on.
     fn plugin_names(&self) -> Vec<String> {
         Vec::new()

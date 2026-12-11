@@ -26,60 +26,78 @@ export function formatCandidateOption(c: EgressCandidate): string {
   return `${c.label}（无法探测出口 IP）`;
 }
 
-let cachedCandidates: EgressCandidate[] | undefined;
-let inflight: Promise<EgressCandidate[]> | undefined;
-const listeners = new Set<(list: EgressCandidate[]) => void>();
+const cachedByNode = new Map<string, EgressCandidate[]>();
+const inflightByNode = new Map<string, Promise<EgressCandidate[]>>();
+const listenersByNode = new Map<string, Set<(list: EgressCandidate[]) => void>>();
 
-function notifyAll(list: EgressCandidate[]) {
-  cachedCandidates = list;
-  for (const fn of listeners) fn(list);
+function notifyAll(key: string, list: EgressCandidate[]) {
+  cachedByNode.set(key, list);
+  const set = listenersByNode.get(key);
+  if (set) for (const fn of set) fn(list);
 }
 
-export function useEgressCandidates() {
-  const [candidates, setCandidates] = useState<EgressCandidate[]>(cachedCandidates ?? []);
-  const [loading, setLoading] = useState(!cachedCandidates);
+export function useEgressCandidates(node?: string) {
+  const key = node?.trim() || "";
+  const [candidates, setCandidates] = useState<EgressCandidate[]>(() => cachedByNode.get(key) ?? []);
+  const [loading, setLoading] = useState(() => !cachedByNode.has(key));
   const [error, setError] = useState<string>();
 
-  const reload = useCallback(async (force = true) => {
-    if (!force && cachedCandidates) {
-      setCandidates(cachedCandidates);
-      setLoading(false);
-      return cachedCandidates;
-    }
-    setLoading(true);
-    setError(undefined);
-    try {
-      inflight ??= api
-        .egressCandidates()
-        .then((r) => r.candidates)
-        .finally(() => {
-          inflight = undefined;
-        });
-      const list = await inflight;
-      notifyAll(list);
-      return list;
-    } catch (err) {
-      setError(errorText(err));
-      return cachedCandidates ?? [];
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const reload = useCallback(
+    async (force = true) => {
+      const existing = cachedByNode.get(key);
+      if (!force && existing) {
+        setCandidates(existing);
+        setLoading(false);
+        return existing;
+      }
+      setLoading(true);
+      setError(undefined);
+      try {
+        let req = inflightByNode.get(key);
+        if (!req) {
+          req = api
+            .egressCandidates(key || undefined)
+            .then((r) => r.candidates)
+            .finally(() => {
+              inflightByNode.delete(key);
+            });
+          inflightByNode.set(key, req);
+        }
+        const list = await req;
+        notifyAll(key, list);
+        return list;
+      } catch (err) {
+        setError(errorText(err));
+        return cachedByNode.get(key) ?? [];
+      } finally {
+        setLoading(false);
+      }
+    },
+    [key],
+  );
 
   useEffect(() => {
-    listeners.add(setCandidates);
-    if (!cachedCandidates) void reload(false);
+    setCandidates(cachedByNode.get(key) ?? []);
+    let set = listenersByNode.get(key);
+    if (!set) {
+      set = new Set();
+      listenersByNode.set(key, set);
+    }
+    set.add(setCandidates);
+    if (!cachedByNode.has(key)) void reload(false);
     return () => {
-      listeners.delete(setCandidates);
+      set?.delete(setCandidates);
     };
-  }, [reload]);
+  }, [key, reload]);
 
-  return { candidates, loading, error, reload: () => reload(true), update: notifyAll };
+  const update = useCallback((list: EgressCandidate[]) => notifyAll(key, list), [key]);
+  return { candidates, loading, error, reload: () => reload(true), update };
 }
 
 export function EgressPicker({
   value,
   onChange,
+  node,
   defaultLabel = "跟随默认（系统 / 环境代理）",
   disabled = false,
   title,
@@ -87,12 +105,13 @@ export function EgressPicker({
 }: {
   value: string | null;
   onChange: (next: string | null) => void;
+  node?: string;
   defaultLabel?: string;
   disabled?: boolean;
   title?: string;
   compact?: boolean;
 }) {
-  const { candidates, loading, error, reload, update } = useEgressCandidates();
+  const { candidates, loading, error, reload, update } = useEgressCandidates(node);
   const [adding, setAdding] = useState(false);
   const [customUrl, setCustomUrl] = useState("");
   const [customLabel, setCustomLabel] = useState("");
@@ -113,12 +132,19 @@ export function EgressPicker({
     setSaving(true);
     setSaveError(undefined);
     try {
+      const normalized = url.includes("://") ? url : `http://${url}`;
+      if (node) {
+        onChange(normalized);
+        setCustomUrl("");
+        setCustomLabel("");
+        setAdding(false);
+        return;
+      }
       const res = await api.saveEgressProxy({
         url,
         label: customLabel.trim() || undefined,
       });
       update(res.candidates);
-      const normalized = url.includes("://") ? url : `http://${url}`;
       const match = res.candidates.find((c) => c.value.toLowerCase() === normalized.toLowerCase());
       onChange(match ? match.value : normalized);
       setCustomUrl("");

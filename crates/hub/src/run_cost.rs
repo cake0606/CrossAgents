@@ -282,6 +282,8 @@ mod tests {
         crossagents_core::Run {
             origin_chat_id: None,
             work_id: None,
+            node: None,
+            worktrees_root: None,
             continuation: None,
             id,
             title: "OAuth 登录".into(),

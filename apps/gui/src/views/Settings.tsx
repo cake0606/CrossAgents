@@ -11,13 +11,14 @@ import { ApiError, api, errorText } from "../api";
 import { navigate } from "../App";
 import { avatarDataUrlFromFile } from "../avatarImages";
 import { ChatAvatar } from "../ChatAvatar";
-import { ErrorBox, FamilyMark, Icon, VendorMark, type IconName } from "../components";
-import { onHubEvent, useConnectionStatus, usePlugins } from "../hub";
+import { ErrorBox, FamilyMark, Icon, VendorMark, ago, type IconName } from "../components";
+import { onHubEvent, useConnectionStatus } from "../hub";
+import { useNodePlugins, useSettingsNode } from "../nodes";
 import { useFeatureSupport } from "../lib/features";
 import { buildTag } from "../lib/build";
 import { setChatProfile, useChatProfile, type ChatProfile } from "../lib/chatProfile";
 import { useUpdateState } from "../lib/updates";
-import { groupModels, onlyModels, prettyModel, switchModels, vendorLabel } from "../lib/models";
+import { groupModels, prettyModel, vendorLabel } from "../lib/models";
 import { cursorFamilies, usesVariantReasoning } from "../lib/reasoning";
 import { exportPreferences, importPreferences, PREFERENCES_MAX_BYTES } from "../lib/preferencesTransfer";
 import { FONTS, MODES, PAPERS, resolve, setTheme, useTheme } from "../lib/theme";
@@ -531,23 +532,73 @@ function UpdateCard() {
   );
 }
 
-/** Per vendor, every model its logins can use, each with a switch for whether pickers list it. */
+/** Per vendor, every model its logins can use on the selected execution node, each with an incremental switch. */
 function ModelsPage() {
-  const plugins = usePlugins();
+  const { list: nodeList, targetNodeId, setTargetNodeId, activeNode, isRemote, isOnline } =
+    useSettingsNode("crossagents.settings.modelsNode");
+  const plugins = useNodePlugins(targetNodeId);
   const [query, setQuery] = useState("");
   const list = (plugins.data ?? []).filter((p) => p.all_models.length > 0);
+  const activeName = isRemote ? activeNode?.name || targetNodeId : activeNode?.hostname || "中心机器";
+  const updatedAt = activeNode?.plugins_updated_at;
   return (
     <>
-      <p className="settings-lead">新建 Chat、Work 和切换模型时，只列这里打开的模型；agent 找帮手、主导 agent 招人也只在这里面选。列表来自各账号登录后报告的模型，新登录的账号会自动补进来。</p>
+      <p className="settings-lead">
+        新建 Chat、Work 和切换模型时，只列这里打开的模型；agent 找帮手、主导 agent 招人也只在这里面选。
+      </p>
+      {nodeList.length > 1 && (
+        <div className="setting-card" style={{ marginBottom: 12 }}>
+          <div className="setting-line">
+            <div>
+              <div className="setting-label">查看节点</div>
+              <div className="setting-hint">
+                可用性来自「{activeName}」
+                {isRemote ? (isOnline ? "（在线）" : `（离线快照${updatedAt ? ` · ${ago(updatedAt)}` : ""}）`) : "（中心）"}
+                ；启停策略对所有节点生效，仅增量改动本次勾选的模型，不影响其他节点独有模型。
+              </div>
+            </div>
+            <select
+              aria-label="选择节点查看可用模型"
+              value={targetNodeId}
+              onChange={(e) => setTargetNodeId(e.target.value)}
+            >
+              {nodeList.map((n) => {
+                const installedCount = (n.plugins ?? []).filter((p) => p.installed).length;
+                const val = n.local ? "" : n.id;
+                const label = n.local ? `${n.hostname || "中心"}（中心）` : n.name;
+                return (
+                  <option key={val || "local"} value={val}>
+                    {label} · {n.online ? "在线" : "离线"} · {installedCount} 个 CLI
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+        </div>
+      )}
       <label className="settings-search">
         <Icon name="search" size={14} />
         <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索模型" aria-label="搜索模型" />
       </label>
       {plugins.error && <ErrorBox error={plugins.error} />}
       {list.map((p) => (
-        <VendorModels key={p.name} plugin={p} query={query.trim().toLowerCase()} onSaved={plugins.reload} />
+        <VendorModels
+          key={`${targetNodeId || "local"}:${p.name}`}
+          plugin={p}
+          nodeId={targetNodeId || undefined}
+          query={query.trim().toLowerCase()}
+          onSaved={plugins.reload}
+        />
       ))}
-      {plugins.data && !list.length && <div className="muted">还没有可用的模型：先在「订阅与额度」里登录一个账号。</div>}
+      {plugins.data && !list.length && (
+        <div className="muted">
+          {isRemote
+            ? `节点「${activeName}」还没有上报可用模型：请确认该机器已安装 CLI 并登录账号，或切换到其他节点。`
+            : nodeList.length > 1
+              ? `中心机器（${activeName}）上没有安装可用的 CLI；请上方切换到已安装 CLI 的执行节点（例如你的桌面电脑）。`
+              : "还没有可用的模型：先在「订阅与额度」里登录一个账号。"}
+        </div>
+      )}
     </>
   );
 }
@@ -560,7 +611,17 @@ const FOLD_FROM = 20;
 /** One line of the list: a model, or (Cursor) every variant of one base model. */
 type ModelRows = { key: string; label: string; id: string; models: string[] };
 
-function VendorModels({ plugin, query, onSaved }: { plugin: PluginInfo; query: string; onSaved: () => void }) {
+function VendorModels({
+  plugin,
+  nodeId,
+  query,
+  onSaved,
+}: {
+  plugin: PluginInfo;
+  nodeId?: string;
+  query: string;
+  onSaved: () => void;
+}) {
   const [saved, setSaved] = useState<PluginInfo>();
   const [error, setError] = useState<string>();
   // Families the user opened or folded by hand; the rest follow the default.
@@ -583,22 +644,27 @@ function VendorModels({ plugin, query, onSaved }: { plugin: PluginInfo; query: s
   const shown = rows.filter(matchesRow);
   const onRows = rows.filter(checked);
 
-  /** `undefined` is a list that would leave nothing on, which is refused. */
-  async function save(next: string[] | null | undefined) {
+  async function savePatch(req: { enable?: string[]; disable?: string[]; reset?: boolean }) {
     setError(undefined);
-    if (next === undefined) {
-      setError("至少要留一个模型。");
-      return;
+    if (!req.reset) {
+      const next = new Set(on);
+      for (const m of req.enable ?? []) next.add(m);
+      for (const m of req.disable ?? []) next.delete(m);
+      if (all.length > 0 && !all.some((m) => next.has(m))) {
+        setError("至少要留一个模型。");
+        return;
+      }
     }
     try {
-      setSaved(await api.setPluginModels(p.name, next));
+      setSaved(await api.setPluginModels(p.name, { ...req, node: nodeId }));
       onSaved();
     } catch (err) {
       setError(errorText(err));
     }
   }
 
-  const toggle = (r: ModelRows) => void save(switchModels(all, on, r.models, !checked(r)));
+  const toggle = (r: ModelRows) =>
+    void savePatch(checked(r) ? { disable: r.models } : { enable: r.models });
 
   if (query && !shown.length) return null;
 
@@ -620,12 +686,26 @@ function VendorModels({ plugin, query, onSaved }: { plugin: PluginInfo; query: s
         {query ? (
           <>
             {offAmongShown > 0 && (
-              <button className="ghost small" onClick={() => void save(switchModels(all, on, shown.flatMap((r) => r.models), true))} title="把搜到的模型都打开，其余不动">
+              <button
+                className="ghost small"
+                onClick={() => void savePatch({ enable: shown.flatMap((r) => r.models) })}
+                title="把搜到的模型都打开，其余不动"
+              >
                 打开这 {shown.length} 个
               </button>
             )}
             {!onlyShown && (
-              <button className="ghost small" onClick={() => void save(onlyModels(all, shown.flatMap((r) => r.models)))} title="只留搜到的模型，其余全部关闭">
+              <button
+                className="ghost small"
+                onClick={() => {
+                  const keep = new Set(shown.flatMap((r) => r.models));
+                  void savePatch({
+                    enable: [...keep],
+                    disable: all.filter((m) => !keep.has(m)),
+                  });
+                }}
+                title="只留搜到的模型，其余全部关闭"
+              >
                 只留这 {shown.length} 个
               </button>
             )}
@@ -633,12 +713,22 @@ function VendorModels({ plugin, query, onSaved }: { plugin: PluginInfo; query: s
         ) : (
           <>
             {!allOn && (
-              <button className="ghost small" onClick={() => void save(null)}>
+              <button className="ghost small" onClick={() => void savePatch({ reset: true })}>
                 全部打开
               </button>
             )}
             {(cursor ? onRows.length > 1 : on.size > 1) && (
-              <button className="ghost small" onClick={() => void save(cursor ? onlyModels(all, rows[0].models) : [p.models[0]])} title="只留第一个，再逐个打开想要的">
+              <button
+                className="ghost small"
+                onClick={() => {
+                  const keep = new Set(cursor ? rows[0].models : [p.models[0] ?? all[0]].filter(Boolean));
+                  void savePatch({
+                    enable: [...keep],
+                    disable: all.filter((m) => !keep.has(m)),
+                  });
+                }}
+                title="只留第一个，再逐个打开想要的"
+              >
                 只留第一个
               </button>
             )}
@@ -673,7 +763,10 @@ function VendorModels({ plugin, query, onSaved }: { plugin: PluginInfo; query: s
                     aria-label={`${full ? "关闭" : "打开"} ${f.label} 全部 ${f.rows.length} 个模型`}
                     className={`toggle ${full ? "on" : count ? "mixed" : ""}`}
                     title={full ? "整组关闭" : "整组打开"}
-                    onClick={() => void save(switchModels(all, on, f.rows.flatMap((r) => r.models), !full))}
+                    onClick={() => {
+                      const models = f.rows.flatMap((r) => r.models);
+                      void savePatch(full ? { disable: models } : { enable: models });
+                    }}
                   >
                     <span />
                   </button>

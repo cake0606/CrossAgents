@@ -405,6 +405,11 @@ fn handle_mock_node_op(root: &std::path::Path, op: NodeRpcOp) -> NodeRpcReply {
                 },
             }
         }
+        _ => NodeRpcReply {
+            ok: false,
+            payload: None,
+            error: Some("unsupported op in mock node".into()),
+        },
     }
 }
 
@@ -1281,6 +1286,748 @@ async fn device_level_promotion_takes_effect_immediately_without_reconnect() {
         .unwrap();
     assert_eq!(denied_after.status().as_u16(), 403);
 
+    hub.shutdown();
+    let _ = hub.wait().await;
+}
+
+#[tokio::test]
+async fn p0_persisted_snapshots_proxy_sanitization_and_incremental_models_survive_restart() {
+    use crossagents_api_types::{
+        AccountQuota, NodePluginInfo, NodeSnapshotUpload, PluginInfo, QuotaResponse,
+        SetPluginModelsRequest,
+    };
+    use crossagents_core::{Account, AccountStatus};
+
+    let home = tempfile::tempdir().unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Start Hub #1.
+    let hub1 = crossagents_hub::start(HubConfig::new(Paths::new(home.path().to_path_buf()), 0))
+        .await
+        .unwrap();
+    let base1 = format!("http://{}", hub1.addr);
+
+    // Issue two remote node devices: `win-dev` and `mac-dev`.
+    let win: CreateDeviceResponse = http
+        .post(format!("{base1}/v1/devices"))
+        .bearer_auth(&hub1.token)
+        .json(&CreateDeviceRequest {
+            name: "win-dev".into(),
+            kind: Some(DeviceKind::Node),
+            level: None,
+            os: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mac: CreateDeviceResponse = http
+        .post(format!("{base1}/v1/devices"))
+        .bearer_auth(&hub1.token)
+        .json(&CreateDeviceRequest {
+            name: "mac-dev".into(),
+            kind: Some(DeviceKind::Node),
+            level: None,
+            os: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Connect both SSE streams so both nodes register.
+    let win_resp = http
+        .get(format!(
+            "{base1}/v1/node/stream?os=windows&arch=x86_64&hostname=DESKTOP-WIN&shell=powershell&version=0.4.4"
+        ))
+        .bearer_auth(&win.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let win_task = tokio::spawn(async move {
+        let mut s = win_resp.bytes_stream();
+        while let Some(Ok(_)) = s.next().await {}
+    });
+    let mac_resp = http
+        .get(format!(
+            "{base1}/v1/node/stream?os=macos&arch=aarch64&hostname=MACBOOK&shell=zsh&version=0.4.4"
+        ))
+        .bearer_auth(&mac.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mac_task = tokio::spawn(async move {
+        let mut s = mac_resp.bytes_stream();
+        while let Some(Ok(_)) = s.next().await {}
+    });
+
+    // Wait for both nodes to appear online.
+    for _ in 0..40 {
+        let list: ListNodesResponse = http
+            .get(format!("{base1}/v1/nodes"))
+            .bearer_auth(&hub1.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if list.nodes.iter().any(|n| n.id == win.device.id && n.online)
+            && list.nodes.iter().any(|n| n.id == mac.device.id && n.online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Upload sanitized snapshots for both nodes, including a proxy URL with embedded credentials.
+    let win_account = Account {
+        id: "codex-work".into(),
+        provider: "codex".into(),
+        label: "Windows Work".into(),
+        home: std::path::PathBuf::from("C:\\Users\\link\\.codex"),
+        proxy: Some("http://alice:super-secret@127.0.0.1:7890".into()),
+        egress: None,
+        codebuddy_site: None,
+        created_at: chrono::Utc::now(),
+    };
+    http.post(format!("{base1}/v1/node/snapshot"))
+        .bearer_auth(&win.token)
+        .json(&NodeSnapshotUpload {
+            capabilities: Some(vec![
+                "accounts".into(),
+                "account_binding".into(),
+                "plugin_ops".into(),
+                "terminal".into(),
+                "workspaces".into(),
+            ]),
+            plugins: Some(vec![NodePluginInfo {
+                name: "codex".into(),
+                installed: true,
+                version: Some("0.115.0".into()),
+                driver: Some("codex-app-server".into()),
+                models: vec!["gpt-5.3".into(), "gpt-5.4-win".into()],
+                efforts: vec!["low".into(), "high".into()],
+                efforts_by_model: BTreeMap::new(),
+            }]),
+            accounts: Some(vec![AccountQuota {
+                account: win_account,
+                status: AccountStatus {
+                    logged_in: true,
+                    auth_mode: Some("chatgpt".into()),
+                    email: Some("win@example.com".into()),
+                    plan: Some("pro".into()),
+                    ..Default::default()
+                },
+                models: vec![],
+                agents: vec![],
+                egress: None,
+                at_risk: None,
+                egress_block: None,
+                node: None,
+                node_name: None,
+                node_online: None,
+                observed_at: None,
+            }]),
+            observed_at: Some(chrono::Utc::now()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    http.post(format!("{base1}/v1/node/snapshot"))
+        .bearer_auth(&mac.token)
+        .json(&NodeSnapshotUpload {
+            capabilities: Some(vec!["accounts".into(), "account_binding".into()]),
+            plugins: Some(vec![NodePluginInfo {
+                name: "codex".into(),
+                installed: true,
+                version: Some("0.115.0".into()),
+                driver: Some("codex-app-server".into()),
+                models: vec!["gpt-5.3".into(), "gpt-5.4-mac".into()],
+                efforts: vec![],
+                efforts_by_model: BTreeMap::new(),
+            }]),
+            accounts: Some(vec![]),
+            observed_at: Some(chrono::Utc::now()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Incrementally disable `gpt-5.3` from the Windows node context:
+    // Windows keeps `gpt-5.4-win`, and Mac's unseen `gpt-5.4-mac` must NOT be clobbered!
+    let updated_win: PluginInfo = http
+        .post(format!("{base1}/v1/plugins/codex/models?node={}", win.device.id))
+        .bearer_auth(&hub1.token)
+        .json(&SetPluginModelsRequest {
+            shown: None,
+            enable: None,
+            disable: Some(vec!["gpt-5.3".into()]),
+            node: Some(win.device.id.clone()),
+            reset: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated_win.models, vec!["gpt-5.4-win".to_owned()]);
+    assert_eq!(
+        updated_win.all_models,
+        vec!["gpt-5.3".to_owned(), "gpt-5.4-win".to_owned()]
+    );
+
+    let mac_plugins: ListPluginsResponse = http
+        .get(format!("{base1}/v1/plugins?node={}", mac.device.id))
+        .bearer_auth(&hub1.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mac_codex = mac_plugins.plugins.iter().find(|p| p.name == "codex").unwrap();
+    assert_eq!(mac_codex.models, vec!["gpt-5.4-mac".to_owned()]);
+
+    // Verify aggregated quota includes Windows account with credentials stripped from proxy URL.
+    let quota1: QuotaResponse = http
+        .get(format!("{base1}/v1/quota"))
+        .bearer_auth(&hub1.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_q = quota1
+        .accounts
+        .iter()
+        .find(|a| a.node.as_deref() == Some(win.device.id.as_str()) && a.account.id == "codex-work")
+        .expect("win-dev account should appear in aggregated quota");
+    assert_eq!(win_q.node_name.as_deref(), Some("win-dev"));
+    assert_eq!(win_q.node_online, Some(true));
+    assert!(win_q.observed_at.is_some());
+    assert_eq!(
+        win_q.account.proxy.as_deref(),
+        Some("http://127.0.0.1:7890"),
+        "proxy user:pass credentials must be stripped before storing/returning"
+    );
+
+    // Shut down nodes and restart Hub #2 on the exact same directory to verify SQLite snapshot hydration!
+    win_task.abort();
+    mac_task.abort();
+    hub1.shutdown();
+    let _ = hub1.wait().await;
+
+    let hub2 = crossagents_hub::start(HubConfig::new(Paths::new(home.path().to_path_buf()), 0))
+        .await
+        .unwrap();
+    let base2 = format!("http://{}", hub2.addr);
+
+    // While `win-dev` is offline after Hub restart:
+    // - `GET /v1/nodes` retains its cached plugins & capabilities (`online: false`).
+    // - `GET /v1/plugins?node=win-dev` serves the cached plugins filtered by `models.json`.
+    // - `GET /v1/quota` still surfaces its last snapshot with `node_online: Some(false)`.
+    let nodes2: ListNodesResponse = http
+        .get(format!("{base2}/v1/nodes"))
+        .bearer_auth(&hub2.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_node2 = nodes2.nodes.iter().find(|n| n.id == win.device.id).unwrap();
+    assert!(!win_node2.online);
+    assert!(win_node2.plugins.iter().any(|p| p.name == "codex" && p.installed));
+    assert!(win_node2.capabilities.iter().any(|c| c == "account_binding"));
+
+    let win_plugins2: ListPluginsResponse = http
+        .get(format!("{base2}/v1/plugins?node={}", win.device.id))
+        .bearer_auth(&hub2.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_codex2 = win_plugins2.plugins.iter().find(|p| p.name == "codex").unwrap();
+    assert_eq!(win_codex2.models, vec!["gpt-5.4-win".to_owned()]);
+
+    let quota2: QuotaResponse = http
+        .get(format!("{base2}/v1/quota"))
+        .bearer_auth(&hub2.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let win_q2 = quota2
+        .accounts
+        .iter()
+        .find(|a| a.node.as_deref() == Some(win.device.id.as_str()) && a.account.id == "codex-work")
+        .expect("offline persisted snapshot should survive Hub restart");
+    assert_eq!(win_q2.node_online, Some(false));
+
+    // Revoking the device must purge the persisted snapshot immediately.
+    http.delete(format!("{base2}/v1/devices/{}", win.device.id))
+        .bearer_auth(&hub2.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let quota3: QuotaResponse = http
+        .get(format!("{base2}/v1/quota"))
+        .bearer_auth(&hub2.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !quota3
+            .accounts
+            .iter()
+            .any(|a| a.node.as_deref() == Some(win.device.id.as_str())),
+        "revoking a device must purge its cached accounts snapshot"
+    );
+
+    hub2.shutdown();
+    let _ = hub2.wait().await;
+}
+
+#[tokio::test]
+async fn p1_p2_account_binding_guardrail_remote_terminal_and_remote_worktree() {
+    use crossagents_api_types::{
+        AccountQuota, CreateTerminalRequest, ListTerminalsResponse, NodeChatWorktreeResponse,
+        NodePluginInfo, NodeSnapshotUpload, NodeWorkspaceOp, TerminalInfo, TerminalInputRequest,
+        TerminalInputResponse, TerminalTier,
+    };
+    use crossagents_core::{Account, AccountStatus};
+
+    let home = tempfile::tempdir().unwrap();
+    let hub = crossagents_hub::start(HubConfig::new(Paths::new(home.path().to_path_buf()), 0))
+        .await
+        .unwrap();
+    let base = format!("http://{}", hub.addr);
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Legacy node (advertises NO `account_binding` capability).
+    let legacy: CreateDeviceResponse = http
+        .post(format!("{base}/v1/devices"))
+        .bearer_auth(&hub.token)
+        .json(&CreateDeviceRequest {
+            name: "legacy-node".into(),
+            kind: Some(DeviceKind::Node),
+            level: None,
+            os: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let legacy_resp = http
+        .get(format!(
+            "{base}/v1/node/stream?os=linux&arch=x86_64&hostname=old&shell=bash&version=0.3.20"
+        ))
+        .bearer_auth(&legacy.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let legacy_task = tokio::spawn(async move {
+        let mut s = legacy_resp.bytes_stream();
+        while let Some(Ok(_)) = s.next().await {}
+    });
+
+    // 2. Capable node (advertises `account_binding`, `accounts`, `terminal`, `workspaces`).
+    let cap: CreateDeviceResponse = http
+        .post(format!("{base}/v1/devices"))
+        .bearer_auth(&hub.token)
+        .json(&CreateDeviceRequest {
+            name: "cap-node".into(),
+            kind: Some(DeviceKind::Node),
+            level: None,
+            os: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cap_resp = http
+        .get(format!(
+            "{base}/v1/node/stream?os=windows&arch=x86_64&hostname=CAP-WIN&shell=powershell&version=0.4.4"
+        ))
+        .bearer_auth(&cap.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Mock terminal state inside `cap-node`.
+    let remote_terms: Arc<Mutex<Vec<TerminalInfo>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_task = {
+        let http = http.clone();
+        let base = base.clone();
+        let token = cap.token.clone();
+        let remote_terms = remote_terms.clone();
+        tokio::spawn(async move {
+            let mut stream = cap_resp.bytes_stream();
+            let mut buf = String::new();
+            let mut event = String::new();
+            while let Some(Ok(bytes)) = stream.next().await {
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(pos) = buf.find('\n') {
+                    let line = buf[..pos].trim_end_matches('\r').to_owned();
+                    buf.drain(..=pos);
+                    if line.is_empty() {
+                        event.clear();
+                        continue;
+                    }
+                    if let Some(ev) = line.strip_prefix("event:") {
+                        event = ev.trim().to_owned();
+                        continue;
+                    }
+                    if let Some(data) = line.strip_prefix("data:")
+                        && event == "call"
+                    {
+                        let call: NodeRpcCall = serde_json::from_str(data.trim()).unwrap();
+                        let reply = match call.op {
+                            NodeRpcOp::TerminalCreate(req) => {
+                                let info = TerminalInfo {
+                                    id: "remote-term-1".into(),
+                                    tier: req.tier.unwrap_or(TerminalTier::User),
+                                    owner_agent: req.owner_agent,
+                                    project: req.project,
+                                    cwd: req.cwd,
+                                    shell: "powershell".into(),
+                                    cols: req.cols,
+                                    rows: req.rows,
+                                    created_at: chrono::Utc::now(),
+                                    exited: false,
+                                    exit_code: None,
+                                    connections: 0,
+                                    node: None,
+                                };
+                                remote_terms.lock().await.push(info.clone());
+                                NodeRpcReply {
+                                    ok: true,
+                                    payload: serde_json::to_value(info).ok(),
+                                    error: None,
+                                }
+                            }
+                            NodeRpcOp::TerminalList { .. } => {
+                                let list = ListTerminalsResponse {
+                                    terminals: remote_terms.lock().await.clone(),
+                                };
+                                NodeRpcReply {
+                                    ok: true,
+                                    payload: serde_json::to_value(list).ok(),
+                                    error: None,
+                                }
+                            }
+                            NodeRpcOp::TerminalInput { req, .. } => NodeRpcReply {
+                                ok: true,
+                                payload: serde_json::to_value(TerminalInputResponse {
+                                    acked: req.seq,
+                                })
+                                .ok(),
+                                error: None,
+                            },
+                            NodeRpcOp::TerminalClose { id } => {
+                                remote_terms.lock().await.retain(|t| t.id != id);
+                                NodeRpcReply {
+                                    ok: true,
+                                    payload: Some(json!({ "ok": true })),
+                                    error: None,
+                                }
+                            }
+                            NodeRpcOp::Workspace(NodeWorkspaceOp::ChatWorktreeCreate {
+                                repo,
+                                short_id,
+                            }) => {
+                                let branch = format!("chat/{short_id}");
+                                NodeRpcReply {
+                                    ok: true,
+                                    payload: serde_json::to_value(NodeChatWorktreeResponse {
+                                        path: format!("{repo}\\.wt\\{short_id}"),
+                                        branch,
+                                        repo,
+                                    })
+                                    .ok(),
+                                    error: None,
+                                }
+                            }
+                            _ => NodeRpcReply {
+                                ok: false,
+                                payload: None,
+                                error: Some("unexpected op".into()),
+                            },
+                        };
+                        let _ = http
+                            .post(format!("{base}/v1/node/results/{}", call.call_id))
+                            .bearer_auth(&token)
+                            .json(&reply)
+                            .send()
+                            .await;
+                    }
+                }
+            }
+        })
+    };
+
+    // Wait for both nodes to register.
+    for _ in 0..40 {
+        let list: ListNodesResponse = http
+            .get(format!("{base}/v1/nodes"))
+            .bearer_auth(&hub.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if list.nodes.iter().any(|n| n.id == legacy.device.id && n.online)
+            && list.nodes.iter().any(|n| n.id == cap.device.id && n.online)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Upload capabilities + account snapshot for `cap-node`.
+    http.post(format!("{base}/v1/node/snapshot"))
+        .bearer_auth(&cap.token)
+        .json(&NodeSnapshotUpload {
+            capabilities: Some(vec![
+                "accounts".into(),
+                "account_binding".into(),
+                "terminal".into(),
+                "workspaces".into(),
+            ]),
+            plugins: Some(vec![NodePluginInfo {
+                name: "codex".into(),
+                installed: true,
+                version: Some("0.115.0".into()),
+                driver: Some("codex-app-server".into()),
+                models: vec!["gpt-5.4".into()],
+                efforts: vec![],
+                efforts_by_model: BTreeMap::new(),
+            }]),
+            accounts: Some(vec![AccountQuota {
+                account: Account {
+                    id: "work-codex".into(),
+                    provider: "codex".into(),
+                    label: "Work Codex".into(),
+                    home: std::path::PathBuf::from("C:\\Users\\link\\.codex-work"),
+                    proxy: None,
+                    egress: None,
+                    codebuddy_site: None,
+                    created_at: chrono::Utc::now(),
+                },
+                status: AccountStatus {
+                    logged_in: true,
+                    ..Default::default()
+                },
+                models: vec![],
+                agents: vec![],
+                egress: None,
+                at_risk: None,
+                egress_block: None,
+                node: None,
+                node_name: None,
+                node_online: None,
+                observed_at: None,
+            }]),
+            observed_at: Some(chrono::Utc::now()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // A. Explicit account binding on legacy node (lacking `account_binding`) MUST be refused!
+    let refused = http
+        .post(format!("{base}/v1/agents"))
+        .bearer_auth(&hub.token)
+        .json(&CreateAgentRequest {
+            name: Some("legacy-bound".into()),
+            plugin: "codex".into(),
+            driver: None,
+            model: Some("gpt-5.4".into()),
+            role: None,
+            cwd: "/tmp/proj".into(),
+            node: Some(legacy.device.id.clone()),
+            worktree: Some(false),
+            config: json!({ "account": "work-codex" }),
+            profile: Default::default(),
+            topic: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 400);
+    let refused_body = refused.text().await.unwrap();
+    assert!(
+        refused_body.contains("不支持多账号隔离绑定") && refused_body.contains("work-codex"),
+        "expected refusal to explain missing account binding support, got: {refused_body}"
+    );
+
+    // B. Explicit account binding + remote chat worktree on `cap-node` succeeds and resolves worktree cwd!
+    let created_agent: Agent = http
+        .post(format!("{base}/v1/agents"))
+        .bearer_auth(&hub.token)
+        .json(&CreateAgentRequest {
+            name: Some("cap-bound".into()),
+            plugin: "codex".into(),
+            driver: None,
+            model: Some("gpt-5.4".into()),
+            role: None,
+            cwd: "C:\\work\\repo".into(),
+            node: Some(cap.device.id.clone()),
+            worktree: Some(true),
+            config: json!({ "account": "work-codex" }),
+            profile: Default::default(),
+            topic: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_agent.node.as_deref(), Some(cap.device.id.as_str()));
+    assert!(
+        created_agent.cwd.to_string_lossy().contains(".wt"),
+        "expected remote worktree cwd, got: {}",
+        created_agent.cwd.display()
+    );
+
+    // C. Remote terminal create -> list -> input -> close transparently routes to `cap-node`!
+    let term: TerminalInfo = http
+        .post(format!("{base}/v1/terminals"))
+        .bearer_auth(&hub.token)
+        .json(&CreateTerminalRequest {
+            cwd: "C:\\work\\repo".into(),
+            project: Some("repo".into()),
+            tier: Some(TerminalTier::User),
+            owner_agent: None,
+            cols: 100,
+            rows: 30,
+            node: Some(cap.device.id.clone()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(term.id, "remote-term-1");
+    assert_eq!(term.node.as_deref(), Some(cap.device.id.as_str()));
+
+    let listed: ListTerminalsResponse = http
+        .get(format!("{base}/v1/terminals"))
+        .bearer_auth(&hub.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(listed.terminals.iter().any(|t| t.id == "remote-term-1"));
+
+    let input_resp: TerminalInputResponse = http
+        .post(format!("{base}/v1/terminals/remote-term-1/input"))
+        .bearer_auth(&hub.token)
+        .json(&TerminalInputRequest {
+            connection: "conn-1".into(),
+            seq: 7,
+            data: "echo hi\r".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(input_resp.acked, 7);
+
+    http.delete(format!("{base}/v1/terminals/remote-term-1"))
+        .bearer_auth(&hub.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let listed_after: ListTerminalsResponse = http
+        .get(format!("{base}/v1/terminals"))
+        .bearer_auth(&hub.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!listed_after.terminals.iter().any(|t| t.id == "remote-term-1"));
+
+    legacy_task.abort();
+    cap_task.abort();
     hub.shutdown();
     let _ = hub.wait().await;
 }

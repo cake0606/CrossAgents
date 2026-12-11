@@ -38,6 +38,7 @@ pub mod plugin_trust;
 pub mod prices;
 pub mod refresh;
 pub mod remote_nodes;
+pub mod remote_workspaces;
 pub mod replies;
 pub mod resume;
 pub mod retro;
@@ -247,7 +248,11 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
         orchestrator: Arc::new(OnceLock::new()),
     });
     let cli_runs = Arc::new(cli_runs::CliRuns::load(paths.cli_runs()));
-    let remote_nodes = Arc::new(remote_nodes::RemoteNodes::with_bus(Arc::downgrade(&bus)));
+    let remote_nodes = Arc::new(remote_nodes::RemoteNodes::with_bus_and_store(
+        Arc::downgrade(&bus),
+        store.clone(),
+    ));
+    remote_nodes.hydrate_snapshots().await;
     let runtime = Arc::new(
         Runtime::new(bus.clone(), plugins)
             .with_remote_nodes(remote_nodes.clone())
@@ -344,6 +349,9 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
         },
     );
     orchestrator.set_extensions(extension_runner.clone());
+    orchestrator.set_node_workspaces(Arc::new(
+        remote_workspaces::HubNodeWorkspaceResolver::new(remote_nodes.clone()),
+    ));
     let _ = setup.orchestrator.set(orchestrator.clone());
     orchestrator.watch();
     orchestrator.prune_build_cache();

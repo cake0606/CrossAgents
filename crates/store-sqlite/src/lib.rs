@@ -2226,6 +2226,10 @@ impl Store for SqliteStore {
         .await
         .map_err(storage)?;
         if let Some(row) = row {
+            let _ = sqlx::query("DELETE FROM node_snapshots WHERE device_id = ?")
+                .bind(id)
+                .execute(&self.pool)
+                .await;
             return Ok((device_row(row)?, true));
         }
         let row = sqlx::query("SELECT * FROM devices WHERE id = ?")
@@ -2286,6 +2290,51 @@ impl Store for SqliteStore {
             kind: "device",
             id: id.into(),
         })
+    }
+    async fn upsert_node_snapshot(
+        &self,
+        device_id: &str,
+        updated_at: DateTime<Utc>,
+        data: &str,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "INSERT INTO node_snapshots (device_id, updated_at, data) VALUES (?, ?, ?) \
+             ON CONFLICT(device_id) DO UPDATE SET updated_at = excluded.updated_at, data = excluded.data",
+        )
+        .bind(device_id)
+        .bind(updated_at.to_rfc3339())
+        .bind(data)
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+    async fn list_node_snapshots(&self) -> Result<Vec<(String, DateTime<Utc>, String)>, CoreError> {
+        let rows = sqlx::query(
+            "SELECT device_id, updated_at, data FROM node_snapshots ORDER BY updated_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let device_id: String = row.try_get("device_id").map_err(storage)?;
+            let ts: String = row.try_get("updated_at").map_err(storage)?;
+            let data: String = row.try_get("data").map_err(storage)?;
+            let updated_at = DateTime::parse_from_rfc3339(&ts)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            out.push((device_id, updated_at, data));
+        }
+        Ok(out)
+    }
+    async fn delete_node_snapshot(&self, device_id: &str) -> Result<(), CoreError> {
+        sqlx::query("DELETE FROM node_snapshots WHERE device_id = ?")
+            .bind(device_id)
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?;
+        Ok(())
     }
     async fn insert_account(&self, account: &Account) -> Result<(), CoreError> {
         let result = sqlx::query(
@@ -3063,6 +3112,8 @@ mod tests {
         let mut run = Run {
             origin_chat_id: Some(AgentId::new()),
             work_id: None,
+            node: None,
+            worktrees_root: None,
             continuation: None,
             landed: None,
             lead_note: None,
@@ -3195,6 +3246,8 @@ mod tests {
         let run = Run {
             origin_chat_id: None,
             work_id: None,
+            node: None,
+            worktrees_root: None,
             continuation: None,
             landed: None,
             lead_note: None,
@@ -3709,6 +3762,8 @@ mod tests {
         Run {
             origin_chat_id: None,
             work_id: None,
+            node: None,
+            worktrees_root: None,
             continuation: None,
             landed: None,
             lead_note: None,
@@ -4203,6 +4258,8 @@ mod tests {
         Run {
             origin_chat_id: None,
             work_id: None,
+            node: None,
+            worktrees_root: None,
             continuation: None,
             landed: None,
             lead_note: None,

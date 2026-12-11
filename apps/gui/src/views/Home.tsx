@@ -11,7 +11,7 @@ import { Avatar, BrandMark, ErrorBox, Field, Icon, VendorMark, agentLine, agentT
 import { sessionNumber } from "../lib/agentName";
 import { useHubData } from "../hub";
 import { CENTRE_MACHINE } from "../lib/sidebarTree";
-import { agentMachineKey, normalizeNodeOs, selectNode, useNodePlugins, useNodes, useSelectedNode } from "../nodes";
+import { accountNodeId, agentMachineKey, nodeHasCapability, normalizeNodeOs, selectNode, useNodePlugins, useNodes, useSelectedNode } from "../nodes";
 import { OsIcon } from "../osIcon";
 import { useConnectionState } from "../lib/useConnection";
 import { t } from "../lib/i18n";
@@ -116,6 +116,7 @@ export function HomeView({
     : undefined;
   const activeNodeId = activeRemote?.id ?? "";
   const isRemoteNode = !!activeRemote;
+  const remoteSupportsWorkspaces = !isRemoteNode || nodeHasCapability(activeRemote, "workspaces");
   const plugins = useNodePlugins(activeNodeId);
   const scope = useSelectedWorkspace();
   const { list: all } = useWorkspaces();
@@ -154,13 +155,13 @@ export function HomeView({
   const cwd = folder ?? current?.path;
   const [mode, setModeState] = useState<Mode>(() => load<Mode>(MODE_KEY, "chat", (v) => v === "chat" || v === "run"));
   const setMode = (m: Mode) => {
-    if (isRemoteNode && m === "run") return;
+    if (!remoteSupportsWorkspaces && m === "run") return;
     setModeState(m);
     save(MODE_KEY, m);
   };
   useEffect(() => {
-    if (isRemoteNode && mode === "run") setModeState("chat");
-  }, [isRemoteNode, mode]);
+    if (!remoteSupportsWorkspaces && mode === "run") setModeState("chat");
+  }, [remoteSupportsWorkspaces, mode]);
   // 文件 → 新建 Chat / 新建 Work while this page is open (menubar.tsx `startNew`).
   useEffect(() => {
     const onMode = (e: Event) => {
@@ -177,21 +178,24 @@ export function HomeView({
     setEffortState(e);
     save(EFFORT_KEY, e);
   };
-  // Logins per vendor: with more than one, the model menus also say which login pays.
+  // Logins per vendor on the active execution node: with more than one, the model menus also say which login pays.
   const quota = useQuota();
-  const accountsOf = (plugin: string) => (quota.data?.accounts ?? []).filter((a) => a.account.provider === plugin);
+  const nodeAccounts = (quota.data?.accounts ?? []).filter((a) =>
+    isRemoteNode ? accountNodeId(a) === activeNodeId : !accountNodeId(a),
+  );
+  const accountsOf = (plugin: string) => nodeAccounts.filter((a) => a.account.provider === plugin);
   /**
    * One login's models (what it reported), else the vendor's; a list set in config.toml
    * wins. Narrowed to the models picked in settings, unless that leaves this login none.
    */
   const modelsFor = (p: PluginInfo, account?: string): string[] => {
     if (p.models_pinned || !account) return p.models;
-    const own = quota.data?.accounts.find((a) => a.account.id === account)?.models.map((m) => m.id) ?? [];
+    const own = nodeAccounts.find((a) => a.account.id === account)?.models.map((m) => m.id) ?? [];
     const picked = p.shown ? own.filter((m) => p.shown!.includes(m)) : own;
     return picked.length ? picked : p.models;
   };
   const accountLabel = (id?: string) => {
-    const a = quota.data?.accounts.find((x) => x.account.id === id);
+    const a = nodeAccounts.find((x) => x.account.id === id);
     return a ? a.account.label || a.account.id : undefined;
   };
   // Archived conversations are not picked again.
@@ -327,7 +331,7 @@ export function HomeView({
   const sessionUse = chosenSession ? usabilityOf(chosenSession) : undefined;
   // A picked session decides who leads; otherwise the remembered pick when it still exists
   // here, else the first planner, else the first model.
-  const allAccounts = quota.data?.accounts ?? [];
+  const allAccounts = nodeAccounts;
   const lead: Lead | undefined = chosenSession
     ? { kind: "agent", name: chosenSession.agent.name }
     : picked?.kind === "agent" && planners.some((a) => a.name === picked.name)
@@ -425,6 +429,7 @@ export function HomeView({
       cwd: dir,
       config: permission === undefined ? configFor(choice, effort) : configWithPermission(configFor(choice, effort), permission),
       profile: { display_name: null, title: null, avatar: null, avatar_image: null, color: null, persona: null },
+      ...(isRemoteNode ? { node: activeRemote.id } : {}),
     });
   }
 
@@ -528,7 +533,7 @@ export function HomeView({
       const agent = await api.createAgent({
         ...body,
         config: configWithPermission(body.config, chatPermission),
-        ...(!isRemoteNode && chatWorktree && cwd ? { worktree: true } : {}),
+        ...(remoteSupportsWorkspaces && chatWorktree && cwd ? { worktree: true } : {}),
         ...(isRemoteNode ? { node: activeRemote.id } : {}),
       });
       // Into the conversation at once; the message shows there while the agent starts.
@@ -573,7 +578,11 @@ export function HomeView({
         ? reasoningWorkerRequest(workerTemplate, where, workerOverride, pluginInfoOf(workerTemplate.plugin))
         : undefined;
       const workerAgent = reasoningWorker
-        ? await api.createAgent({ ...reasoningWorker, config: configWithPermission(reasoningWorker.config, workerPermission) })
+        ? await api.createAgent({
+            ...reasoningWorker,
+            config: configWithPermission(reasoningWorker.config, workerPermission),
+            ...(isRemoteNode ? { node: activeRemote.id } : {}),
+          })
         : workerTemplate;
       // A worker that already existed keeps its own permission until changed here: set it
       // before the run starts, so the first task already follows the choice.
@@ -788,7 +797,7 @@ export function HomeView({
         { kind: "header", key: `h-${p.name}-${account ?? ""}`, label: title },
         ...reasoningModels(p, modelsFor(p, account), modelsFor(p, account).find((m) => isOn({ plugin: p.name, model: m, ...(account ? { account } : {}) }))).map((m): MenuItem => {
           const choice: Choice = { plugin: p.name, model: m, ...(account ? { account } : {}) };
-          const display = modelDisplay(p.name, m, quota.data?.accounts ?? [], account);
+          const display = modelDisplay(p.name, m, nodeAccounts, account);
           const fkey = favoriteKey(p.name, m, account);
           const starred = favorites.has(fkey);
           const item: MenuItem = {
@@ -961,7 +970,7 @@ export function HomeView({
   const choiceLabel = (c: Choice) => {
     const p = pluginInfoOf(c.plugin);
     const login = accountsOf(c.plugin).length > 1 ? accountLabel(c.account) ?? t("home.defaultLogin") : undefined;
-    const label = usesVariantReasoning(p) ? prettyModel(cursorMode(c.model).base) : modelDisplay(c.plugin, c.model, quota.data?.accounts ?? [], c.account).label;
+    const label = usesVariantReasoning(p) ? prettyModel(cursorMode(c.model).base) : modelDisplay(c.plugin, c.model, nodeAccounts, c.account).label;
     return `${vendorLabel(c.plugin, p)} ${label}${login ? ` · ${login}` : ""}`;
   };
   /**
@@ -973,7 +982,7 @@ export function HomeView({
   const chipLabel = (c: Choice) => {
     const p = pluginInfoOf(c.plugin);
     const login = accountsOf(c.plugin).length > 1 ? accountLabel(c.account) ?? t("home.defaultLogin") : undefined;
-    const label = usesVariantReasoning(p) ? prettyModel(cursorMode(c.model).base) : modelDisplay(c.plugin, c.model, quota.data?.accounts ?? [], c.account).label;
+    const label = usesVariantReasoning(p) ? prettyModel(cursorMode(c.model).base) : modelDisplay(c.plugin, c.model, nodeAccounts, c.account).label;
     return `${shortModelLabel(label)}${login ? ` · ${login}` : ""}`;
   };
 
@@ -1013,9 +1022,9 @@ export function HomeView({
               className={mode === "run" ? "active" : ""}
               role="radio"
               aria-checked={mode === "run"}
-              disabled={isRemoteNode}
+              disabled={!remoteSupportsWorkspaces}
               onClick={() => setMode("run")}
-              title={isRemoteNode ? "远程节点目前支持 Chat 模式；Work 请切换回中心机器" : t("home.runHint")}
+              title={!remoteSupportsWorkspaces ? "该远程节点版本暂不支持 Work 工作区操作，请更新该节点上的 crossagents" : t("home.runHint")}
             >
               <Icon name="tasks" size={14} />
               {t("home.run")}
@@ -1249,7 +1258,7 @@ export function HomeView({
                 bypassOnlyReason={bypassOnlyReasonOf(pluginInfoOf(chosenImport?.plugin ?? chosenSession?.agent.plugin ?? chatModel?.plugin))}
               />
             </Field>
-            {!isRemoteNode && cwd && !chosenSession && !chosenImport && (
+            {remoteSupportsWorkspaces && cwd && !chosenSession && !chosenImport && (
               <div className="field">
                 <span>分支隔离</span>
                 <label className="field-check">

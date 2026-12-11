@@ -11,6 +11,7 @@ import { ApplyButton } from "../apply";
 import { ErrorBox, FileScopeProvider, Icon, OneLine, agentName, ago, firstSentence, sessionHref, time, useAgents } from "../components";
 import { DeleteRunDialog } from "../deleteRun";
 import { useHubData } from "../hub";
+import { isRemoteNodeId, useNodes } from "../nodes";
 import { InlineNeeds } from "../inlineask";
 import { openInRun } from "../notices";
 import { openTool } from "../panes";
@@ -156,6 +157,7 @@ export function WorkView({ workId, roundId }: { workId: string; roundId?: string
     (e) => e.type.startsWith("run.") || e.type.startsWith("work."),
   );
   const agents = useAgents();
+  const nodes = useNodes();
   const questions = useQuestions();
   const [deleting, setDeleting] = useState(false);
   const rounds = useMemo(() => (detail.data?.runs ?? []).slice().sort((a, b) => a.created_at.localeCompare(b.created_at)), [detail.data]);
@@ -197,6 +199,10 @@ export function WorkView({ workId, roundId }: { workId: string; roundId?: string
     .sort((a, b) => b.at.localeCompare(a.at));
   const n = selected ? rounds.findIndex((r) => r.id === selected.id) + 1 : 0;
   const currentRun = runDetail.data?.run ?? selected;
+  const workNodeId = work.node ?? currentRun?.node;
+  const workNodeName = isRemoteNodeId(workNodeId)
+    ? (nodes.data?.find((x) => !x.local && (x.id === workNodeId || x.name === workNodeId))?.name ?? workNodeId)
+    : undefined;
   const tasks = runDetail.data?.tasks ?? [];
   const asks = currentRun ? openInRun(questions.data?.items ?? [], currentRun) : [];
   const allEnded = tasks.length > 0 && tasks.every((t) => ["merged", "failed", "cancelled"].includes(t.status));
@@ -210,6 +216,11 @@ export function WorkView({ workId, roundId }: { workId: string; roundId?: string
   const header = (
     <div className="topbar work-topbar">
       <span className="title">{work.title}</span>
+      {workNodeName && (
+        <span className="chip" title="这个工作组的执行节点">
+          节点 · {workNodeName}
+        </span>
+      )}
       {currentRun && (
         <span className="chip state-chip">
           <StateWord state={runState(currentRun.status)} />

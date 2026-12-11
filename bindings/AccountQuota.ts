@@ -23,4 +23,20 @@ at_risk?: string,
  * change, when one is pending (docs/ACCOUNT-RISK.md「出口指纹」). Written by the hub,
  * not read off the notice text.
  */
-egress_block?: string, };
+egress_block?: string, 
+/**
+ * Execution node that owns this account (`None` or `"local"` = centre hub machine).
+ */
+node?: string, 
+/**
+ * Human-readable display name of the node owning this account.
+ */
+node_name?: string, 
+/**
+ * Whether the node owning this account is currently online (`true` for local hub).
+ */
+node_online?: boolean, 
+/**
+ * When this account's quota/status snapshot was last observed on its owning node.
+ */
+observed_at?: string, };

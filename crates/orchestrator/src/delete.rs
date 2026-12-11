@@ -557,12 +557,13 @@ impl Orchestrator {
             return Ok(Vec::new());
         }
         let dir = self.integration_path(run);
+        let ws = self.ws_for(run);
         // Gone, or no longer a checkout (a cancelled run's directory that Windows would not
         // let go of): whatever is left in it is not versioned work.
-        if !dir.exists() || !self.workspaces.versioned(&dir).await {
+        if !ws.dir_exists(&dir).await || !ws.versioned(&dir).await {
             return Ok(Vec::new());
         }
-        self.workspaces.uncommitted(&dir).await
+        ws.uncommitted(&dir).await
     }
 
     /// Removes a working copy, waiting out the moment Windows needs before it lets go of a
