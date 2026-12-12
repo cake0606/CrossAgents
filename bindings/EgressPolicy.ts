@@ -4,9 +4,7 @@
  * How far a session on an account may go to reach its vendor's API, in particular
  * whether a dead proxy may fall back to a direct connection (docs/ACCOUNT-RISK.md).
  *
- * A direct connection carries no proxy node: the vendor sees this machine's own address,
- * and the login is the one thing CrossAgents exists to keep out of that position. Overseas
- * vendors default to [`EgressPolicy::ProxyOnly`]; a domestic vendor that is reachable
- * directly anyway keeps the old fallback.
+ * Direct connections follow OS routing, which may include a VPN or TUN interface.
+ * Without such a route, the vendor may see the machine's public IP.
  */
 export type EgressPolicy = "proxy_only" | "allow_direct";

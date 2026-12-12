@@ -1202,7 +1202,13 @@ mod tests {
         let codex = registry.config("codex").unwrap();
         assert_eq!(codex.display_name.as_deref(), Some("Codex"));
         assert_eq!(codex.default_model_family.as_deref(), Some("openai"));
-        assert_eq!(codex.default_egress, Some(EgressPolicy::ProxyOnly));
+        assert_eq!(codex.default_egress, Some(EgressPolicy::AllowDirect));
+        assert_eq!(
+            crossagents_core::AccountProvider::default_egress_policy(
+                &codex_account::CodexAccounts::default()
+            ),
+            EgressPolicy::AllowDirect
+        );
         assert_eq!(codex.rules.files, ["AGENTS.md"]);
         assert!(
             codex

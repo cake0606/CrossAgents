@@ -477,7 +477,7 @@ struct AccountsSection {
     /// Register the vendors' own logins (e.g. `~/.codex`) as accounts at startup.
     detect: Option<bool>,
     /// Egress policy for accounts that do not name one, in place of the provider default
-    /// (`proxy_only` for `claude` and `codex`, `allow_direct` for the rest). See
+    /// (`proxy_only` for `claude`, `allow_direct` for the rest). See
     /// docs/ACCOUNT-RISK.md.
     egress_default: Option<EgressPolicy>,
     /// Per-provider overrides: `[accounts.egress_by_provider] claude = "proxy_only"`.

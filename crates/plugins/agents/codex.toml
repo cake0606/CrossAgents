@@ -7,7 +7,7 @@ name = "codex"
 display_name = "Codex"
 driver = "codex-native"
 default_model_family = "openai"
-default_egress = "proxy_only"
+default_egress = "allow_direct"
 command = ["npx", "-y", "@agentclientprotocol/codex-acp"]
 mcp_tool_instructions = "In Codex the `crossagents` tools are named `mcp__crossagents__<tool>`, e.g. `mcp__crossagents__task_complete`. If your only tool is `exec`, call them from it: `text(await tools.mcp__crossagents__task_complete({task_id, summary}))`."
 # Older than this, `codex app-server` does not have the methods the driver calls: the agent

@@ -80,10 +80,8 @@ impl Account {
 /// How far a session on an account may go to reach its vendor's API, in particular
 /// whether a dead proxy may fall back to a direct connection (docs/ACCOUNT-RISK.md).
 ///
-/// A direct connection carries no proxy node: the vendor sees this machine's own address,
-/// and the login is the one thing CrossAgents exists to keep out of that position. Overseas
-/// vendors default to [`EgressPolicy::ProxyOnly`]; a domestic vendor that is reachable
-/// directly anyway keeps the old fallback.
+/// Direct connections follow OS routing, which may include a VPN or TUN interface.
+/// Without such a route, the vendor may see the machine's public IP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -103,13 +101,11 @@ pub const EGRESS_ENV: &str = "CROSSAGENTS_EGRESS_POLICY";
 impl EgressPolicy {
     /// The policy an account gets when it does not name one.
     ///
-    /// `claude` and `codex` logins are overseas vendors, where a bare-IP direct connection
-    /// is exactly the exposure the policy exists to stop; everything else keeps the old
-    /// behaviour. `[accounts] egress_default` / `egress_by_provider` in `config.toml`
-    /// override this.
+    /// Only Claude requires an explicit proxy by default. Codex and Gemini can use
+    /// OS routing without a configured proxy.
     pub fn default_for_provider(provider: &str) -> Self {
         match provider {
-            "claude" | "codex" => Self::ProxyOnly,
+            "claude" => Self::ProxyOnly,
             _ => Self::AllowDirect,
         }
     }
@@ -629,6 +625,20 @@ mod tests {
             serde_json::to_value(&account).unwrap()["egress"],
             "allow_direct"
         );
+    }
+
+    #[test]
+    fn codex_and_gemini_allow_system_routing_unless_explicitly_restricted() {
+        for provider in ["codex", "gemini"] {
+            let mut account: Account = serde_json::from_value(serde_json::json!({
+                "id": provider, "provider": provider, "label": "old", "home": "/old",
+                "created_at": "2026-10-30T00:00:00Z"
+            }))
+            .unwrap();
+            assert_eq!(account.egress_policy(), EgressPolicy::AllowDirect);
+            account.egress = Some(EgressPolicy::ProxyOnly);
+            assert_eq!(account.egress_policy(), EgressPolicy::ProxyOnly);
+        }
     }
 
     #[test]

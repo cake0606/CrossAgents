@@ -16,8 +16,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, TimeZone, Utc};
 use crossagents_core::{
     Account, AccountImportSource, AccountProvider, AccountProviderMeta, AccountStatus, CoreError,
-    Credits, DataSource, EgressPolicy, LoginCommand, ModelInfo, RateWindow, RequestUsage,
-    SessionUsage, TokenTotals, mask_email,
+    Credits, DataSource, LoginCommand, ModelInfo, RateWindow, RequestUsage, SessionUsage,
+    TokenTotals, mask_email,
 };
 use serde_json::Value;
 
@@ -513,10 +513,6 @@ impl AccountProvider for CodexAccounts {
             token_hint: None,
             sites: Vec::new(),
         }
-    }
-
-    fn default_egress_policy(&self) -> EgressPolicy {
-        EgressPolicy::ProxyOnly
     }
 
     fn import_source(&self) -> Option<AccountImportSource> {
