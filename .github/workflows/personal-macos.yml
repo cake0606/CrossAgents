@@ -1,0 +1,74 @@
+name: Personal 0.3.36 macOS arm64
+
+on:
+  push:
+    branches: [build/personal-0.3.36-mac-arm64]
+
+permissions:
+  contents: read
+
+jobs:
+  dmg:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Build the original personal-v0.3.36 release, not this workflow-only commit.
+          ref: 2b5fe2f5822bbf11d0d8fc10bb40e5fe0c7bded4
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/gui/package-lock.json
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/gui/src-tauri
+
+      - name: Build the Personal disk image
+        working-directory: apps/gui
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(node -p "require('./package.json').version")" = 0.3.36
+          rustc --version
+          npm ci
+          npm run tauri:bundle -- --personal
+
+      - name: Verify the app and binaries inside the disk image
+        working-directory: apps/gui/src-tauri/target/release/bundle
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(dmg/*.dmg)
+          test "${#images[@]}" -eq 1
+          mount="$(mktemp -d)"
+          hdiutil attach "${images[0]}" -mountpoint "$mount" -nobrowse -readonly
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$mount/CrossAgents Personal.app"
+          plist="$app/Contents/Info.plist"
+          test "$(plutil -extract CFBundleIdentifier raw -o - "$plist")" = io.github.cake0606.crossagents.personal
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" = 0.3.36
+          test "$(plutil -extract CFBundleExecutable raw -o - "$plist")" = crossagents-personal
+          codesign --verify --deep --strict "$app"
+          for bin in crossagents-personal crossagents crossagents-link crossagents-hub; do
+            exe="$app/Contents/MacOS/$bin"
+            test -x "$exe"
+            test "$(lipo -archs "$exe")" = arm64
+          done
+          "$app/Contents/MacOS/crossagents" --version | grep -E '(^| )0\.3\.36$'
+          "$app/Contents/MacOS/crossagents-link" --version
+          "$app/Contents/MacOS/crossagents-hub" --version | grep -E '(^| )0\.4\.6$'
+          cp "${images[0]}" "$RUNNER_TEMP/CrossAgents-Personal-0.3.36-arm64.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CrossAgents-Personal-0.3.36-arm64
+          path: ${{ runner.temp }}/CrossAgents-Personal-0.3.36-arm64.dmg
+          if-no-files-found: error
