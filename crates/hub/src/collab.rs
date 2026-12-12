@@ -137,7 +137,8 @@ fn with_project_env(
         }
     };
     for (name, value) in project {
-        if same(&name, EGRESS_ENV) {
+        // Match EgressPolicy::from_env even on case-sensitive platforms.
+        if name.eq_ignore_ascii_case(EGRESS_ENV) {
             tracing::warn!(%name, "the hub sets it; the project's value is not used");
         } else if account.iter().any(|(n, _)| same(n, &name)) {
             tracing::warn!(%name, "the account sets it; the project's value is not used");
