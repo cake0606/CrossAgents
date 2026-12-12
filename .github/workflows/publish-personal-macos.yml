@@ -1,0 +1,34 @@
+name: Attach Personal 0.3.36 macOS arm64 to Release
+
+on:
+  push:
+    branches: [publish/personal-0.3.36-mac-arm64]
+    paths: ['.github/workflows/publish-personal-macos.yml']
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'cake0606/CrossAgents'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Upload the verified ARM64 disk image to the existing Personal release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: cake0606/CrossAgents
+        run: |
+          set -euo pipefail
+          tag=personal-v0.3.36
+          run=48973640861
+          artifact=CrossAgents-Personal-0.3.36-arm64
+          test "$(gh api "repos/$GH_REPO/releases/tags/$tag" --jq '.id')" = 477597436
+          test "$(gh api "repos/$GH_REPO/actions/runs/$run" --jq '.conclusion')" = success
+          test "$(gh api "repos/$GH_REPO/actions/runs/$run/artifacts" \
+            --jq '.artifacts[] | select(.id == 16616997051 and .expired == false) | .name')" = "$artifact"
+          gh run download "$run" --name "$artifact" --dir "$RUNNER_TEMP/personal-mac"
+          dmg="$RUNNER_TEMP/personal-mac/$artifact.dmg"
+          test -s "$dmg"
+          gh release upload "$tag" "$dmg"
