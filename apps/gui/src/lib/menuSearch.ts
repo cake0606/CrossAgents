@@ -1,3 +1,11 @@
+/** Only a complete Codex ID or a version and a family, never a fuzzy search term. */
+export function codexModelId(query: string): string | undefined {
+  const raw = query.trim().toLowerCase();
+  if (/^gpt-[a-z0-9][a-z0-9._-]{0,95}$/.test(raw)) return raw;
+  const parts = /^(?:gpt[ -]?)?(\d+\.\d+)[ -]?([a-z][a-z0-9-]{1,48})$/.exec(raw);
+  return parts ? `gpt-${parts[1]}-${parts[2]}` : undefined;
+}
+
 /** Keep matching options and their section headers, including disabled options. */
 export function filterMenu<T extends { kind: "item" | "header"; key: string; label: unknown; sub?: unknown; searchText?: string }>(items: readonly T[], query: string): T[] {
   const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);

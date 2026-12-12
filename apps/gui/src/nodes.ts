@@ -78,7 +78,7 @@ export function useNodePlugins(nodeId?: string | null) {
     (e) => e.type === "node.changed" || e.type === "plugin.changed" || e.type === "device.revoked",
     () => !!remoteId,
   );
-  return remoteId ? remote : local;
+  return remoteId ? { ...remote, ensure: remote.reload } : local;
 }
 
 /**

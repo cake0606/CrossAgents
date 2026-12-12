@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { filterMenu } from "./menuSearch.ts";
+import { codexModelId, filterMenu } from "./menuSearch.ts";
+
+test("Codex accepts full IDs and version + family searches, not arbitrary terms", () => {
+  for (const q of ["6.3astra", "6.3 Astra", "GPT-6.3-Astra"]) {
+    assert.equal(codexModelId(q), "gpt-6.3-astra");
+  }
+  for (const q of ["astra", "6.3", "gpt-", "--flag", "gpt-x --foo"]) {
+    assert.equal(codexModelId(q), undefined);
+  }
+});
 
 const items = [
   { kind: "header" as const, key: "h-claude", label: "Claude · 工作账号" },

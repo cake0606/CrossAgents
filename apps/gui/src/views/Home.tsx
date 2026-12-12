@@ -29,6 +29,7 @@ import * as draft from "../lib/draft";
 import { useQuota } from "./Quota";
 import { PRESETS, presetPolicy, type Preset } from "../lib/policy";
 import { ChipMenu, type MenuItem } from "../menu";
+import { codexModelId } from "../lib/menuSearch";
 import { mentionsFor, sessionMentionsFor, useMention } from "../mention";
 import { HeldSessionRefs, useSessionRefs } from "../sessionRef";
 import { QuestionCards } from "../questions";
@@ -46,7 +47,7 @@ const EFFORT_KEY = "crossagents.chatEffort";
 type Lead = { kind: "agent"; name: string } | ({ kind: "model" } & Choice);
 
 /** A model to run on, and which login of its vendor pays for it (absent: the default one). */
-type Choice = { plugin: string; model: string; account?: string };
+type Choice = { plugin: string; model: string; account?: string; manualNode?: string };
 
 /** The config a new agent on `choice` starts with: its account and reasoning effort. */
 const configFor = (choice: Choice, effort?: string) => ({ ...(choice.account ? { account: choice.account } : {}), ...(effort ? { effort } : {}) });
@@ -273,6 +274,10 @@ export function HomeView({
 
   const planners = here.filter((a) => a.role === "planner");
   const offered = (plugins.data ?? []).filter((p) => p.models.length > 0);
+  const canPick = (c: Choice) => offered.some((p) =>
+    p.name === c.plugin && (p.models.includes(c.model) ||
+      (p.name === "codex" && !p.models_pinned && c.manualNode === targetMachineKey &&
+        !p.all_models.includes(c.model) && (!c.account || accountsOf(p.name).some((a) => a.account.id === c.account)))));
   // The workspace whose sessions are offered: the picked one, or — for Work — the directory
   // the first planner works in, since a run starts there without picking a workspace chip.
   const baseLeadAgent = picked?.kind === "agent" ? planners.find((a) => a.name === picked.name) : planners[0];
@@ -336,7 +341,7 @@ export function HomeView({
     ? { kind: "agent", name: chosenSession.agent.name }
     : picked?.kind === "agent" && planners.some((a) => a.name === picked.name)
       ? picked
-      : picked?.kind === "model" && offered.some((p) => p.name === picked.plugin && p.models.includes(picked.model))
+      : picked?.kind === "model" && canPick(picked)
         ? resolveChoiceAccount(picked, allAccounts)
         : planners[0]
           ? { kind: "agent", name: planners[0].name }
@@ -356,7 +361,7 @@ export function HomeView({
   const chosenWorker = worker ? workers.find((a) => a.name === worker) : undefined;
   // A chat needs only a model: the remembered one if the hub still offers it, else the first.
   const chatModel: Choice | undefined =
-    chatPick && offered.some((p) => p.name === chatPick.plugin && p.models.includes(chatPick.model))
+    chatPick && canPick(chatPick)
       ? resolveChoiceAccount(chatPick, allAccounts)
       : offered[0]
         ? resolveChoiceAccount<Choice>({ plugin: offered[0].name, model: offered[0].models[0] }, allAccounts)
@@ -840,13 +845,32 @@ export function HomeView({
     ),
   ];
 
-  const chatItems = modelMenu(
-    (c) => same(chatModel, c),
-    (c) => {
-      setChatPick(c);
-      save(CHAT_MODEL_KEY, c);
-    },
-  );
+  const pickChat = (c: Choice) => {
+    setChatPick(c);
+    save(CHAT_MODEL_KEY, c);
+  };
+  const chatItems = modelMenu((c) => same(chatModel, c), pickChat);
+  const codexSearch = (query: string): MenuItem[] => {
+    const model = codexModelId(query);
+    const p = offered.find((p) => p.name === "codex");
+    if (!model || !p || (p.all_models.includes(model) && !p.models.includes(model))) return [];
+    const logins = accountsOf(p.name);
+    const ids = logins.length ? logins.map((a) => a.account.id) : [undefined];
+    return ids.flatMap((account): MenuItem[] => {
+      const listed = modelsFor(p, account).includes(model);
+      if (!listed && (p.models_pinned || p.all_models.includes(model))) return [];
+      const c: Choice = { plugin: p.name, model, account, ...(!listed && { manualNode: targetMachineKey }) };
+      return [{
+        kind: "item",
+        key: `codex/${account ?? ""}/${model}`,
+        icon: <VendorMark plugin={p} size={14} />,
+        label: choiceLabel(c),
+        sub: listed ? model : `手动指定 ${model} · CLI 未列出，可能不可用`,
+        subDir: "ltr",
+        onPick: () => mode === "chat" ? pickChat(c) : choose({ kind: "model", ...c }),
+      }];
+    });
+  };
   // A new session first, then the workspace's own; unusable ones stay listed, disabled, with
   // the reason (the hub's words for what holds a busy one).
   const importList = importable.data ?? [];
@@ -1159,6 +1183,9 @@ export function HomeView({
                   label={effortOn ? `${chipLabel(chatModel)} · ${effortLabel(effortOn)}` : chipLabel(chatModel)}
                   title={`${t("home.model")} · ${choiceLabel(chatModel)}${effortOn ? ` · ${effortLabel(effortOn)}` : ""}（Ctrl+Shift+M）`}
                   items={chatItems}
+                  onOpen={plugins.ensure}
+                  unmatched={codexSearch}
+                  searchPlaceholder="搜索模型、账号或输入 GPT 模型 ID…"
                   searchable
                   footer={effortFooter}
                   openSignal={modelOpenSignal}
@@ -1172,6 +1199,9 @@ export function HomeView({
                   label={leadAgent ? displayName(leadAgent) : lead.kind === "model" ? (effortOn ? `${chipLabel(lead)} · ${effortLabel(effortOn)}` : chipLabel(lead)) : ""}
                   title={leadAgent ? t("home.lead") : lead.kind === "model" ? `${t("home.lead")} · ${choiceLabel(lead)}（Ctrl+Shift+M）` : t("home.lead")}
                   items={leadItems}
+                  onOpen={plugins.ensure}
+                  unmatched={codexSearch}
+                  searchPlaceholder="搜索模型、账号或输入 GPT 模型 ID…"
                   searchable
                   footer={effortFooter}
                   openSignal={modelOpenSignal}

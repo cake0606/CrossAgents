@@ -79,6 +79,8 @@ export function ChipMenu({
   searchable,
   searchPlaceholder = "搜索模型、平台、账号…",
   emptyText = "没有匹配项",
+  onOpen,
+  unmatched,
   footer,
   openSignal,
 }: {
@@ -95,6 +97,8 @@ export function ChipMenu({
   searchable?: boolean;
   searchPlaceholder?: string;
   emptyText?: string;
+  onOpen?: () => void;
+  unmatched?: (query: string) => MenuItem[];
   /** Sticky footer docked at the bottom of the popup (e.g. reasoning effort pills). */
   footer?: ReactNode;
   /** Incrementing this number opens the menu programmatically (e.g. Ctrl+Shift+M). */
@@ -109,6 +113,7 @@ export function ChipMenu({
   const trigger = useRef<HTMLButtonElement>(null);
   const listId = useId();
   const visible = filterMenu(items, searchable ? query : "");
+  if (open && !visible.length && query.trim() && unmatched) visible.push(...unmatched(query.trim()));
   const picks = visible.filter((i): i is Extract<MenuItem, { kind: "item" }> => i.kind === "item");
   const activeCursor = cursor >= 0 && cursor < picks.length ? cursor : picks.findIndex((i) => !i.disabled);
 
@@ -177,12 +182,13 @@ export function ChipMenu({
   }, [open, activeCursor, query]);
 
   const show = useCallback(() => {
+    onOpen?.();
     setQuery("");
     const all = items.filter((i) => i.kind === "item");
     const on = all.findIndex((i) => i.on && !i.disabled);
     setCursor(on >= 0 ? on : all.findIndex((i) => !i.disabled));
     setOpen(true);
-  }, [items]);
+  }, [items, onOpen]);
   const lastSignal = useRef(openSignal ?? 0);
   useEffect(() => {
     if (openSignal && openSignal !== lastSignal.current) {

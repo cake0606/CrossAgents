@@ -14,6 +14,7 @@ import { cursorMode, reasoningModels, usesVariantReasoning } from "./lib/reasoni
 import { ReasoningPicks } from "./reasoningPicks";
 import { useQuota } from "./views/Quota";
 import { ChipMenu, type MenuItem } from "./menu";
+import { codexModelId } from "./lib/menuSearch";
 
 export function ModelEffortPicks({ agent }: { agent: Agent }) {
   const plugins = useNodePlugins(agent.node);
@@ -116,6 +117,19 @@ export function ModelEffortPicks({ agent }: { agent: Agent }) {
         label={label ? `${modelLabel} · ${label}` : modelLabel}
         title={`模型：${agent.model ?? "插件默认"}${label ? ` · 推理 ${label}` : ""} · 下一轮起生效（Ctrl+Shift+M）`}
         items={modelItems}
+        onOpen={plugins.ensure}
+        searchPlaceholder={agent.plugin === "codex" ? "搜索或输入 GPT 模型 ID…" : undefined}
+        unmatched={(query) => {
+          const model = codexModelId(query);
+          if (!model || info?.name !== "codex") return [];
+          if (list.includes(model)) return [toItem(model)];
+          if (info.models_pinned || info.all_models.includes(model)) return [];
+          return [{
+            kind: "item", key: model, label: `手动指定 ${model}`,
+            sub: "CLI 未列出，可能不可用", subDir: "ltr",
+            onPick: () => pickModel(model),
+          }];
+        }}
         searchable
         footer={effortFooter}
         openSignal={openSignal}

@@ -19,7 +19,7 @@ min_version = "0.100.0"
 verified = ["0.158", "0.166"]
 
 [models]
-# No list of its own: Codex reads the models it offers from its own `models_cache.json`.
+# Ask the account's CLI for its catalog; models_cache.json is the offline fallback.
 efforts = ["low", "medium", "high"]
 
 [locate]

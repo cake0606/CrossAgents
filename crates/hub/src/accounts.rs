@@ -1283,7 +1283,11 @@ impl Accounts {
     }
 
     pub async fn models(&self, id: &str) -> Result<Vec<crossagents_core::ModelInfo>, CoreError> {
-        let account = self.store().get_account(id).await?;
+        let mut account = self.store().get_account(id).await?;
+        if self.is_at_risk(id) {
+            return Ok(Vec::new());
+        }
+        account.egress = Some(self.egress_for(&account));
         let models = self.provider(&account.provider)?.models(&account).await;
         for model in &models {
             self.store()
@@ -1303,8 +1307,12 @@ impl Accounts {
             return Vec::new();
         };
         let mut models: Vec<String> = Vec::new();
-        for account in accounts.into_iter().filter(|a| a.provider == plugin) {
+        for mut account in accounts.into_iter().filter(|a| a.provider == plugin) {
+            if self.is_at_risk(&account.id) {
+                continue;
+            }
             let identity = model_identity(&account);
+            account.egress = Some(self.egress_for(&account));
             let mut reads = self.model_reads.lock().unwrap();
             if reads
                 .entries

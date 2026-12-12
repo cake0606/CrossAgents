@@ -227,7 +227,7 @@ export function cachedPlugin(name: string): PluginInfo | undefined {
 export function usePlugins() {
   const state = useSyncExternalStore(pluginCatalog.subscribe, pluginCatalog.snapshot);
   useEffect(() => { if (status === "connected") pluginCatalog.ensure(); }, []);
-  return { ...state, reload: refreshPlugins };
+  return { ...state, reload: refreshPlugins, ensure: pluginCatalog.ensure };
 }
 
 /**
