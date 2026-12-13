@@ -268,7 +268,9 @@ npm run preview:mock       # 无需启动 hub，在浏览器中使用内置 Mock
 npm run tauri:bundle       # 打包 Tauri 桌面客户端（含随附 hub）
 ```
 
-个人分支打包：在仓库根目录运行 `npm --prefix apps/gui run tauri:bundle -- --personal`。Windows 安装包在 `apps/gui/src-tauri/target/release/bundle/nsis/`，应用名为 **CrossAgents Personal**，使用独立的 `~/.crossagents-personal/`。没有配置更新源的旧版需要覆盖安装一次 Personal 签名版；此后用「设置 → 关于 → 检查更新」更新桌面和随附的 Personal Hub，不使用单独的「Hub 远程升级」替代它。
+个人分支打包：在仓库根目录运行 `npm --prefix apps/gui run tauri:bundle -- --personal`。Windows 安装包在 `apps/gui/src-tauri/target/release/bundle/nsis/`，应用名为 **CrossAgents Personal**，使用独立的 `~/.crossagents-personal/`。
+
+**Windows Personal 0.3.38 起更换了更新签名公钥。** 使用旧公钥或没有配置更新源的用户，请从 [Personal 发布页](https://github.com/cake0606/CrossAgents/releases) 下载 0.3.38 或更新的 Personal 签名安装包，覆盖安装到原目录，不要卸载或清除应用数据。此后用「设置 → 关于 → 检查更新」更新桌面和随附的 Personal Hub，不使用单独的「Hub 远程升级」替代它。
 
 发布签名版时，在 Personal 分支递增桌面/CLI 版本（Hub 有改动时也要递增 Hub 版本），将 Personal 签名私钥存放在 `~/.tauri/crossagents-personal.key`，再在打包命令后加 `--personal-update`。用 `apps/gui/scripts/tauri-update-manifest.mjs` 生成 `personal-latest.json`，平台参数为 `windows-x86_64=<签名安装包>`，下载目录为 GitHub Releases 对应的 `personal-v<版本>`。将安装包、`.sig` 和清单上传到 `cake0606/CrossAgents` 的同一个草稿后，再将该版本发布为 Latest。不要使用发布上游官方版的 `scripts/release.mjs`。
 
