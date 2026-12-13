@@ -1,3 +1,4 @@
+import { usePreviewFollow } from "../previewSelection";
 import { Scale } from "lucide-react";
 import { CouncilModal } from "../CouncilModal";
 import { writeClipboard } from "../lib/clipboard";
@@ -129,6 +130,7 @@ export type RoundMark = { id: string; n: number; title: string; status: RunStatu
  * `rounds` draws a separator where each of a work group's rounds began.
  */
 export function SessionView({
+  previewActive = false,
   name,
   onClose,
   onClosePane,
@@ -154,13 +156,24 @@ export function SessionView({
   /** What the side slot's drawer calls itself when the rail does not fit. */
   sideLabel?: string;
   rounds?: RoundMark[];
+  previewActive?: boolean;
 }) {
   const { transcript, error, reload } = useSession(name);
+  usePreviewFollow(transcript, previewActive);
   const tree = useRunTree();
   const agents = useAgents();
   const [draft, setDraft] = useState("");
   const [councilOpen, setCouncilOpen] = useState(false);
   const agentId = transcript?.agent.id;
+  useEffect(() => {
+    if (!previewActive || !agentId) return;
+    const quote = (event: Event) => {
+      const { agent, text } = (event as CustomEvent<{ agent: string; text: string }>).detail;
+      if (agent === agentId || agent === name) setDraft(prev => (prev ? prev + "\n" : "") + text);
+    };
+    window.addEventListener("preview-quote", quote);
+    return () => window.removeEventListener("preview-quote", quote);
+  }, [agentId, name, previewActive]);
   const ledRuns = useRunsLedBy(agentId);
   const execution = useHubData(
     () => agentId ? api.agentExecution(agentId) : Promise.resolve(null),

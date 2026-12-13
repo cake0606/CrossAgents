@@ -108,6 +108,7 @@
   {"method":"GET","path":"^/v1/(agents/[^/]+|runs/[^/]+(/tasks/[^/]+)?)/files/(tree|content|status|search)$","level":"read","note":"Files of a scope: a session's cwd, a run's checkout, a task's worktree."},
   {"method":"POST","path":"^/v1/(agents/[^/]+|runs/[^/]+(/tasks/[^/]+)?)/files/resolve$","level":"read"},
   {"method":"GET","path":"^/v1/agents/[^/]+/files/image$","level":"read","note":"An image a tool call named by path, for a thumbnail (agents only: it is the agent's cwd)."},
+  {"method":"GET","path":"^/v1/agents/[^/]+/files/preview$","level":"read","note":"Live preview revision or a rendered page."},
   {"method":"GET","path":"^/v1/agents/[^/]+/files/media$","level":"read","note":"Media or document bytes (image, audio, video, PDF, text, file) referenced in an agent reply, with optional chunking."},
   {"method":"GET","path":"^/v1/search/sessions$","level":"read","note":"Full-text search across user inputs, assistant replies and topics of all conversations."},
   {"method":"GET","path":"^/v1/council$","level":"read","note":"List recent multi-model council consultations."},

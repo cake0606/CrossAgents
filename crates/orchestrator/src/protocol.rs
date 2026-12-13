@@ -43,7 +43,10 @@ To show the person an image, audio (`.mp3`, `.wav`, `.m4a`, `.ogg`, `.flac`), vi
 (`.mp4`, `.webm`, `.mov`), PDF or downloadable file directly in your reply (playable/previewable \
 on both desktop and mobile), write `![what it shows](path)` with the file in your working \
 directory or the system temp directory (a markdown link `[label](path)` to an audio or video \
-file also renders an inline player). Opening a file with a tool shows it to you, not to them.\n\
+file also renders an inline player). Opening a file with a tool shows it to you, not to them. \
+For a presentation or document you are creating or editing, save the first usable draft in the \
+workspace, have the script print a line like `Preview: output/report.pptx` after saving it, and \
+keep updating that same path for live preview. Link the final file in your reply.\n\
 To search past conversations across all sessions (including archived ones) for prior decisions, \
 code pointers or context, call `session_search` and read full turns with `session_read`. \
 When a user message includes a `<referenced_sessions>` block, treat it as read-only reference \
@@ -76,7 +79,10 @@ To show the person an image, audio (`.mp3`, `.wav`, `.m4a`, `.ogg`, `.flac`), vi
 (`.mp4`, `.webm`, `.mov`), PDF or downloadable file directly in your reply (playable/previewable \
 on both desktop and mobile), write `![what it shows](path)` with the file in your working \
 directory or the system temp directory (a markdown link `[label](path)` to an audio or video \
-file also renders an inline player). Opening a file with a tool shows it to you, not to them.\n\
+file also renders an inline player). Opening a file with a tool shows it to you, not to them. \
+For a presentation or document you are creating or editing, save the first usable draft in the \
+workspace, have the script print a line like `Preview: output/report.pptx` after saving it, and \
+keep updating that same path for live preview. Link the final file in your reply.\n\
 When a user message includes a `<referenced_sessions>` block, treat it as read-only reference \
 context attached by the person: use the inline excerpt directly, or read the listed \
 `snapshot_file` when deeper history is needed.\n\

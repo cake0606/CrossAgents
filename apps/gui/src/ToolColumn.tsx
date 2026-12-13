@@ -21,6 +21,7 @@ import { board, countdown, elapsed, watchOn, withoutReminder, type Split } from 
 import { CommitGraphView } from "./commitgraph";
 import { ChangeStat, DiffView } from "./diffview";
 import { useEventLog } from "./eventlog";
+import { PreviewPane } from "./PreviewPane";
 import { FilesPane } from "./FileViewer";
 import type { HubEvent } from "./hub";
 import { parseDiff } from "./lib/diff";
@@ -109,8 +110,9 @@ function PaneBody({ kind, follow, target, routeTask, routeRun }: { kind: PaneKin
   const safeTarget = useSafeTarget(follow, target);
   const agent = safeTarget?.agent ?? follow;
   return (
-    <div className={`tool-body ${kind === "graph" ? "tool-body-graph" : kind === "files" ? "tool-body-files" : ""}`}>
+    <div className={`tool-body ${kind === "graph" ? "tool-body-graph" : (kind === "files" || kind === "preview") ? "tool-body-files" : ""}`}>
       {kind === "changes" && (agent ? <ChangesPane key={agent} agent={agent} target={target?.agent === agent ? target : null} /> : <Blank text="打开一个会话，这里显示它每一轮改了什么。" />)}
+      {kind === "preview" && (agent ? <PreviewPane key={agent} agent={agent} /> : <Blank text="打开会话后可预览工作目录中的文件。" />)}
       {kind === "files" &&
         (routeRun ? (
           <FilesPane key={routeRun} scope={{ kind: "run", run: routeRun }} />

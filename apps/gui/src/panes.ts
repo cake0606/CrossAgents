@@ -20,7 +20,7 @@ import { useSyncExternalStore } from "react";
 import { closeTab, dockOf, moveTab, restoreDocks, showTab, type DockId, type Docks } from "./lib/docks.ts";
 import { extensionOfTab, filterDockTabs, isExtTab, type ExtTab } from "./extensions/tabs.ts";
 
-export type PaneKind = "changes" | "files" | "task" | "activity" | "events" | "graph" | "background";
+export type PaneKind = "changes" | "files" | "preview" | "task" | "activity" | "events" | "graph" | "background";
 /** A terminal's tab, by its id in the hub. */
 export type TermTab = `term:${string}`;
 /** A built-in browser tab (browser.tsx): its page is the `<id>`, the tab is `web:<id>`. */
@@ -34,7 +34,7 @@ export const termTab = (id: string): TermTab => `term:${id}`;
 export const isWebTab = (tab: TabId): tab is WebTab => tab.startsWith("web:");
 export const webTab = (id: string): WebTab => `web:${id}`;
 export type DockTarget = DockId;
-const LABELS: Record<PaneKind, string> = { changes: "改动", files: "文件", task: "任务", activity: "活动", events: "事件流", graph: "提交图", background: "后台" };
+const LABELS: Record<PaneKind, string> = { changes: "改动", files: "文件", preview: "预览", task: "任务", activity: "活动", events: "事件流", graph: "提交图", background: "后台" };
 /** Raw hub events: shown by the dev server and `preview:mock`, not by a packaged build. */
 export const DEBUG_PANES = __BUILD__.dev || __MOCK__;
 /** What the tool column's menu offers, in order. */

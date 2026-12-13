@@ -553,7 +553,7 @@ fn is_ignored_name(name: &str) -> bool {
     )
 }
 
-async fn resolve_remote_agent_node(
+pub(crate) async fn resolve_remote_agent_node(
     state: &AppState,
     agent: &Agent,
 ) -> Result<(RemoteNodeInfo, String, bool), AppError> {

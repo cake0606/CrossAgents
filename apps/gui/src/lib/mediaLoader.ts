@@ -75,8 +75,9 @@ export async function loadAgentMedia(
   agent: string,
   path: string,
   onProgress?: (loaded: number, total: number) => void,
+  version?: string,
 ): Promise<LoadedMedia> {
-  const key = mediaCacheKey(agent, path);
+  const key = version ? JSON.stringify([agent, path, version]) : mediaCacheKey(agent, path);
   const hit = getCachedMedia(key);
   if (hit) return hit;
 
@@ -104,6 +105,9 @@ export async function loadAgentMedia(
       if (chunk.eof || decoded.byteLength === 0 || offset >= total) break;
     }
 
+    if (version && (offset !== total || (await api.agentPreview(agent, path)).version !== version)) {
+      throw new Error("文件已更新，请重新获取");
+    }
     const blob = new Blob(parts, { type: mime });
     const url = URL.createObjectURL(blob);
     let text: string | undefined;

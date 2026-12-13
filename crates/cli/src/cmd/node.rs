@@ -347,6 +347,7 @@ impl DriverSource for LocalRegistrySource {
 /// Shared execution-node runtime context backed by the machine's local store, accounts,
 /// plugins, terminals, and git workspace provider.
 struct NodeRuntime {
+    previews: crossagents_hub::preview::Previews,
     default_cwd: PathBuf,
     paths: Paths,
     plugins: Arc<PluginRegistry>,
@@ -423,6 +424,7 @@ fn node_capabilities() -> Vec<String> {
         CAPABILITY_PLUGIN_OPS.into(),
         CAPABILITY_TERMINAL.into(),
         CAPABILITY_WORKSPACES.into(),
+        crossagents_hub::preview::CAPABILITY.into(),
     ]
 }
 
@@ -808,6 +810,7 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
         .context("cannot build HTTP client")?;
 
     let node_rt = Arc::new(NodeRuntime {
+        previews: Default::default(),
         default_cwd: default_cwd.clone(),
         paths: paths.clone(),
         plugins: plugins.clone(),
@@ -1100,6 +1103,21 @@ pub async fn execute_op(default_cwd: &Path, op: NodeRpcOp) -> NodeRpcReply {
         NodeRpcOp::Exec(req) => to_reply(exec_local(default_cwd, req).await),
         NodeRpcOp::ReadFile(req) => to_reply(read_local(default_cwd, req)),
         NodeRpcOp::ReadMedia(req) => to_reply(read_media_local(default_cwd, req)),
+        NodeRpcOp::Preview {
+            cwd,
+            path,
+            version,
+            page,
+            thumbnail,
+        } => {
+            let root = resolve_path(default_cwd, &cwd);
+            to_reply(
+                crossagents_hub::preview::Previews::default()
+                    .read(&root, &path, version, page, thumbnail)
+                    .await
+                    .map_err(Into::into),
+            )
+        }
         NodeRpcOp::WriteFile(req) => to_reply(write_local(default_cwd, req)),
         NodeRpcOp::EditFile(req) => to_reply(edit_local(default_cwd, req)),
         NodeRpcOp::ListFiles(req) => to_reply(list_local(default_cwd, req)),
@@ -1120,6 +1138,21 @@ async fn execute_op_with_runtime(rt: &Arc<NodeRuntime>, op: NodeRpcOp) -> NodeRp
         NodeRpcOp::Exec(req) => to_reply(exec_local(&rt.default_cwd, req).await),
         NodeRpcOp::ReadFile(req) => to_reply(read_local(&rt.default_cwd, req)),
         NodeRpcOp::ReadMedia(req) => to_reply(read_media_local(&rt.default_cwd, req)),
+        NodeRpcOp::Preview {
+            cwd,
+            path,
+            version,
+            page,
+            thumbnail,
+        } => {
+            let root = resolve_path(&rt.default_cwd, &cwd);
+            to_reply(
+                rt.previews
+                    .read(&root, &path, version, page, thumbnail)
+                    .await
+                    .map_err(Into::into),
+            )
+        }
         NodeRpcOp::WriteFile(req) => to_reply(write_local(&rt.default_cwd, req)),
         NodeRpcOp::EditFile(req) => to_reply(edit_local(&rt.default_cwd, req)),
         NodeRpcOp::ListFiles(req) => to_reply(list_local(&rt.default_cwd, req)),

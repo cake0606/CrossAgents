@@ -34,6 +34,7 @@ pub mod media;
 pub mod models;
 pub mod notices;
 pub mod paths;
+pub mod preview;
 pub mod plugin_trust;
 pub mod prices;
 pub mod refresh;
@@ -462,6 +463,7 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
         paths.home.join("jobs"),
     ));
     let state = Arc::new(api::AppState {
+        previews: Default::default(),
         devices: Default::default(),
         extensions: extensions.clone(),
         runner: extension_runner.clone(),

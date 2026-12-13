@@ -4394,6 +4394,13 @@ pub enum NodeRpcOp {
     Exec(NodeExecRequest),
     ReadFile(NodeReadFileRequest),
     ReadMedia(NodeReadMediaRequest),
+    Preview {
+        cwd: String,
+        path: String,
+        version: Option<String>,
+        page: Option<u32>,
+        thumbnail: bool,
+    },
     WriteFile(NodeWriteFileRequest),
     EditFile(NodeEditFileRequest),
     ListFiles(NodeListFilesRequest),

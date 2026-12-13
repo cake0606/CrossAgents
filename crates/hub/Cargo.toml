@@ -34,6 +34,7 @@ regex = "1.13"
 reqwest = { workspace = true, features = ["rustls"] }
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
@@ -49,9 +50,6 @@ netdev = "0.46"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-
-[dev-dependencies]
-tempfile.workspace = true
 
 # A stand-in extension tool for tests/extensions_runner.rs; `cargo test` builds it.
 [[example]]

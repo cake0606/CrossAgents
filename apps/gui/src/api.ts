@@ -738,6 +738,16 @@ export const api = {
    * directory or the system temp directory; anything else is an ApiError with the reason. */
   agentImage: (key: string, path: string) =>
     request<ImageContent>("GET", `/v1/agents/${enc(key)}/files/image?path=${enc(path)}`),
+  /** Omit the page for a metadata-only revision probe. */
+  agentPreview: (key: string, path: string, version?: string, page?: number, thumbnail = false) => {
+    const q = new URLSearchParams({ path });
+    if (version && page) {
+      q.set("version", version);
+      q.set("page", String(page));
+      if (thumbnail) q.set("thumbnail", "true");
+    }
+    return request<{ version: string; pages?: number; jpeg?: string }>("GET", `/v1/agents/${enc(key)}/files/preview?${q}`);
+  },
   /** Any supported media or document (image, audio, video, PDF, text, file) referenced in a
    * reply, fetched in base64 chunks so local desktop, remote desktop and mobile clients all play
    * or preview it directly without local filesystem access. */

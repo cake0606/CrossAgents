@@ -79,6 +79,7 @@ const MESSAGE_BODY_LIMIT: usize =
     crossagents_api_types::MAX_ATTACHMENTS_TOTAL / 3 * 4 + 1024 * 1024;
 
 pub struct AppState {
+    pub previews: crate::preview::Previews,
     pub devices: crate::devices::Devices,
     pub extensions: Arc<crate::extensions::Registry>,
     /// Runs extension tools and holds the tokens issued to them.
@@ -308,6 +309,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/agents/{key}/files/search", get(agent_files_search))
         .route("/v1/agents/{key}/files/image", get(agent_files_image))
         .route("/v1/agents/{key}/files/media", get(agent_files_media))
+        .route("/v1/agents/{key}/files/preview", get(agent_preview))
         .route("/v1/agents/{key}/files/resolve", post(agent_files_resolve))
         .route("/v1/runs/{key}/files/tree", get(run_files_tree))
         .route("/v1/runs/{key}/files/content", get(run_files_content))
@@ -4296,6 +4298,56 @@ async fn agent_files_image(
         size: bytes.len() as u64,
         data: STANDARD.encode(&bytes),
     }))
+}
+
+#[derive(Deserialize)]
+struct PreviewQuery {
+    path: String,
+    version: Option<String>,
+    page: Option<u32>,
+    #[serde(default)]
+    thumbnail: bool,
+}
+
+async fn agent_preview(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Query(q): Query<PreviewQuery>,
+) -> ApiResult<Json<crate::preview::Preview>> {
+    let agent = state.store().get_agent(&AgentKey::parse(&key)).await?;
+    if crate::runtime::is_remote_agent(&agent) {
+        let (node, cwd, _) = crate::api_nodes::resolve_remote_agent_node(&state, &agent).await?;
+        if !node
+            .capabilities
+            .iter()
+            .any(|c| c == crate::preview::CAPABILITY)
+        {
+            return Err(AppError::bad_request("请升级远程节点以支持实时预览"));
+        }
+        let op = crossagents_api_types::NodeRpcOp::Preview {
+            cwd,
+            path: q.path,
+            version: q.version,
+            page: q.page,
+            thumbnail: q.thumbnail,
+        };
+        return Ok(Json(
+            state
+                .remote_nodes
+                .call(&node.id, op, Duration::from_secs(28))
+                .await?,
+        ));
+    }
+    let root = state
+        .orchestrator
+        .files_root(FilesScope::Agent(&agent))
+        .await?;
+    Ok(Json(
+        state
+            .previews
+            .read(&root, &q.path, q.version, q.page, q.thumbnail)
+            .await?,
+    ))
 }
 
 #[derive(Debug, Deserialize, Default)]

@@ -387,6 +387,26 @@ fn handle_mock_node_op(root: &std::path::Path, op: NodeRpcOp) -> NodeRpcReply {
                 error: None,
             }
         }
+        NodeRpcOp::Preview {
+            cwd,
+            path,
+            version,
+            page,
+            thumbnail,
+        } => {
+            assert_eq!(std::path::Path::new(&cwd), root);
+            assert_eq!(path, "slides.pptx");
+            assert_eq!(version.as_deref(), Some("node-version"));
+            assert_eq!(page, Some(2));
+            assert!(thumbnail);
+            NodeRpcReply {
+                ok: true,
+                payload: Some(
+                    serde_json::json!({"version":"node-version", "pages":3,"jpeg":"YWJj"}),
+                ),
+                error: None,
+            }
+        }
         NodeRpcOp::ReadMedia(req) => {
             match crossagents_hub::media::locate(std::path::Path::new(&req.cwd), None, &req.path)
                 .and_then(|abs| {
@@ -1171,6 +1191,36 @@ async fn remote_agent_files_and_node_dirs_end_to_end() {
     assert_eq!(resolved.entries[0].path.as_deref(), Some("src/main.rs"));
     assert_eq!(resolved.entries[0].kind, Some(FileKind::File));
     assert_eq!(resolved.entries[1].path, None);
+
+    // No local slides.pptx exists: an old node must fail clearly, then the
+    // advertised capability routes the requested page and revision to the node.
+    let url = format!(
+        "{base}/v1/agents/{}/files/preview?path=slides.pptx&version=node-version&page=2&thumbnail=true",
+        agent.id
+    );
+    let legacy = http.get(&url).bearer_auth(&hub.token).send().await.unwrap();
+    assert_eq!(legacy.status().as_u16(), 400);
+    http.post(format!("{base}/v1/node/snapshot"))
+        .bearer_auth(&node_token)
+        .json(&serde_json::json!({"capabilities":["document_preview"]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let preview = http
+        .get(&url)
+        .bearer_auth(&hub.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<crossagents_hub::preview::Preview>()
+        .await
+        .unwrap();
+    assert_eq!(preview.pages, Some(3));
+    assert_eq!(preview.jpeg.as_deref(), Some("YWJj"));
 
     // Path traversal must be refused.
     let bad_tree = http

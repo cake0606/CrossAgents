@@ -4,6 +4,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Download, Eye, FileAudio, FileText, FileVideo, Film, File as FileIcon, Loader2, Play, X } from "lucide-react";
+import { selectPreview } from "./previewSelection";
+import { previewKind } from "./lib/preview";
 import { CopyButton } from "./components";
 import { bytes, type Kind } from "./lib/attachments";
 import {
@@ -334,6 +336,11 @@ export function MediaCard({
           </span>
         </div>
         <div className="media-actions">
+          {source.kind === "agentMedia" && previewKind(source.path) && (
+            <button type="button" className="ghost small" onClick={() => selectPreview(source.agent, source.path)}>
+              <Eye size={13} />预览
+            </button>
+          )}
           <button type="button" className="ghost small" onClick={() => void handleDownload()} disabled={loading}>
             {loading ? <Loader2 size={13} className="spin" /> : <Download size={13} />}
             <span>下载</span>

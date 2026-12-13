@@ -3342,3 +3342,51 @@ async fn session_background_jobs_run_and_can_be_listed_and_cancelled() {
         crossagents_api_types::SessionJobStatus::Cancelled
     );
 }
+
+#[tokio::test]
+async fn preview_probes_are_confined_and_skip_obsolete_conversions() {
+    let t = TestHub::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    std::fs::write(dir.path().join("other.pdf"), b"other").unwrap();
+    std::fs::write(ws.join("deck.pptx"), b"unfinished").unwrap();
+    std::fs::write(ws.join("script.sh"), b"never executed").unwrap();
+    painter(&t, &ws).await;
+    let route = "/v1/agents/painter/files/preview?path=";
+    for (path, expected) in [
+        ("../other.pdf", 403),
+        ("script.sh", 400),
+        ("missing.pdf", 404),
+        ("deck.pptx&page=0", 400),
+    ] {
+        let r = t.get(&format!("{route}{path}")).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), expected, "{path}");
+    }
+    let deck = format!("{route}deck.pptx");
+    let first: Value = t.get(&deck).send().await.unwrap().json().await.unwrap();
+    let old = first["version"].as_str().unwrap();
+    assert!(first.get("jpeg").is_none());
+    std::fs::write(ws.join("deck.pptx"), b"still being saved").unwrap();
+    let stale: Value = t
+        .get(&format!("{deck}&page=1&version={old}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let new = stale["version"].as_str().unwrap();
+    assert_ne!(old, new);
+    assert!(stale.get("jpeg").is_none());
+    let r = t
+        .get(&format!("{deck}&page=1&version={new}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    t.hub.shutdown();
+    let _ = t.hub.wait().await;
+}

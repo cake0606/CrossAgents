@@ -15,6 +15,8 @@ import { DocLinksProvider, FileScopeProvider, Prose } from "./components";
 import { resolvePath } from "./fileResolve";
 import { highlight, langOf, type Lang } from "./lib/highlight";
 import { baseOf, changeIndex, changeMark, currentHeading, dirOf, outlineOf, type ChangeMark, type Heading } from "./lib/files";
+import { binaryPreview } from "./lib/preview";
+import { selectPreview } from "./previewSelection";
 import "./files.css";
 
 export type OpenFile = { scope: FileScope; path: string; line?: number };
@@ -444,6 +446,10 @@ function usePaneBrowser(scope: FileScope, saved?: PaneSaved) {
 
   /** An `.html` file is a page, not source: it opens in a browser tab (browser.tsx). */
   const openPath = (path: string, at?: number) => {
+    if (scope.kind === "agent" && binaryPreview(path)) {
+      selectPreview(scope.agent, path);
+      return;
+    }
     if (isHtmlPath(path) && browserAvailable()) {
       void openBrowserFile(scope, path).catch(() => showInPane(path, at));
       return;

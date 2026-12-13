@@ -88,7 +88,8 @@ export function fileLinkTarget(href: string): FileTarget | undefined {
   // `javascript:1` would split into `javascript` and a line: a scheme-looking word with only a
   // number after it is a file only when it looks like one.
   if (!DRIVE.test(text) && SCHEME.test(text) && !/[./\\]/.test(target.path)) return undefined;
-  if (/[<>"|*?\s]/.test(target.path)) return undefined;
+  // A Markdown destination may encode spaces as %20 (e.g. a named deck).
+  if (/\s/.test(raw) || /[<>"|*?]/.test(target.path)) return undefined;
   return target;
 }
 
