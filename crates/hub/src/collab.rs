@@ -66,6 +66,14 @@ impl AgentTokens {
         token
     }
 
+    /// The previous session's credential, only when it is unambiguous.
+    async fn existing(&self, agent: AgentId) -> Option<String> {
+        let map = self.by_token.read().await;
+        let mut matches = map.iter().filter(|(_, id)| **id == agent);
+        let (token, _) = matches.next()?;
+        matches.next().is_none().then(|| token.clone())
+    }
+
     /// Keeps only the tokens of `agents` (the ones still running).
     pub async fn retain(&self, agents: &std::collections::HashSet<AgentId>) {
         let mut map = self.by_token.write().await;
@@ -149,13 +157,47 @@ fn with_project_env(
     account
 }
 
+fn add_session_env(agent_env: &mut Vec<(String, String)>, url: String, token: String) {
+    if !agent_env
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(URL_ENV))
+    {
+        agent_env.push((URL_ENV.to_owned(), url));
+    }
+    if !agent_env
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(TOKEN_ENV))
+    {
+        agent_env.push((TOKEN_ENV.to_owned(), token));
+    }
+}
+
 #[async_trait]
 impl SessionSetup for CollabSetup {
     async fn environment(&self, agent: &Agent) -> Result<Vec<(String, String)>, CoreError> {
         self.agent_env(agent).await
     }
 
-    async fn prepare(&self, agent: &Agent, mcp_supported: bool) -> Result<SessionExtras, CoreError> {
+    async fn adoption_environment(
+        &self,
+        agent: &Agent,
+    ) -> Result<Vec<(String, String)>, CoreError> {
+        let mut env = self.agent_env(agent).await?;
+        if !crate::runtime::is_remote_agent(agent)
+            && !self.mcp_command.is_empty()
+            && let Some(url) = self.url.get()
+            && let Some(token) = self.tokens.existing(agent.id).await
+        {
+            add_session_env(&mut env, url.clone(), token);
+        }
+        Ok(env)
+    }
+
+    async fn prepare(
+        &self,
+        agent: &Agent,
+        mcp_supported: bool,
+    ) -> Result<SessionExtras, CoreError> {
         let remote = crate::runtime::is_remote_agent(agent);
         let agent_env = if remote {
             // Remote nodes run their own local CLIs, logins, proxies and filesystem.
@@ -242,18 +284,7 @@ impl SessionSetup for CollabSetup {
         // jobs via `crossagents exec --bg -- <cmd>`.
         let mut agent_env = agent_env;
         if !remote {
-            if !agent_env
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case(URL_ENV))
-            {
-                agent_env.push((URL_ENV.to_owned(), url));
-            }
-            if !agent_env
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case(TOKEN_ENV))
-            {
-                agent_env.push((TOKEN_ENV.to_owned(), token));
-            }
+            add_session_env(&mut agent_env, url, token);
         }
         let mcp_servers = if mcp_supported {
             let mut servers = vec![McpServerSpec {

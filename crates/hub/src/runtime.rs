@@ -30,12 +30,22 @@ pub trait SessionSetup: Send + Sync {
     /// Prepares per-session extras for `agent`. `mcp_supported` comes from the resolved driver's
     /// `capabilities().mcp` so drivers without per-session MCP (e.g. `antigravity-native`) get a
     /// matching guide without unmounted MCP tool docs.
-    async fn prepare(&self, agent: &Agent, mcp_supported: bool) -> Result<SessionExtras, CoreError>;
+    async fn prepare(&self, agent: &Agent, mcp_supported: bool)
+    -> Result<SessionExtras, CoreError>;
 
     /// Only the environment of [`Self::prepare`], for taking a running session over
     /// (nothing new is issued for it).
     async fn environment(&self, agent: &Agent) -> Result<Vec<(String, String)>, CoreError> {
         Ok(self.prepare(agent, true).await?.env)
+    }
+
+    /// Reconstruct a local process key without issuing new credentials.
+    /// Terminal resume and other callers of environment() must not get session tokens.
+    async fn adoption_environment(
+        &self,
+        agent: &Agent,
+    ) -> Result<Vec<(String, String)>, CoreError> {
+        self.environment(agent).await
     }
 
     /// How the agent's permission requests are decided: an override of its policy and a
@@ -904,7 +914,7 @@ impl Runtime {
         };
         // The same environment as at its start: it names the process to take over.
         let env = match &self.setup {
-            Some(setup) => setup.environment(agent).await?,
+            Some(setup) => setup.adoption_environment(agent).await?,
             None => Vec::new(),
         };
         let (permission, permissions) = match &self.setup {
@@ -931,8 +941,7 @@ impl Runtime {
         else {
             return Ok(false);
         };
-        let diff_dir = (!is_remote_agent(agent)
-            && !resolved.driver.capabilities().structured_diff)
+        let diff_dir = (!is_remote_agent(agent) && !resolved.driver.capabilities().structured_diff)
             .then(|| agent.cwd.clone());
         self.install(
             agent.id,
@@ -5453,7 +5462,10 @@ mod tests {
             fn session_id(&self) -> &str {
                 "rec-1"
             }
-            async fn prompt(&self, _text: &str) -> Result<crossagents_core::TurnOutcome, CoreError> {
+            async fn prompt(
+                &self,
+                _text: &str,
+            ) -> Result<crossagents_core::TurnOutcome, CoreError> {
                 Ok(crossagents_core::TurnOutcome {
                     stop_reason: StopReason::EndTurn,
                     turn_id: None,

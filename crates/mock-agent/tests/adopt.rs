@@ -56,9 +56,20 @@ fn config(paths: &Paths, builtin_node: bool) -> HubConfig {
 async fn start(home: tempfile::TempDir, builtin_node: bool) -> TestHub {
     let paths = Paths::new(home.path());
     let permit = hub_permit().await;
-    let hub = crossagents_hub::start(config(&paths, builtin_node))
-        .await
-        .unwrap();
+    let mut settings = config(&paths, builtin_node);
+    // A real center uses a stable URL and gives local sessions scoped credentials.
+    let port_file = home.path().join("test-center-port");
+    if let Ok(port) = std::fs::read_to_string(&port_file) {
+        settings.port = port.parse().unwrap();
+        settings.mcp_command = Some(vec![
+            crossagents_hub_bin().display().to_string(),
+            "mcp".into(),
+        ]);
+    }
+    let hub = crossagents_hub::start(settings).await.unwrap();
+    if port_file.exists() {
+        std::fs::write(port_file, hub.addr.port().to_string()).unwrap();
+    }
     let base = format!("http://{}", hub.addr);
     TestHub {
         hub,
@@ -200,9 +211,35 @@ async fn a_turn_whose_host_died_is_interrupted_without_the_built_in_node() {
 
 /// A hub stops while the agent's long turn runs; the next hub takes the process over, the
 /// turn ends there with the answer `echo`, and the same process serves the next turn.
+#[tokio::test]
+async fn running_codex_with_collaboration_env_is_adopted() {
+    takes_over_inner(
+        "codex",
+        "mock-codex",
+        "echo(model=mock-codex,effort=medium): [sleep 6000] long",
+        true,
+        true,
+    )
+    .await;
+}
+
 async fn takes_over(plugin: &str, model: &str, echo: &str, builtin_node: bool) {
+    takes_over_inner(plugin, model, echo, builtin_node, false).await;
+}
+
+async fn takes_over_inner(
+    plugin: &str,
+    model: &str,
+    echo: &str,
+    builtin_node: bool,
+    collaboration: bool,
+) {
     let _serial = SERIAL.lock().await;
-    let t = start(tempfile::tempdir().unwrap(), builtin_node).await;
+    let home = tempfile::tempdir().unwrap();
+    if collaboration {
+        std::fs::write(home.path().join("test-center-port"), "0").unwrap();
+    }
+    let t = start(home, builtin_node).await;
     let name = "worker";
     add(&t, name, plugin, model).await;
 
