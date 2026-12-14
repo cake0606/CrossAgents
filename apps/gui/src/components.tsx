@@ -58,6 +58,7 @@ import { api, errorText } from "./api";
 import { cachedPlugin, useHubData, usePlugins } from "./hub";
 import { parseBlocks, parseInline, softBreaks, type Block, type Inline, type InlineMediaKind } from "./lib/markdown";
 import { MediaCard } from "./MediaCard";
+import { ImageLightbox } from "./ImageLightbox";
 import { codeFileTarget, docLinkPath } from "./lib/filelinks";
 import type { FileScope } from "./api";
 import { openFile } from "./FileViewer";
@@ -479,14 +480,10 @@ export function ImageThumb({ src, alt, title }: { src: string; alt: string; titl
   const [open, setOpen] = useState(false);
   return (
     <>
-      <button className="thumb" onClick={() => setOpen(true)} title={title ?? alt}>
+      <button type="button" className="thumb" onClick={() => setOpen(true)} title={title ?? alt} aria-haspopup="dialog">
         <img src={src} alt={alt} />
       </button>
-      {open && (
-        <div className="lightbox" onClick={() => setOpen(false)} role="dialog" aria-label={alt}>
-          <img src={src} alt={alt} />
-        </div>
-      )}
+      {open && <ImageLightbox src={src} alt={alt} onClose={() => setOpen(false)} />}
     </>
   );
 }
