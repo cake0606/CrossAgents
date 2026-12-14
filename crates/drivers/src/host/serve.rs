@@ -492,20 +492,31 @@ fn spawn_child(spec: &HostSpec) -> std::io::Result<ChildStdio> {
     ))
 }
 
+#[cfg(unix)]
+fn agent_group(pid: u32) -> Option<rustix::process::Pid> {
+    // Only the private group created by process_group(0) is eligible.
+    // Group IDs 0 and 1 have special, much broader signal semantics.
+    let id = i32::try_from(pid).ok()?;
+    if id <= 1 {
+        return None;
+    }
+    rustix::process::Pid::from_raw(id)
+}
+
 fn kill_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
-    let _ = child.start_kill();
     #[cfg(unix)]
-    if let Some(pid) = pid {
-        // The agent leads its own process group; take the group along.
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    if let Some(group) = pid
+        .filter(|id| Some(*id) == child.id())
+        .and_then(agent_group)
+    {
+        // Use the typed API. A negative operand can be parsed as a flag by kill(1).
+        if rustix::process::kill_process_group(group, rustix::process::Signal::KILL).is_ok() {
+            return;
+        }
     }
     #[cfg(not(unix))]
     let _ = pid;
+    let _ = child.start_kill();
 }
 
 async fn handle(
@@ -637,6 +648,17 @@ async fn write_input<W: tokio::io::AsyncWrite + Unpin>(
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_group_accepts_only_specific_groups_and_preserves_all_digits() {
+        for id in [0, 1, i32::MAX as u32 + 1, u32::MAX] {
+            assert!(agent_group(id).is_none());
+        }
+        for id in [2, 21, 1_402_200] {
+            assert_eq!(agent_group(id).unwrap().as_raw_pid(), id as i32);
+        }
+    }
 
     #[tokio::test]
     async fn input_byte_budget_releases_progress_and_rejects_overflow() {

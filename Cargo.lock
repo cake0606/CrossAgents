@@ -959,6 +959,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "crossagents-core",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
