@@ -73,6 +73,8 @@ hub 现在通过 [`Driver` / `DriverSession`](../../crates/core/src/driver.rs) �
 **`SessionSpec` 怎么过线**：`agent`、`mcp_servers`、`permission`、`command`、`instructions`、`env` 都能序列化；`events`（mpsc 发送端）在节点侧新建，事件经 `Event` 回传；`permissions`（回调）变成一个布尔，节点侧用一个发 `Ask` 的 `PermissionHandler` 代替。
 `mcp_servers` 里 `crossagents` 那一项的 `URL_ENV` 由**节点**改写成自己转发出来的本地端口，`program` 改成节点自己的 `crossagents` 程序（[collab.rs](../../crates/hub/src/collab.rs) `SessionExtras`）。
 
+**用户上传的附件**：Hub 保留原件和会话记录。远端节点在 `Register` 声明 `attachments` 后，Hub 在 `prompt` 或 `steer` 之前逐块发送 `attachment_chunk { session, attachment, offset, data }`。路径留空，`offset` 按原始字节计，`data` 为最多 1 MiB 原始数据的标准 Base64。每块收到成功的 `Return` 后才继续；空文件也发一块。偏移 0 表示重新开始，校验大小和 SHA-256 通过后才将节点会话临时目录中的路径交给驱动。会话释放时清理副本。Hub 和远端节点都要升级；旧节点仍能收纯文本。本机内置节点和本机 stdio 驱动直接使用原路径。
+
 **掉线与补发**：节点按 `seq` 缓存未确认的 `Event`，重连后 `Register` 之后先补发；中心按 `(node, seq)` 去重。agent 进程在节点上照常跑（节点里仍用 runtime host，见 PROCESS-SUPERVISION），掉线期间正在跑的 `prompt` 由中心标为「节点离线」，重连后用 `adopt` 接回（与 hub 重启时的接管同一套）。缓存上限 B1 先定为 10 万条或 200 MB、7 天，超了丢最旧的并发一条 `Warning`（§11 第 6 条，人可改）。
 
 **协议版本与能力协商（2026-11-13 定，取代原来的版本闸）**：协议版本 `PROTOCOL_V1` 分主、次两段，当前 `1.0`。

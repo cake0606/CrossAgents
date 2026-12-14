@@ -419,6 +419,7 @@ impl SpecPreparer for NodeSpecPreparer {
 
 fn node_capabilities() -> Vec<String> {
     vec![
+        crossagents_node::CAPABILITY_ATTACHMENTS.into(),
         CAPABILITY_ACCOUNTS.into(),
         CAPABILITY_ACCOUNT_BINDING.into(),
         CAPABILITY_PLUGIN_OPS.into(),
@@ -976,7 +977,7 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
                 });
 
                 let mut stream = r.bytes_stream();
-                let mut buf = String::new();
+                let mut buf = Vec::new();
                 let mut current_event = String::new();
                 loop {
                     tokio::select! {
@@ -992,10 +993,15 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
                         chunk = stream.next() => {
                             let Some(chunk) = chunk else { break };
                             let Ok(bytes) = chunk else { break };
-                            buf.push_str(&String::from_utf8_lossy(&bytes));
-                            while let Some(pos) = buf.find('\n') {
-                                let line = buf[..pos].trim_end_matches('\r').to_owned();
-                                buf.drain(..=pos);
+                            // Large frames span many HTTP chunks. Scan each byte once and
+                            // decode only complete lines: even a filename can split mid-UTF-8.
+                            for part in bytes.split_inclusive(|b| *b == b'\n') {
+                                buf.extend_from_slice(part);
+                                if !part.ends_with(b"\n") {
+                                    continue;
+                                }
+                                let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_owned();
+                                buf.clear();
                                 if line.is_empty() {
                                     current_event.clear();
                                     continue;

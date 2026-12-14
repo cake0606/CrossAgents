@@ -1,4 +1,4 @@
-use super::{WirePrompt, WireSpec};
+use super::{WireAttachment, WirePrompt, WireSpec};
 use serde::{Deserialize, Serialize};
 
 /// What a [`super::ToNode::Call`] asks for: every `Driver` / `DriverSession` method.
@@ -32,6 +32,14 @@ pub enum Op {
     },
     /// `DriverSession::adopted_turn`.
     AdoptedTurn { session: String },
+    /// Stage one base64 chunk before prompt/steer (capability `attachments`).
+    /// Offset is in decoded bytes; the hub clears the machine-local path.
+    AttachmentChunk {
+        session: String,
+        attachment: WireAttachment,
+        offset: u64,
+        data: String,
+    },
     /// `DriverSession::prompt_with`.
     Prompt { session: String, prompt: WirePrompt },
     /// `DriverSession::steer`.
@@ -101,6 +109,7 @@ impl Op {
     pub fn session(&self) -> Option<&str> {
         match self {
             Self::AdoptedTurn { session }
+            | Self::AttachmentChunk { session, .. }
             | Self::Prompt { session, .. }
             | Self::Steer { session, .. }
             | Self::Interrupt { session }

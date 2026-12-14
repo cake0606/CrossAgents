@@ -111,6 +111,10 @@ struct InboundHubLink {
 
 #[async_trait]
 impl HubLink for InboundHubLink {
+    fn requires_attachment_transfer(&self) -> bool {
+        true
+    }
+
     async fn connect(&self) -> Result<Arc<dyn Transport>, TransportError> {
         self.accepted
             .lock()

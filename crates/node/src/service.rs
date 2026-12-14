@@ -112,6 +112,7 @@ impl NodeService {
     pub async fn run(self, server: Arc<dyn TransportServer>) {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
+            transfer_attachments: self.register.contains(crate::CAPABILITY_ATTACHMENTS),
             sessions: Mutex::new(HashMap::new()),
             answers: Mutex::new(HashMap::new()),
             out: out_tx,
@@ -173,6 +174,7 @@ impl NodeService {
 }
 
 struct SessionState {
+    files: Option<Mutex<crate::attachments::SessionFiles>>,
     /// The node's handle for it; a `Return` a dropped-frame warning names uses this.
     handle: String,
     session: Arc<dyn DriverSession>,
@@ -191,6 +193,13 @@ struct PendingReturn {
 }
 
 impl SessionState {
+    fn prompt(&self, wire: crate::WirePrompt) -> Result<crossagents_core::Prompt, CoreError> {
+        match &self.files {
+            Some(files) => files.lock().expect("files lock poisoned").resolve(wire),
+            None => Ok(wire.into()),
+        }
+    }
+
     /// The session's commands, if they changed since the last frame that carried them.
     fn changed_commands(&self) -> Option<Vec<AgentCommand>> {
         let now = self.session.commands();
@@ -204,6 +213,7 @@ impl SessionState {
 }
 
 struct Shared {
+    transfer_attachments: bool,
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
     answers: Mutex<HashMap<String, oneshot::Sender<PermissionDecision>>>,
     out: mpsc::UnboundedSender<Outgoing>,
@@ -500,9 +510,30 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
                 Some(state),
             ))
         }
+        Op::AttachmentChunk {
+            session,
+            attachment,
+            offset,
+            data,
+        } => {
+            let state = shared.session(&session)?;
+            let receiver = state.clone();
+            tokio::task::spawn_blocking(move || {
+                let files = receiver.files.as_ref().ok_or_else(|| {
+                    CoreError::Unsupported("attachment transfer not enabled".into())
+                })?;
+                files
+                    .lock()
+                    .expect("files lock poisoned")
+                    .receive(attachment, offset, &data)
+            })
+            .await
+            .map_err(|err| CoreError::Agent(format!("attachment transfer failed: {err}")))??;
+            Ok((WireReply::Unit, None, Some(state)))
+        }
         Op::Prompt { session, prompt } => {
             let state = shared.session(&session)?;
-            let outcome = state.session.prompt_with(&prompt.into()).await?;
+            let outcome = state.session.prompt_with(&state.prompt(prompt)?).await?;
             let commands = state.changed_commands();
             Ok((
                 WireReply::Turn {
@@ -520,7 +551,10 @@ async fn run_op(source: &Arc<dyn DriverSource>, shared: &Arc<Shared>, op: Op) ->
             let state = shared.session(&session)?;
             let message_id = MessageId::from_str(&message_id)
                 .map_err(|err| CoreError::Agent(format!("bad message id {message_id:?}: {err}")))?;
-            state.session.steer(message_id, &prompt.into()).await?;
+            state
+                .session
+                .steer(message_id, &state.prompt(prompt)?)
+                .await?;
             Ok((WireReply::Unit, None, Some(state)))
         }
         Op::Interrupt { session } => {
@@ -660,6 +694,7 @@ fn finish_open(
     };
     let (ordered, returns) = mpsc::unbounded_channel();
     let state = Arc::new(SessionState {
+        files: shared.transfer_attachments.then(Default::default),
         handle: handle.clone(),
         session,
         commands: Mutex::new(
@@ -873,6 +908,7 @@ mod tests {
     async fn an_unanswered_ask_falls_back_to_the_policy_and_warns() {
         let (out, mut frames) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
+            transfer_attachments: false,
             sessions: Mutex::new(HashMap::new()),
             answers: Mutex::new(HashMap::new()),
             out,

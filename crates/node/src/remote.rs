@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use crossagents_core::{
     AgentCommand, AttachmentSupport, Capabilities, CliStatus, CoreError, Driver, DriverKind,
     DriverSession, ExitCause, PermissionDecision, PermissionHandler, Prompt, SessionEvent,
@@ -182,6 +184,11 @@ impl DriverInfo for SnapshotDriverInfo {
 /// Where the hub gets a connection to its node: an in-memory link now, the tunnel later.
 #[async_trait]
 pub trait HubLink: Send + Sync {
+    /// In-process and local stdio drivers already share the hub's files.
+    fn requires_attachment_transfer(&self) -> bool {
+        false
+    }
+
     async fn connect(&self) -> Result<Arc<dyn Transport>, TransportError>;
 }
 
@@ -398,6 +405,7 @@ impl HubShared {
                 session: session.clone(),
             },
         );
+        let is_chunk = matches!(op, Op::AttachmentChunk { .. });
         let frame = OutFrame {
             line: encode(&ToNode::Call { id: id.clone(), op }),
             call: Some(id.clone()),
@@ -409,7 +417,22 @@ impl HubShared {
                 .remove(&id);
             return Err(offline());
         }
-        match response.await {
+        // A turn may run indefinitely, but a lost upload acknowledgement must
+        // not block the inbox forever. No prompt has been dispatched at this point.
+        let result = if is_chunk {
+            tokio::time::timeout(Duration::from_secs(60), response)
+                .await
+                .map_err(|_| {
+                    self.pending
+                        .lock()
+                        .expect("pending lock poisoned")
+                        .remove(&id);
+                    CoreError::Agent("attachment transfer timed out".into())
+                })?
+        } else {
+            response.await
+        };
+        match result {
             Ok(WireResult::Ok { reply }) => Ok(reply),
             Ok(WireResult::Err { error }) => Err(error.into()),
             Err(_) => Err(offline()),
@@ -891,6 +914,7 @@ fn attach_session(
         .register(&info.handle, events, permissions, commands.clone());
     RemoteSession {
         node: node.clone(),
+        transfer: tokio::sync::Mutex::new(()),
         handle: info.handle,
         session_id: info.session_id,
         attachment_support: info.attachment_support.map(Into::into),
@@ -1030,6 +1054,8 @@ impl Driver for RemoteDriver {
 
 /// The hub's [`DriverSession`]: every call names the node's handle for it.
 pub struct RemoteSession {
+    /// Serialize chunks, never the turn itself: steer must work during prompt_with.
+    transfer: tokio::sync::Mutex<()>,
     node: Arc<RemoteNode>,
     handle: String,
     session_id: String,
@@ -1043,6 +1069,48 @@ pub struct RemoteSession {
 impl RemoteSession {
     async fn call(&self, op: Op) -> Result<WireReply, CoreError> {
         self.node.shared.call(op, Some(self.handle.clone())).await
+    }
+
+    async fn wire_prompt(&self, prompt: &Prompt) -> Result<WirePrompt, CoreError> {
+        let mut wire = WirePrompt::from(prompt);
+        if prompt.attachments.is_empty() || !self.node.shared.link.requires_attachment_transfer() {
+            return Ok(wire);
+        }
+        if !self
+            .node
+            .register()
+            .is_some_and(|reg| reg.contains(crate::CAPABILITY_ATTACHMENTS))
+        {
+            return Err(CoreError::Agent(
+                "update the remote node to receive attachments".into(),
+            ));
+        }
+        let _guard = self.transfer.lock().await;
+        for (file, attachment) in prompt.attachments.iter().zip(&mut wire.attachments) {
+            attachment.path.clear();
+            let bytes = crate::attachments::read(file).await?;
+            let mut offset = 0;
+            // Empty files still need one call to create the node-local file.
+            loop {
+                let end = (offset + crate::attachments::CHUNK_BYTES).min(bytes.len());
+                let reply = self
+                    .call(Op::AttachmentChunk {
+                        session: self.session(),
+                        attachment: attachment.clone(),
+                        offset: offset as u64,
+                        data: STANDARD.encode(&bytes[offset..end]),
+                    })
+                    .await?;
+                if !matches!(reply, WireReply::Unit) {
+                    return Err(unexpected("an attachment acknowledgement", &reply));
+                }
+                if end == bytes.len() {
+                    break;
+                }
+                offset = end;
+            }
+        }
+        Ok(wire)
     }
 
     fn session(&self) -> String {
@@ -1083,7 +1151,7 @@ impl DriverSession for RemoteSession {
         let reply = self
             .call(Op::Prompt {
                 session: self.session(),
-                prompt: WirePrompt::from(prompt),
+                prompt: self.wire_prompt(prompt).await?,
             })
             .await?;
         match reply {
@@ -1111,7 +1179,7 @@ impl DriverSession for RemoteSession {
         self.call(Op::Steer {
             session: self.session(),
             message_id: message_id.to_string(),
-            prompt: WirePrompt::from(prompt),
+            prompt: self.wire_prompt(prompt).await?,
         })
         .await
         .map(|_| ())

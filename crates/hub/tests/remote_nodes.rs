@@ -25,7 +25,7 @@ use crossagents_core::{
 };
 use crossagents_hub::{HubConfig, Paths};
 use crossagents_node::{
-    DriverSource, NodeService, PluginSnapshot, RegisterInfo, Transport, TransportError,
+    NodeService, PluginSnapshot, RegisterInfo, SingleDriverSource, Transport, TransportError,
     TransportServer,
 };
 use futures::StreamExt;
@@ -433,8 +433,10 @@ fn handle_mock_node_op(root: &std::path::Path, op: NodeRpcOp) -> NodeRpcReply {
     }
 }
 
-struct EchoDriver;
+struct EchoDriver(mpsc::UnboundedSender<Prompt>);
 struct EchoSession {
+    prompts: mpsc::UnboundedSender<Prompt>,
+    steered: tokio::sync::Notify,
     events: mpsc::UnboundedSender<SessionEvent>,
     cwd: String,
 }
@@ -452,6 +454,8 @@ impl Driver for EchoDriver {
             resume: true,
             interrupt: true,
             set_model: true,
+            steer: true,
+            attachments: Some(crossagents_core::AttachmentSupport::ALL),
             ..Capabilities::default()
         }
     }
@@ -463,6 +467,8 @@ impl Driver for EchoDriver {
             session_id: "remote-sess-1".into(),
         }));
         Ok(Box::new(EchoSession {
+            prompts: self.0.clone(),
+            steered: tokio::sync::Notify::new(),
             events: spec.events,
             cwd: spec.agent.cwd.to_string_lossy().into_owned(),
         }))
@@ -484,7 +490,18 @@ impl DriverSession for EchoSession {
     async fn prompt(&self, text: &str) -> Result<TurnOutcome, CoreError> {
         self.prompt_with(&Prompt::text(text)).await
     }
+    async fn steer(
+        &self,
+        _: crossagents_core::MessageId,
+        prompt: &Prompt,
+    ) -> Result<(), CoreError> {
+        self.prompts.send(prompt.clone()).unwrap();
+        self.steered.notify_one();
+        Ok(())
+    }
     async fn prompt_with(&self, prompt: &Prompt) -> Result<TurnOutcome, CoreError> {
+        self.prompts.send(prompt.clone()).unwrap();
+        self.steered.notified().await;
         let _ = self.events.send(SessionEvent::from(SessionEventKind::Output {
             stream: OutputStream::Text,
             text: format!("mac-echo[{}]: {}", self.cwd, prompt.text),
@@ -498,20 +515,6 @@ impl DriverSession for EchoSession {
         Ok(())
     }
     async fn shutdown(&self) {}
-}
-
-struct TestDriverSource;
-impl DriverSource for TestDriverSource {
-    fn driver(&self, plugin: &str, _driver: Option<&str>) -> Result<Arc<dyn Driver>, CoreError> {
-        if plugin == "mac-codex" {
-            Ok(Arc::new(EchoDriver))
-        } else {
-            Err(CoreError::NotFound {
-                kind: "plugin",
-                id: plugin.to_owned(),
-            })
-        }
-    }
 }
 
 struct TestTransportServer(Mutex<mpsc::UnboundedReceiver<Arc<dyn Transport>>>);
@@ -575,6 +578,10 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
 
     // 2. Start a real NodeService reporting `mac-codex` and bridge it onto SSE + POST /v1/node/frames.
     let mut reg = RegisterInfo::local();
+    let (tx, mut prompts) = mpsc::unbounded_channel();
+    let driver = Arc::new(EchoDriver(tx));
+    reg.capabilities
+        .push(crossagents_node::CAPABILITY_ATTACHMENTS.into());
     reg.os = "macos".into();
     reg.hostname = "Mac-Studio.local".into();
     reg.plugins = vec![PluginSnapshot {
@@ -585,12 +592,17 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
         models: vec!["gpt-5.3-codex".into()],
         efforts: vec!["medium".into(), "high".into()],
         efforts_by_model: BTreeMap::new(),
-        capabilities: Some(EchoDriver.capabilities()),
+        capabilities: Some(driver.capabilities()),
     }];
 
     let (accept_tx, accept_rx) = mpsc::unbounded_channel();
-    let service = NodeService::new(Arc::new(TestDriverSource)).with_register(reg);
-    let service_task = tokio::spawn(service.run(Arc::new(TestTransportServer(Mutex::new(accept_rx)))));
+    let service = NodeService::new(Arc::new(SingleDriverSource {
+        plugin: "mac-codex".into(),
+        driver,
+    }))
+    .with_register(reg);
+    let service_task =
+        tokio::spawn(service.run(Arc::new(TestTransportServer(Mutex::new(accept_rx)))));
 
     let resp = http
         .get(format!(
@@ -705,14 +717,23 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
     assert_eq!(agent.node.as_deref(), Some(node_id.as_str()));
     assert_eq!(agent.cwd.to_string_lossy(), "/Users/link/Dev/MyApp");
 
-    // 5. Send a message and confirm the remote node runs it and the transcript records the reply!
+    // 5. Exercise both prompt and steer over the real SSE channel. A shared test
+    // filesystem must not let a hub-only path masquerade as a successful transfer.
+    use base64::Engine as _;
+    let mut photo = vec![0xff, 0xd8, 0xff];
+    photo.resize(1024 * 1024 + 17, 0x42);
+    photo.extend([0xff, 0xd9]);
     http.post(format!("{base}/v1/agents/{}/messages", agent.id))
         .bearer_auth(&hub.token)
         .json(&SendMessageRequest {
             text: "hello from windows".into(),
             now: None,
             steer: None,
-            attachments: None,
+            attachments: Some(vec![crossagents_api_types::AttachmentUpload {
+                name: "photo.jpeg".into(),
+                mime: "image/jpeg".into(),
+                data: base64::engine::general_purpose::STANDARD.encode(&photo),
+            }]),
             session_refs: None,
             client_message_id: None,
         })
@@ -721,6 +742,40 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
         .unwrap()
         .error_for_status()
         .unwrap();
+
+    let sent = tokio::time::timeout(Duration::from_secs(10), prompts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let file = &sent.attachments[0];
+    assert!(!file.path.starts_with(home.path()));
+    assert_eq!(file.path.extension().unwrap(), "jpg");
+    assert_eq!(std::fs::read(&file.path).unwrap(), photo);
+
+    let steered = http
+        .post(format!("{base}/v1/agents/{}/messages", agent.id))
+        .bearer_auth(&hub.token)
+        .json(&json!({
+            "text": "also read these", "steer": true,
+            "attachments": [
+                {"name":"notes.md", "mime":"text/markdown", "data":"bm90ZXM="},
+                {"name":"empty.txt", "mime":"text/plain", "data":""}
+            ]
+        }))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(steered["steered"], true, "{steered}");
+    let extra = prompts.recv().await.unwrap();
+    assert_eq!(extra.attachments[0].inline_text().as_deref(), Some("notes"));
+    assert_eq!(extra.attachments[1].inline_text().as_deref(), Some(""));
+    assert!(!extra.attachments[0].path.starts_with(home.path()));
 
     let mut replied = false;
     for _ in 0..60 {
@@ -737,6 +792,10 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
             .unwrap();
         let text = serde_json::to_string(&tr).unwrap();
         if text.contains("mac-echo[/Users/link/Dev/MyApp]: hello from windows") {
+            let stored = &tr.turns[0].attachments[0];
+            assert_eq!(stored.id, file.id);
+            assert!(stored.path.starts_with(home.path().join("attachments")));
+            assert_eq!(std::fs::read(&stored.path).unwrap(), photo);
             replied = true;
             break;
         }
@@ -1129,6 +1188,19 @@ async fn remote_agent_files_and_node_dirs_end_to_end() {
         .json()
         .await
         .unwrap();
+
+    // A legacy node may browse files but cannot receive a hub-local path.
+    let refused = http
+        .post(format!("{base}/v1/agents/{}/messages", agent.id))
+        .bearer_auth(&hub.token)
+        .json(&json!({"text": "look", "attachments": [
+            {"name":"photo.jpg", "mime":"image/jpeg", "data":"/9j/"}
+        ]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+    assert!(refused.text().await.unwrap().contains("attachment_refused"));
 
     let tree: FileTreeResponse = http
         .get(format!("{base}/v1/agents/{}/files/tree", agent.id))

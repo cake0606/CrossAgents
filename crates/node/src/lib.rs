@@ -14,6 +14,7 @@
 //!   [`crossagents_core::DriverSession`] over that connection: [`remote::RemoteDriver`] and
 //!   [`remote::RemoteSession`].
 
+mod attachments;
 pub use crossagents_node_proto as protocol;
 pub mod remote;
 pub mod service;

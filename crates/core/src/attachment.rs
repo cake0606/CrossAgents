@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Maximum file size for both client uploads and transfers to execution nodes.
+pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+
 /// Bytes of one text attachment a driver puts in the prompt itself; longer ones are named
 /// by path instead.
 pub const INLINE_TEXT_LIMIT: u64 = 256 * 1024;

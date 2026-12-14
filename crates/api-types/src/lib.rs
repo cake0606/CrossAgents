@@ -494,7 +494,7 @@ pub struct SendMessageRequest {
 
 /// Limits on a message's files, the same in the hub and the GUI.
 pub const MAX_ATTACHMENTS: usize = 8;
-pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+pub use crossagents_core::attachment::MAX_ATTACHMENT_BYTES;
 pub const MAX_ATTACHMENTS_TOTAL: usize = 40 * 1024 * 1024;
 
 /// Whether a file of this type can be sent with a message.

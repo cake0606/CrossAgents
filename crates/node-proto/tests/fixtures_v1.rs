@@ -170,6 +170,21 @@ fn cases() -> Vec<Case> {
             })),
         },
         Case {
+            name: "call_attachment_chunk",
+            frame: Frame::ToNode(call(Op::AttachmentChunk {
+                session: "h-1".into(),
+                attachment: WireAttachment {
+                    id: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+                    name: "note.txt".into(),
+                    mime: "text/plain".into(),
+                    size: 3,
+                    path: PathBuf::new(),
+                },
+                offset: 0,
+                data: "YWJj".into(),
+            })),
+        },
+        Case {
             name: "call_prompt",
             frame: Frame::ToNode(call(Op::Prompt {
                 session: "h-1".into(),
@@ -941,6 +956,21 @@ fn frames_decode_to_their_recorded_meaning() {
             session: "h-1".into()
         }
     );
+
+    let Op::AttachmentChunk {
+        session,
+        attachment,
+        offset,
+        data,
+    } = op_of("call_attachment_chunk")
+    else {
+        panic!("call_attachment_chunk is not AttachmentChunk")
+    };
+    assert_eq!(session, "h-1");
+    assert_eq!(attachment.size, 3);
+    assert!(attachment.path.as_os_str().is_empty());
+    assert_eq!(offset, 0);
+    assert_eq!(data, "YWJj");
 
     let Op::Prompt { session, prompt } = op_of("call_prompt") else {
         panic!("call_prompt is not Prompt")

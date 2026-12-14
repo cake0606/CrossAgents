@@ -2285,6 +2285,20 @@ async fn store_uploads(
         return Ok(Vec::new());
     }
     let agent = state.store().get_agent(key).await?;
+    if crate::runtime::is_remote_agent(&agent)
+        && let Some(node) = agent.node.as_deref()
+        && let Some(info) = state.remote_nodes.resolve_online(node).await
+        && !state
+            .remote_nodes
+            .has_capability(&info.id, crossagents_node::CAPABILITY_ATTACHMENTS)
+            .await
+    {
+        return Err(AppError::bad_request(format!(
+            "节点 {} 不支持跨节点附件传输，请先升级该节点。",
+            info.name
+        ))
+        .with_reason(QueuedReason::AttachmentRefused));
+    }
     // Refuse a kind the agent does not take, before storing anything (docs/TODO.md §7); an
     // ACP agent declares its kinds when its session starts.
     let support = state
