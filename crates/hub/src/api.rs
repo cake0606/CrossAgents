@@ -1513,12 +1513,7 @@ async fn transcript(
         let mut costs = vec![fold.usage.as_ref().and_then(|u| u.cost_usd)];
         for recruit in state.store().list_agents().await? {
             if recruit.recruiter() == Some(agent.id) {
-                costs.push(
-                    fold_agent(&state, recruit.id)
-                        .await?
-                        .usage
-                        .and_then(|u| u.cost_usd),
-                );
+                costs.push(state.store().latest_agent_cost(recruit.id).await?);
             }
         }
         costs

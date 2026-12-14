@@ -779,15 +779,17 @@ impl Store for SqliteStore {
     }
 
     async fn events_since(&self, after: u64, limit: u32) -> Result<Vec<Event>, CoreError> {
-        sqlx::query("SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?")
-            .bind(after as i64)
-            .bind(i64::from(limit))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(storage)?
-            .iter()
-            .map(event_from_row)
-            .collect()
+        sqlx::query(
+            "SELECT seq, id, ts, schema, type, data FROM events WHERE seq > ? ORDER BY seq LIMIT ?",
+        )
+        .bind(after as i64)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?
+        .iter()
+        .map(event_from_row)
+        .collect()
     }
 
     async fn insert_reminder(&self, reminder: &Reminder) -> Result<(), CoreError> {
@@ -1803,7 +1805,7 @@ impl Store for SqliteStore {
     async fn last_session_id(&self, agent: AgentId) -> Result<Option<String>, CoreError> {
         let row: Option<(String,)> = sqlx::query_as(
             "SELECT json_extract(data, '$.session_id') FROM events
-             WHERE type = 'agent.session_started' AND json_extract(data, '$.id') = ?1
+             WHERE type = 'agent.session_started' AND agent_id = ?1
              ORDER BY seq DESC LIMIT 1",
         )
         .bind(agent.to_string())
@@ -1813,20 +1815,27 @@ impl Store for SqliteStore {
         Ok(row.map(|(id,)| id))
     }
 
+    async fn latest_agent_cost(&self, agent: AgentId) -> Result<Option<f64>, CoreError> {
+        let cost: Option<Option<f64>> = sqlx::query_scalar(
+            "SELECT CAST(json_extract(data, '$.cost_usd') AS REAL) FROM events
+             WHERE agent_id = ? AND type = 'agent.usage' ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(agent.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(cost.flatten())
+    }
+
     async fn agent_events(
         &self,
         agent: AgentId,
         after: u64,
         limit: u32,
     ) -> Result<Vec<Event>, CoreError> {
-        // Mirrors `EventKind::agent_id`.
         sqlx::query(
-            "SELECT * FROM events WHERE seq > ?1 AND (
-                (type LIKE 'agent.%' AND type NOT IN ('agent.created', 'agent.updated') AND json_extract(data, '$.id') = ?2)
-                OR (type IN ('agent.created', 'agent.updated') AND json_extract(data, '$.agent.id') = ?2)
-                OR (type = 'task.status_changed' AND json_extract(data, '$.assignee') = ?2)
-                OR (type = 'notice.recorded' AND json_extract(data, '$.id') = ?2)
-            ) ORDER BY seq LIMIT ?3",
+            "SELECT seq, id, ts, schema, type, data FROM events
+             WHERE agent_id = ?2 AND seq > ?1 ORDER BY seq LIMIT ?3",
         )
         .bind(after as i64)
         .bind(agent.to_string())
@@ -3732,6 +3741,80 @@ mod tests {
         };
         assert!(err.contains("comes from a newer CrossAgents"), "{err}");
         assert!(err.contains("upgrade"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn session_index_pages_old_and_new_events_without_crossing_agents() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        MIGRATOR.run_to(22, &pool).await.unwrap();
+        let old = SqliteStore { pool };
+        let alice = agent("alice");
+        let id = alice.id;
+        let bob = AgentId::new();
+        let usage = |id, cost_usd| EventKind::AgentUsage {
+            id,
+            used: 5,
+            size: 100,
+            cost_usd,
+            tokens: None,
+        };
+        for kind in [
+            EventKind::AgentCreated {
+                agent: alice.clone(),
+            },
+            usage(bob, Some(9.0)),
+            usage(id, Some(1.5)),
+            EventKind::TaskStatusChanged {
+                run_id: RunId::new(),
+                id: TaskId::new(),
+                key: "task".into(),
+                from: TaskStatus::Pending,
+                to: TaskStatus::Running,
+                assignee: Some(id),
+            },
+        ] {
+            old.append_event(kind).await.unwrap();
+        }
+        let store = SqliteStore::migrate(old.pool).await.unwrap();
+        assert_eq!(store.latest_agent_cost(id).await.unwrap(), Some(1.5));
+        for kind in [
+            EventKind::AgentUpdated { agent: alice },
+            EventKind::NoticeRecorded {
+                id,
+                topic: "topic".into(),
+                line: "notice".into(),
+                class: NoticeClass::Silent,
+            },
+            usage(id, None),
+            usage(bob, Some(0.0)),
+        ] {
+            store.append_event(kind).await.unwrap();
+        }
+        let first = store.agent_events(id, 0, 2).await.unwrap();
+        let rest = store.agent_events(id, first[1].seq, 10).await.unwrap();
+        assert_eq!(first.len(), 2);
+        let seqs: Vec<_> = first.iter().chain(&rest).map(|e| e.seq).collect();
+        assert_eq!(seqs, [1, 3, 4, 5, 6, 7]);
+        assert_eq!(store.latest_agent_cost(id).await.unwrap(), None);
+        assert_eq!(store.latest_agent_cost(bob).await.unwrap(), Some(0.0));
+        assert_eq!(store.latest_agent_cost(AgentId::new()).await.unwrap(), None);
+        for (id, session) in [(id, "old"), (id, "new"), (bob, "other")] {
+            store
+                .append_event(EventKind::AgentSessionStarted {
+                    id,
+                    session_id: session.into(),
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store.last_session_id(id).await.unwrap().as_deref(),
+            Some("new")
+        );
     }
 
     #[tokio::test]

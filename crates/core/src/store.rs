@@ -216,6 +216,24 @@ pub trait Store: Send + Sync {
         }
     }
 
+    /// Cost in the latest usage report (even if that report has no cost).
+    async fn latest_agent_cost(&self, agent: AgentId) -> Result<Option<f64>, CoreError> {
+        let mut cost = None;
+        let mut after = 0;
+        loop {
+            let page = self.agent_events(agent, after, 500).await?;
+            let Some(end) = page.last() else {
+                return Ok(cost);
+            };
+            after = end.seq;
+            for event in page {
+                if let EventKind::AgentUsage { cost_usd, .. } = event.kind {
+                    cost = cost_usd;
+                }
+            }
+        }
+    }
+
     /// Events about `agent` (see [`EventKind::agent_id`]) with `seq > after`, oldest first.
     /// The default scans every event; stores should override it with an indexed lookup.
     async fn agent_events(

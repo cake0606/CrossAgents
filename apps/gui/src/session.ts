@@ -2,14 +2,15 @@
 // folded in the same way the hub does (crates/hub/src/transcript.rs). Re-fetched when the
 // event stream reconnects, so a gap heals itself.
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { QueuedReason } from "@bindings/QueuedReason";
 import type { Transcript } from "@bindings/Transcript";
 import type { TranscriptItem } from "@bindings/TranscriptItem";
 import type { TranscriptTurn } from "@bindings/TranscriptTurn";
 import { noteDelivery } from "./activity";
-import { api, errorText } from "./api";
-import { onHubEvent, useConnectionStatus, type HubEvent } from "./hub";
+import { api } from "./api";
+import { onConnectionStatus, onHubEvent, type HubEvent } from "./hub";
+import { TranscriptCache } from "./lib/transcriptCache";
 import { turnStat } from "./lib/diff";
 
 export type { Transcript, TranscriptItem, TranscriptTurn };
@@ -31,54 +32,14 @@ export const turnExtras = (turn: TranscriptTurn): TurnExtras => turn as Transcri
 
 export type SessionState = { transcript?: Transcript; error?: string; reload: () => void };
 
+const sessions = new TranscriptCache(api.transcript, applyEvent);
+onConnectionStatus((status) => sessions.setConnected(status === "connected"));
+onHubEvent((event) => sessions.event(event));
+
 export function useSession(key: string): SessionState {
-  const [transcript, setTranscript] = useState<Transcript>();
-  const [error, setError] = useState<string>();
-  const current = useRef<Transcript | undefined>(undefined);
-  const generation = useRef(0);
-  const applied = useRef(0);
-  const status = useConnectionStatus();
-
-  const reload = () => {
-    const mine = ++generation.current;
-    api.transcript(key).then(
-      (t) => {
-        // Keep what live events have already folded in beyond this response.
-        if (mine <= applied.current || (current.current && t.last_seq < current.current.last_seq)) return;
-        applied.current = mine;
-        current.current = t;
-        setTranscript(t);
-        setError(undefined);
-      },
-      (err) => mine > applied.current && setError(errorText(err)),
-    );
-  };
-
-  useEffect(() => {
-    applied.current = generation.current;
-    current.current = undefined;
-    setTranscript(undefined);
-    setError(undefined);
-    reload();
-    // Events published while the transcript loads are dropped by `seq` once it arrives;
-    // ones before it are already in it.
-    const off = onHubEvent((event) => {
-      const t = current.current;
-      if (!t || event.seq <= t.last_seq) return;
-      const next = applyEvent(t, event);
-      if (next !== t) {
-        current.current = next;
-        setTranscript(next);
-      } else {
-        t.last_seq = event.seq;
-      }
-    });
-    return off;
-  }, [key]);
-
-  useEffect(() => {
-    if (status === "connected" && current.current) reload();
-  }, [status]);
+  const subscribe = useCallback((notify: () => void) => sessions.subscribe(key, notify), [key]);
+  const { transcript, error } = useSyncExternalStore(subscribe, () => sessions.snapshot(key));
+  const reload = useCallback(() => void sessions.reload(key), [key]);
 
   // The one delivery state every "busy" in the app reads (docs/tasks/DELIVERY-AUDIT.md §1, §8
   // P1-4): the hub answers it from the inbox that admits messages.

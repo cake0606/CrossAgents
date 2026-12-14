@@ -171,6 +171,14 @@ export function onHubEvent(listener: (event: HubEvent) => void): () => void {
   return () => eventListeners.delete(listener);
 }
 
+/** For shared stores that outlive a component and must invalidate on every disconnect. */
+export function onConnectionStatus(listener: (value: ConnectionStatus) => void): () => void {
+  const notify = () => listener(status);
+  statusListeners.add(notify);
+  notify();
+  return () => statusListeners.delete(notify);
+}
+
 export function useConnectionStatus(): ConnectionStatus {
   return useSyncExternalStore(
     (l) => {

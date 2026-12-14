@@ -2861,6 +2861,50 @@ async fn the_background_board_lists_reminders_and_watches_and_cancels_a_reminder
 }
 
 #[tokio::test]
+async fn transcript_adds_only_the_latest_cost_of_direct_recruits() {
+    use crossagents_api_types::Transcript;
+    use crossagents_core::EventKind;
+
+    let t = TestHub::start().await;
+    let lead: Agent = t.create("Lead").await.json().await.unwrap();
+    let helper: Agent = t.create("Helper").await.json().await.unwrap();
+    let other: Agent = t.create("Other").await.json().await.unwrap();
+    let store = t.hub.bus.store();
+    store
+        .update_agent_config(helper.id, &json!({ "spawned_by_agent": lead.id }))
+        .await
+        .unwrap();
+    for (id, cost) in [
+        (lead.id, 1.0),
+        (helper.id, 2.0),
+        (other.id, 9.0),
+        (helper.id, 3.5),
+    ] {
+        store
+            .append_event(EventKind::AgentUsage {
+                id,
+                used: 1,
+                size: 100,
+                cost_usd: Some(cost),
+                tokens: None,
+            })
+            .await
+            .unwrap();
+    }
+    for (suffix, expected) in [("", 4.5), ("?slim=true", 1.0)] {
+        let transcript: Transcript = t
+            .get(&format!("/v1/agents/{}/transcript{suffix}", lead.id))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(transcript.conversation_cost_usd, Some(expected));
+    }
+}
+
+#[tokio::test]
 async fn transcript_supports_progressive_pagination_slim_tools_and_gzip() {
     use crossagents_api_types::{ToolCallDetailResponse, Transcript, TranscriptItem};
     use crossagents_core::{EventKind, MessageId, StopReason, ToolDetail, ToolStatus};
