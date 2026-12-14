@@ -433,9 +433,13 @@ fn handle_mock_node_op(root: &std::path::Path, op: NodeRpcOp) -> NodeRpcReply {
     }
 }
 
-struct EchoDriver(mpsc::UnboundedSender<Prompt>);
+struct EchoDriver {
+    prompts: mpsc::UnboundedSender<(String, Prompt)>,
+    resumed: mpsc::UnboundedSender<String>,
+}
 struct EchoSession {
-    prompts: mpsc::UnboundedSender<Prompt>,
+    prompts: mpsc::UnboundedSender<(String, Prompt)>,
+    session_id: String,
     steered: tokio::sync::Notify,
     events: mpsc::UnboundedSender<SessionEvent>,
     cwd: String,
@@ -463,11 +467,13 @@ impl Driver for EchoDriver {
         vec!["gpt-5.3-codex".into()]
     }
     async fn open(&self, spec: SessionSpec) -> Result<Box<dyn DriverSession>, CoreError> {
+        let session_id = format!("vendor-{}", spec.agent.name);
         let _ = spec.events.send(SessionEvent::from(SessionEventKind::Started {
-            session_id: "remote-sess-1".into(),
+            session_id: session_id.clone(),
         }));
         Ok(Box::new(EchoSession {
-            prompts: self.0.clone(),
+            session_id,
+            prompts: self.prompts.clone(),
             steered: tokio::sync::Notify::new(),
             events: spec.events,
             cwd: spec.agent.cwd.to_string_lossy().into_owned(),
@@ -475,9 +481,10 @@ impl Driver for EchoDriver {
     }
     async fn resume(
         &self,
-        _session_id: &str,
+        session_id: &str,
         spec: SessionSpec,
     ) -> Result<Box<dyn DriverSession>, CoreError> {
+        self.resumed.send(session_id.to_owned()).unwrap();
         self.open(spec).await
     }
 }
@@ -485,7 +492,7 @@ impl Driver for EchoDriver {
 #[async_trait]
 impl DriverSession for EchoSession {
     fn session_id(&self) -> &str {
-        "remote-sess-1"
+        &self.session_id
     }
     async fn prompt(&self, text: &str) -> Result<TurnOutcome, CoreError> {
         self.prompt_with(&Prompt::text(text)).await
@@ -495,13 +502,19 @@ impl DriverSession for EchoSession {
         _: crossagents_core::MessageId,
         prompt: &Prompt,
     ) -> Result<(), CoreError> {
-        self.prompts.send(prompt.clone()).unwrap();
+        self.prompts
+            .send((self.session_id.clone(), prompt.clone()))
+            .unwrap();
         self.steered.notify_one();
         Ok(())
     }
     async fn prompt_with(&self, prompt: &Prompt) -> Result<TurnOutcome, CoreError> {
-        self.prompts.send(prompt.clone()).unwrap();
-        self.steered.notified().await;
+        self.prompts
+            .send((self.session_id.clone(), prompt.clone()))
+            .unwrap();
+        if !prompt.attachments.is_empty() {
+            self.steered.notified().await;
+        }
         let _ = self.events.send(SessionEvent::from(SessionEventKind::Output {
             stream: OutputStream::Text,
             text: format!("mac-echo[{}]: {}", self.cwd, prompt.text),
@@ -547,39 +560,29 @@ impl Transport for TestClientTransport {
     }
 }
 
-#[tokio::test]
-async fn remote_node_executes_agent_session_and_reports_plugins() {
-    let home = tempfile::tempdir().unwrap();
-    let cfg = HubConfig::new(Paths::new(home.path().to_path_buf()), 0);
-    let hub = crossagents_hub::start(cfg).await.unwrap();
-    let base = format!("http://{}", hub.addr);
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+struct EchoNode {
+    _accept: mpsc::UnboundedSender<Arc<dyn Transport>>,
+    close: watch::Sender<bool>,
+    tasks: [tokio::task::JoinHandle<()>; 3],
+}
 
-    // 1. Issue a node token for "mac-studio".
-    let created: CreateDeviceResponse = http
-        .post(format!("{base}/v1/devices"))
-        .bearer_auth(&hub.token)
-        .json(&CreateDeviceRequest {
-            name: "mac-studio".into(),
-            kind: Some(DeviceKind::Node),
-            level: None,
-            os: None,
-        })
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let node_token = created.token;
-    let node_id = created.device.id;
+impl Drop for EchoNode {
+    fn drop(&mut self) {
+        let _ = self.close.send(true);
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
 
-    // 2. Start a real NodeService reporting `mac-codex` and bridge it onto SSE + POST /v1/node/frames.
+async fn connect_echo(
+    http: &reqwest::Client,
+    base: &str,
+    node_token: &str,
+    driver: Arc<EchoDriver>,
+    stream_query: &'static str,
+) -> EchoNode {
     let mut reg = RegisterInfo::local();
-    let (tx, mut prompts) = mpsc::unbounded_channel();
-    let driver = Arc::new(EchoDriver(tx));
     reg.capabilities
         .push(crossagents_node::CAPABILITY_ATTACHMENTS.into());
     reg.os = "macos".into();
@@ -606,9 +609,9 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
 
     let resp = http
         .get(format!(
-            "{base}/v1/node/stream?os=macos&arch=aarch64&hostname=Mac-Studio.local&shell=zsh&cwd=/Users/link/Dev&chats_dir=/Users/link/.crossagents/chats&version=0.3.6"
+            "{base}/v1/node/stream?{stream_query}os=macos&arch=aarch64&hostname=Mac-Studio.local&shell=zsh&cwd=/Users/link/Dev&chats_dir=/Users/link/.crossagents/chats&version=0.3.6"
         ))
-        .bearer_auth(&node_token)
+        .bearer_auth(node_token)
         .send()
         .await
         .unwrap()
@@ -628,12 +631,12 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
 
     let writer_task = {
         let http = http.clone();
-        let base = base.clone();
-        let token = node_token.clone();
+        let base = base.to_owned();
+        let token = node_token.to_owned();
         tokio::spawn(async move {
             while let Some(line) = out_rx.recv().await {
                 let _ = http
-                    .post(format!("{base}/v1/node/frames"))
+                    .post(format!("{base}/v1/node/frames?{stream_query}"))
                     .bearer_auth(&token)
                     .body(line)
                     .send()
@@ -665,6 +668,51 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
         }
     });
 
+    EchoNode {
+        _accept: accept_tx,
+        close: close_tx,
+        tasks: [service_task, reader_task, writer_task],
+    }
+}
+
+#[tokio::test]
+async fn remote_node_executes_agent_session_and_reports_plugins() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = HubConfig::new(Paths::new(home.path().to_path_buf()), 0);
+    let hub = crossagents_hub::start(cfg).await.unwrap();
+    let base = format!("http://{}", hub.addr);
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Issue a node token for "mac-studio".
+    let created: CreateDeviceResponse = http
+        .post(format!("{base}/v1/devices"))
+        .bearer_auth(&hub.token)
+        .json(&CreateDeviceRequest {
+            name: "mac-studio".into(),
+            kind: Some(DeviceKind::Node),
+            level: None,
+            os: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let node_token = created.token;
+    let node_id = created.device.id;
+
+    // 2. Start a real NodeService reporting `mac-codex` and bridge it onto SSE + POST /v1/node/frames.
+    let (tx, mut prompts) = mpsc::unbounded_channel();
+    let (resume_tx, mut resumed) = mpsc::unbounded_channel();
+    let driver = Arc::new(EchoDriver {
+        prompts: tx,
+        resumed: resume_tx,
+    });
+    let first = connect_echo(&http, &base, &node_token, driver.clone(), "").await;
+
     // 3. Wait until GET /v1/plugins?node=mac-studio returns `mac-codex`.
     let mut plugins = Vec::new();
     for _ in 0..40 {
@@ -690,30 +738,32 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
     assert_eq!(plugins[0].models, vec!["gpt-5.3-codex".to_owned()]);
 
     // 4. Create an agent on `mac-studio` with a macOS path that doesn't exist on Windows!
-    let agent: Agent = http
-        .post(format!("{base}/v1/agents"))
-        .bearer_auth(&hub.token)
-        .json(&CreateAgentRequest {
-            name: Some("MacCodex".into()),
-            topic: Some("Remote test".into()),
-            plugin: "mac-codex".into(),
-            driver: None,
-            model: Some("gpt-5.3-codex".into()),
-            role: None,
-            cwd: "/Users/link/Dev/MyApp".into(),
-            config: serde_json::json!({}),
-            profile: Default::default(),
-            worktree: None,
-            node: Some("mac-studio".into()),
-        })
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let create = async |name: &str| {
+        http.post(format!("{base}/v1/agents"))
+            .bearer_auth(&hub.token)
+            .json(&CreateAgentRequest {
+                name: Some(name.into()),
+                topic: Some("Remote test".into()),
+                plugin: "mac-codex".into(),
+                driver: None,
+                model: Some("gpt-5.3-codex".into()),
+                role: None,
+                cwd: "/Users/link/Dev/MyApp".into(),
+                config: serde_json::json!({}),
+                profile: Default::default(),
+                worktree: None,
+                node: Some("mac-studio".into()),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Agent>()
+            .await
+            .unwrap()
+    };
+    let agent = create("MacCodex").await;
     assert_eq!(agent.node.as_deref(), Some(node_id.as_str()));
     assert_eq!(agent.cwd.to_string_lossy(), "/Users/link/Dev/MyApp");
 
@@ -743,7 +793,7 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
         .error_for_status()
         .unwrap();
 
-    let sent = tokio::time::timeout(Duration::from_secs(10), prompts.recv())
+    let (_, sent) = tokio::time::timeout(Duration::from_secs(10), prompts.recv())
         .await
         .unwrap()
         .unwrap();
@@ -772,7 +822,7 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
         .await
         .unwrap();
     assert_eq!(steered["steered"], true, "{steered}");
-    let extra = prompts.recv().await.unwrap();
+    let (_, extra) = prompts.recv().await.unwrap();
     assert_eq!(extra.attachments[0].inline_text().as_deref(), Some("notes"));
     assert_eq!(extra.attachments[1].inline_text().as_deref(), Some(""));
     assert!(!extra.attachments[0].path.starts_with(home.path()));
@@ -801,13 +851,13 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(replied, "remote node reply never appeared in hub transcript");
+    assert!(
+        replied,
+        "remote node reply never appeared in hub transcript"
+    );
 
     // 6. Disconnect the node and confirm it still shows in GET /v1/nodes as offline (`online: false`).
-    let _ = close_tx.send(true);
-    reader_task.abort();
-    writer_task.abort();
-    service_task.abort();
+    drop(first);
 
     let mut offline_seen = false;
     for _ in 0..40 {
@@ -830,7 +880,102 @@ async fn remote_node_executes_agent_session_and_reports_plugins() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(offline_seen, "disconnected node should still be listed as offline");
+    assert!(
+        offline_seen,
+        "disconnected node should still be listed as offline"
+    );
+
+    // 7. The device comes back with a new NodeService. Open B first, then
+    // deliver a new message to A: only A's original vendor ID may be resumed.
+    assert!(hub.runtime.is_live(agent.id).await);
+    let second = connect_echo(&http, &base, &node_token, driver, "stream_id=second&").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hub.runtime.is_live(agent.id).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for suffix in ["", "?stream_id=old"] {
+            let stale = http
+                .post(format!("{base}/v1/node/frames{suffix}"))
+                .bearer_auth(&node_token)
+                .body(r#"{"t":"pong"}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
+        }
+        use crossagents_core::{AgentKey, MessageSource};
+        let b = create("SecondMac").await;
+        hub.runtime.start(&AgentKey::Id(b.id)).await.unwrap();
+        while hub
+            .bus
+            .store()
+            .last_session_id(b.id)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            hub.bus
+                .store()
+                .last_session_id(agent.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("vendor-MacCodex")
+        );
+        assert!(prompts.try_recv().is_err());
+        hub.runtime
+            .send(
+                &AgentKey::Id(agent.id),
+                "new message".into(),
+                MessageSource::Human,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resumed.recv().await.as_deref(), Some("vendor-MacCodex"));
+        let (session, prompt) = prompts.recv().await.unwrap();
+        assert_eq!(session, "vendor-MacCodex");
+        assert_eq!(prompt.text, "new message");
+        assert!(hub.runtime.is_live(b.id).await);
+        hub.runtime.stop(&AgentKey::Id(agent.id)).await.unwrap();
+        hub.runtime.stop(&AgentKey::Id(b.id)).await.unwrap();
+
+        // Simulate the old bug's persisted Started(B) on A. Both agents
+        // must fail closed even after stop, without rewriting either ID.
+        hub.bus
+            .store()
+            .append_event(crossagents_core::EventKind::AgentSessionStarted {
+                id: agent.id,
+                session_id: "vendor-SecondMac".into(),
+            })
+            .await
+            .unwrap();
+        for id in [agent.id, b.id] {
+            let result = hub
+                .runtime
+                .send(&AgentKey::Id(id), "blocked".into(), MessageSource::Human)
+                .await;
+            assert!(matches!(result, Err(CoreError::Conflict(message))
+                if message.contains("MacCodex") && message.contains("SecondMac")));
+            assert!(!hub.runtime.is_live(id).await);
+            assert_eq!(
+                hub.bus
+                    .store()
+                    .last_session_id(id)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("vendor-SecondMac")
+            );
+        }
+        assert!(resumed.try_recv().is_err());
+        assert!(prompts.try_recv().is_err());
+    })
+    .await
+    .expect("agent A resumes after a device restart");
+    drop(second);
 
     hub.shutdown();
     let _ = hub.wait().await;

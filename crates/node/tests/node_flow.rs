@@ -959,3 +959,184 @@ async fn a_rejected_registration_does_not_forget_the_last_accepted_epoch() {
     session.shutdown().await;
     second.abort();
 }
+
+#[derive(Default)]
+struct DelayedAllow {
+    asked: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    answered: tokio::sync::Notify,
+}
+#[async_trait]
+impl PermissionHandler for DelayedAllow {
+    async fn decide(&self, _: &PermissionRequest) -> PermissionDecision {
+        self.asked.notify_one();
+        self.release.notified().await;
+        self.answered.notify_one();
+        PermissionDecision::Allow
+    }
+}
+
+#[tokio::test]
+async fn an_offline_decision_returns_only_to_the_same_node_run() {
+    let driver = ScriptedDriver::new("scripted", Duration::ZERO);
+    let (hub, node, service) = serve(Arc::new(SingleDriverSource {
+        plugin: "scripted".into(),
+        driver: driver.clone(),
+    }));
+    let remote = node.driver("scripted", None, Arc::new(LocalDriverInfo::new(driver)));
+    let allow = Arc::new(DelayedAllow::default());
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let session = remote.open(spec(tx, Some(allow.clone()))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (turn, ()) = tokio::join!(session.prompt("once"), async {
+            allow.asked.notified().await;
+            hub.disconnect().await;
+            while node.is_online() {
+                tokio::task::yield_now().await;
+            }
+            allow.release.notify_one();
+            allow.answered.notified().await;
+            hub.set_online(true);
+        });
+        turn.unwrap();
+        assert_eq!(
+            text_of(&turn_events(&mut events).await),
+            "permission=Allow echo[scripted]: once"
+        );
+    })
+    .await
+    .expect("a short disconnect must not lose the permission answer");
+    service.abort();
+}
+
+/// A v1 node can reuse both s1 and ask-1. Keep A, its turn and its permission
+/// decision alive while B opens; a fresh NodeService would mask this bug now.
+#[tokio::test]
+async fn restarted_legacy_node_cannot_retarget_a_live_session() {
+    use crossagents_node::{Op, ToNode, Transport, protocol::decode};
+    use serde_json::json;
+
+    async fn next(conn: &dyn Transport) -> ToNode {
+        loop {
+            let line = conn.recv_line().await.unwrap();
+            let frame = decode::<ToNode>(&line).unwrap();
+            if !matches!(frame, ToNode::Ack { .. }) {
+                return frame;
+            }
+        }
+    }
+
+    async fn open(conn: &dyn Transport, vendor: &str) {
+        let ToNode::Call {
+            id,
+            op: Op::Open { .. },
+        } = next(conn).await
+        else {
+            panic!("expected open")
+        };
+        for frame in [
+            json!({"t":"event","seq":1,"session":"s1","event":{
+                "kind":{"t":"started","session_id":vendor},"raw":null}}),
+            json!({"t":"return","seq":2,"id":id,"result":{"t":"ok","reply":{
+                "t":"session","session":{"handle":"s1","session_id":vendor}}}}),
+        ] {
+            conn.send_line(frame.to_string()).await.unwrap();
+        }
+    }
+
+    for (first, second) in [("run-a", "run-b"), ("", "")] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (hub, server) = memory_pair();
+            let node = Arc::new(RemoteNode::new(Arc::new(hub.clone())));
+            let remote = node.driver(
+                "scripted",
+                None,
+                Arc::new(LocalDriverInfo::new(ScriptedDriver::new(
+                    "scripted",
+                    Duration::ZERO,
+                ))),
+            );
+            let register = |epoch| {
+                json!({"t":"register","epoch":epoch,"protocol":{"major":1,"minor":0}}).to_string()
+            };
+            let ask = json!({"t":"ask","seq":3,"session":"s1","id":"ask-1",
+                "request":{"id":"r1","turn_id":null,"kind":"command","title":"test"}})
+            .to_string();
+            let old = server.accept().await.unwrap();
+            old.send_line(register(first)).await.unwrap();
+            let allow = Arc::new(DelayedAllow::default());
+            let (tx, mut a_events) = mpsc::unbounded_channel();
+            let (a, ()) = tokio::join!(
+                remote.open(spec(tx, Some(allow.clone()))),
+                open(&*old, "vendor-a")
+            );
+            let a = a.unwrap();
+            assert!(matches!(a_events.recv().await.unwrap().kind,
+                SessionEventKind::Started { session_id } if session_id == "vendor-a"));
+
+            let (outcome, new) = tokio::join!(a.prompt("already submitted"), async {
+                assert!(matches!(
+                    next(&*old).await,
+                    ToNode::Call {
+                        op: Op::Prompt { .. },
+                        ..
+                    }
+                ));
+                old.send_line(ask.clone()).await.unwrap();
+                allow.asked.notified().await;
+                hub.disconnect().await;
+                hub.set_online(true);
+                let new = server.accept().await.unwrap();
+                new.send_line(register(second)).await.unwrap();
+                new
+            });
+            assert!(matches!(outcome, Err(CoreError::OutcomeUnknown(_))));
+            assert!(matches!(
+                a_events.recv().await.unwrap().kind,
+                SessionEventKind::Exited { .. }
+            ));
+            let (tx, mut b_events) = mpsc::unbounded_channel();
+            let (b, ()) = tokio::join!(remote.open(spec(tx, None)), open(&*new, "vendor-b"));
+            let b = b.unwrap();
+            assert!(matches!(b_events.recv().await.unwrap().kind,
+                SessionEventKind::Started { session_id } if session_id == "vendor-b"));
+            assert!(a_events.try_recv().is_err());
+
+            allow.release.notify_one();
+            allow.answered.notified().await;
+            assert!(a.prompt("must not reach B").await.is_err());
+            assert!(a.interrupt().await.is_err());
+            a.shutdown().await;
+            drop(a);
+            new.send_line(ask).await.unwrap();
+            assert!(matches!(
+                next(&*new).await,
+                ToNode::Answer {
+                    decision: crossagents_node::protocol::WirePermissionDecision::Deny,
+                    ..
+                }
+            ));
+            // Neither a replay, a late Allow nor a stale Shutdown can precede B's call.
+            let (result, ()) = tokio::join!(b.prompt("only B"), async {
+                let ToNode::Call {
+                    id,
+                    op: Op::Prompt { prompt, .. },
+                } = next(&*new).await
+                else {
+                    panic!("unexpected call or permission from A")
+                };
+                assert_eq!(prompt.text, "only B");
+                new.send_line(
+                    json!({"t":"return","seq":4,"id":id,"result":{"t":"ok",
+                    "reply":{"t":"turn","outcome":{"stop_reason":"end_turn","turn_id":null}}}})
+                    .to_string(),
+                )
+                .await
+                .unwrap();
+            });
+            result.unwrap();
+        })
+        .await
+        .expect("restart must settle the pending turn and keep B usable");
+    }
+}

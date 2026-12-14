@@ -112,6 +112,7 @@ impl NodeService {
     pub async fn run(self, server: Arc<dyn TransportServer>) {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
+            epoch: self.register.epoch.clone(),
             transfer_attachments: self.register.contains(crate::CAPABILITY_ATTACHMENTS),
             sessions: Mutex::new(HashMap::new()),
             answers: Mutex::new(HashMap::new()),
@@ -213,6 +214,9 @@ impl SessionState {
 }
 
 struct Shared {
+    // Handles and ask IDs are opaque to v1 hubs. Even an older hub retaining
+    // routes across a restart must not be able to address a new session.
+    epoch: String,
     transfer_attachments: bool,
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
     answers: Mutex<HashMap<String, oneshot::Sender<PermissionDecision>>>,
@@ -225,7 +229,11 @@ struct Shared {
 
 impl Shared {
     fn new_handle(&self) -> String {
-        format!("s{}", self.next_handle.fetch_add(1, Ordering::SeqCst) + 1)
+        format!(
+            "s{}:{}",
+            self.epoch,
+            self.next_handle.fetch_add(1, Ordering::SeqCst) + 1
+        )
     }
 
     fn session(&self, handle: &str) -> Result<Arc<SessionState>, CoreError> {
@@ -814,7 +822,8 @@ struct AskHandler {
 impl PermissionHandler for AskHandler {
     async fn decide(&self, request: &PermissionRequest) -> PermissionDecision {
         let id = format!(
-            "ask-{}",
+            "ask-{}:{}",
+            self.shared.epoch,
             self.shared.next_ask.fetch_add(1, Ordering::SeqCst) + 1
         );
         let (waiter, answer) = oneshot::channel();
@@ -908,6 +917,7 @@ mod tests {
     async fn an_unanswered_ask_falls_back_to_the_policy_and_warns() {
         let (out, mut frames) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
+            epoch: "test".into(),
             transfer_attachments: false,
             sessions: Mutex::new(HashMap::new()),
             answers: Mutex::new(HashMap::new()),
@@ -918,9 +928,11 @@ mod tests {
             spec_preparer: None,
         });
         let (events, mut emitted) = mpsc::unbounded_channel();
+        let session = shared.new_handle();
+        assert!(session.contains(&shared.epoch));
         let handler = AskHandler {
             shared: shared.clone(),
-            session: "s1".into(),
+            session: session.clone(),
             policy: PermissionPolicy::Deny,
             events,
         };
@@ -938,7 +950,16 @@ mod tests {
 
         // The Ask reaches the wire; nobody answers it.
         tokio::task::yield_now().await;
-        assert!(matches!(frames.try_recv(), Ok(Outgoing::Ask { .. })));
+        let Outgoing::Ask {
+            id,
+            session: target,
+            ..
+        } = frames.try_recv().unwrap()
+        else {
+            panic!("expected permission request");
+        };
+        assert_eq!(target, session);
+        assert!(id.contains(&shared.epoch));
         tokio::time::advance(ANSWER_TIMEOUT).await;
 
         assert_eq!(deciding.await.unwrap(), PermissionDecision::Deny);

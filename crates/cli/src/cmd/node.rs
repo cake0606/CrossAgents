@@ -843,6 +843,7 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
         plugins: plugins.clone(),
         accounts: accounts.clone(),
     });
+    let epoch = register.epoch.clone();
     let service = NodeService::new(Arc::new(LocalRegistrySource(plugins)))
         .with_register(register)
         .with_spec_rewriter(Arc::new(move |spec| {
@@ -852,12 +853,18 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
     let service_task = tokio::spawn(service.run(server));
 
     let mut attempt = 0usize;
+    let mut connection = 0u64;
 
     loop {
+        // A delayed POST from a previous SSE stream must not be interpreted
+        // as a frame from its replacement. Older hubs ignore the extra query.
+        connection += 1;
+        let stream_id = format!("{epoch}-{connection}");
         let cwd_str = default_cwd.to_string_lossy();
         let chats_str = chats_dir.to_string_lossy();
         let worktrees_str = worktrees_dir.to_string_lossy();
         let query = encode_query(&[
+            ("stream_id", &stream_id),
             ("os", std::env::consts::OS),
             ("arch", std::env::consts::ARCH),
             ("hostname", hostname.as_str()),
@@ -925,10 +932,11 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
 
                 // Ordered HTTP writer: drains queued JSON-line frames into one POST batch per RTT.
                 let writer_http = http.clone();
-                let writer_url = format!("{base}/v1/node/frames");
+                let writer_url = format!("{base}/v1/node/frames?stream_id={stream_id}");
                 let writer_token = token.to_owned();
                 let writer_close = close_tx.clone();
-                let mut writer_closed = close_rx;
+                let mut writer_closed = close_rx.clone();
+                let mut reader_closed = close_rx;
                 let writer_task = tokio::spawn(async move {
                     loop {
                         let first = tokio::select! {
@@ -990,6 +998,7 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
                             eprintln!("node shutting down");
                             return Ok(());
                         }
+                        _ = reader_closed.wait_for(|closed| *closed) => break,
                         chunk = stream.next() => {
                             let Some(chunk) = chunk else { break };
                             let Ok(bytes) = chunk else { break };

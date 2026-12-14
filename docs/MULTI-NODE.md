@@ -460,8 +460,9 @@ B1 之后节点机器上的 GUI 管的可能是本机 node（单干时是本机 
 
 - 中心：hub 里的入口（[link.rs](../crates/hub/src/link.rs)），人在设置 →「连接」→「让别的电脑连进来」打开（或 `crossagents link on`），开关记在 `<home>/link.json`，密钥在 `<home>/link.key`（中心的 id 跟着它，hub 重启不变）。hub 仍只听 `127.0.0.1`：入口收到的每条流，第一行要么是一个设备 token（`tunnel`），要么是一次性配对码的密钥（`redeem`）；token 不是有效的客户端设备就关流，一个字节也不转给 hub。
 - 配对码：`POST /v1/link/invites`（admin）或 `crossagents link invite`。`ca1-` 加 base64url 的 JSON：中心 id、中继、直连地址（局域网的和发现到的公网地址）、密钥、主机名、过期时间。30 分钟、只能用一次、只存在 hub 内存里（hub 重启就作废）。兑换时 hub 签发一台 write 级客户端设备，和 `POST /v1/devices` 同一段代码。
-- 客户端：GUI 带的 `crossagents-link`。`redeem` 换 token，`connect` 在 `127.0.0.1` 起转发，GUI 照旧连本机端口；健康检查、退避重连、401 停止和 SSH 隧道是同一套（[remoteTunnel.cts](../apps/gui/electron/remoteTunnel.cts)）。配对码和 token 都从 stdin 给，不出现在命令行；token 加密保存同 SSH 方式。
-- 代理：hub 用自己的 `HTTPS_PROXY`，没有就用系统代理；GUI 起 crossagents-link 时用 Chromium 给中继地址解析出的系统代理。n0 的公共中继在海外，国内网络一般要代理；也可以填自建中继（iroh-relay），配对码会带上它，客户端也用它。
+- 客户端：GUI 带的 `crossagents-link`。`redeem` 换 token，`connect` 在 `127.0.0.1` 起转发，GUI 照旧连本机端口；健康检查、退避重连、401 停止和 SSH 隧道是同一套（[remote.rs](../apps/gui/src-tauri/src/remote.rs)）。配对码和 token 都从 stdin 给，不出现在命令行；token 加密保存同 SSH 方式。
+- 代理：hub 用自己的 `HTTPS_PROXY`，没有就用系统代理；桌面 [crossagents-link](../crates/link/src/proxy.rs) 在兑换配对码、首次转发和每次重新启动转发时读取代理。保留 iroh 对显式 HTTP_PROXY / HTTPS_PROXY 的处理，其次使用 HTTP(S) 类型的 ALL_PROXY；无环境设置时读取 Windows 当前用户启用的手动代理或 macOS 网络设置里的网页代理，优先 HTTPS 目标。不解析 PAC 或 SOCKS。GUI 对本机端口的请求仍直连。n0 的公共中继在海外，国内网络一般要代理；也可以填自建中继（iroh-relay），配对码会带上它，客户端也用它。
+- Windows 只想给 Link 用本机代理、不打开系统代理时，可在 `crossagents-link.exe` 同目录创建 `crossagents-link.proxy`（UTF-8 无 BOM），仅写一行本机代理的 HTTP 地址，格式为 `http://127.0.0.1:端口`，不带凭据。它仅在没有环境和可用系统代理设置时生效。删掉此文件可取消备用设置。代理晚启动时，已配对客户端会自动重试；若改了端口，可以更新文件后点「重新连接」。首次配对超时不会自动重复兑换一次性配对码。
 - 信任：和 SSH 方式一样落在设备 token 上；配对码本身是一次性的凭据。中继看到的是加密后的 QUIC，看不到内容。吊销设备后，下一条流就被入口拒绝，客户端停止重连、要求重新配对。
 
 这一层不替代 §10 的 TLS 与证书指纹（A3）：hub 仍不对外开端口，入口只认 hub 自己签发的设备。

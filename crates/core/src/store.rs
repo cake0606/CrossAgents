@@ -216,6 +216,32 @@ pub trait Store: Send + Sync {
         }
     }
 
+    /// For remote resume only: the latest vendor ID and, if ambiguous,
+    /// one other agent whose latest ID matches on this device and plugin.
+    /// Persistent stores should override this with a single indexed snapshot.
+    async fn remote_resume_candidate(
+        &self,
+        agent: &Agent,
+    ) -> Result<Option<(String, Option<String>)>, CoreError> {
+        let Some(id) = self.last_session_id(agent.id).await? else {
+            return Ok(None);
+        };
+        for peer in self.list_agents().await? {
+            if peer.id != agent.id
+                && peer.plugin == agent.plugin
+                && peer
+                    .node
+                    .as_deref()
+                    .zip(agent.node.as_deref())
+                    .is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case(b.trim()))
+                && self.last_session_id(peer.id).await?.as_ref() == Some(&id)
+            {
+                return Ok(Some((id, Some(peer.name))));
+            }
+        }
+        Ok(Some((id, None)))
+    }
+
     /// Cost in the latest usage report (even if that report has no cost).
     async fn latest_agent_cost(&self, agent: AgentId) -> Result<Option<f64>, CoreError> {
         let mut cost = None;

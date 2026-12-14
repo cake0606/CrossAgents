@@ -133,6 +133,7 @@ struct NodeSlot {
 }
 
 struct ConnectedNode {
+    stream_id: Option<String>,
     info: RemoteNodeInfo,
     out_tx: mpsc::UnboundedSender<NodeStreamMsg>,
     in_tx: mpsc::UnboundedSender<String>,
@@ -302,7 +303,15 @@ impl RemoteNodes {
     /// its outbound SSE message receiver plus a drop guard that unregisters it on disconnect.
     pub async fn register(
         self: &Arc<Self>,
+        info: RemoteNodeInfo,
+    ) -> (mpsc::UnboundedReceiver<NodeStreamMsg>, NodeRegistration) {
+        self.register_stream(info, None).await
+    }
+
+    pub(crate) async fn register_stream(
+        self: &Arc<Self>,
         mut info: RemoteNodeInfo,
+        stream_id: Option<String>,
     ) -> (mpsc::UnboundedReceiver<NodeStreamMsg>, NodeRegistration) {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (in_tx, in_rx) = mpsc::unbounded_channel();
@@ -360,6 +369,7 @@ impl RemoteNodes {
             if let Some(prev) = nodes.insert(
                 device_id.clone(),
                 ConnectedNode {
+                    stream_id,
                     info,
                     out_tx: out_tx.clone(),
                     in_tx,
@@ -376,13 +386,13 @@ impl RemoteNodes {
             in_rx: Mutex::new(in_rx),
             closed: close_rx.clone(),
         });
+        let mut reg_rx = slot.remote.watch_register();
         let _ = slot.accept_tx.send(transport);
 
         // Watch for `Register` frames arriving on this connection so `GET /v1/nodes` and the GUI
         // learn the node's installed plugins/models/capabilities as soon as it finishes handshaking.
         let registry = self.clone();
         let watch_id = device_id.clone();
-        let mut reg_rx = slot.remote.watch_register();
         let mut closed_watch = close_rx;
         tokio::spawn(async move {
             loop {
@@ -542,9 +552,22 @@ impl RemoteNodes {
 
     /// Feeds one or more newline-delimited `ToHub` JSON frames posted by a remote node.
     pub async fn feed_frames(&self, device_id: &str, body: &str) -> bool {
+        self.feed_stream_frames(device_id, None, body).await
+    }
+
+    pub(crate) async fn feed_stream_frames(
+        &self,
+        device_id: &str,
+        stream_id: Option<&str>,
+        body: &str,
+    ) -> bool {
         let tx = {
             let nodes = self.nodes.read().await;
-            nodes.get(device_id).map(|n| n.in_tx.clone())
+            // Unscoped POSTs are only for legacy, unscoped streams.
+            nodes
+                .get(device_id)
+                .filter(|n| n.stream_id.as_deref() == stream_id)
+                .map(|n| n.in_tx.clone())
         };
         let Some(tx) = tx else {
             return false;

@@ -2,6 +2,8 @@
 //! (docs/MULTI-NODE.md §14「内置打洞」). The desktop GUI runs it; secrets come on stdin, never
 //! on the command line, and what happens goes to stdout as one JSON line per event.
 
+mod proxy;
+
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 
@@ -90,7 +92,8 @@ async fn main() -> Result<()> {
                 invite.expires > now,
                 "the pairing code has expired; make a new one on the hub's machine"
             );
-            let mut paired = crossagents_link::redeem(&invite, &name, os.as_deref(), None).await?;
+            let proxy = proxy::relay_proxy(invite.relay.as_deref().filter(|_| invite.custom_relay));
+            let mut paired = crossagents_link::redeem(&invite, &name, os.as_deref(), proxy).await?;
             paired["host"] = invite.host.clone().into();
             paired["endpoint"] = invite.endpoint.clone().into();
             if let Some(relay) = &invite.relay {
@@ -112,7 +115,8 @@ async fn main() -> Result<()> {
             target.custom_relay = custom_relay && target.relay.is_some();
             target.addrs = addrs;
             let token = stdin_line()?;
-            crossagents_link::forward(target, token, listen, None, |event| emit(&event)).await?;
+            let proxy = proxy::relay_proxy(relay.as_deref().filter(|_| target.custom_relay));
+            crossagents_link::forward(target, token, listen, proxy, |event| emit(&event)).await?;
             // Only a refused token ends the forward: exit 3 says so.
             std::process::exit(3);
         }

@@ -155,6 +155,7 @@ fn parse_device_os(raw: &str) -> Option<DeviceOs> {
 
 #[derive(Debug, Deserialize, Default)]
 struct NodeStreamQuery {
+    stream_id: Option<String>,
     #[serde(default)]
     os: String,
     #[serde(default)]
@@ -220,7 +221,10 @@ async fn node_stream(
         accounts_updated_at: None,
     };
 
-    let (mut rx, registration) = state.remote_nodes.register(info.clone()).await;
+    let (mut rx, registration) = state
+        .remote_nodes
+        .register_stream(info.clone(), q.stream_id)
+        .await;
     let (out_tx, out_rx) = mpsc::channel::<Result<SseEvent, Infallible>>(256);
     let cancel = authed.cancel;
     let shutdown = state.shutdown.clone();
@@ -265,12 +269,22 @@ async fn node_stream(
     )
 }
 
+#[derive(Deserialize)]
+struct NodeFramesQuery {
+    stream_id: Option<String>,
+}
+
 async fn node_frames(
     State(state): State<Arc<AppState>>,
     Extension(authed): Extension<AuthedNode>,
+    Query(q): Query<NodeFramesQuery>,
     body: String,
 ) -> StatusCode {
-    if state.remote_nodes.feed_frames(&authed.device.id, &body).await {
+    if state
+        .remote_nodes
+        .feed_stream_frames(&authed.device.id, q.stream_id.as_deref(), &body)
+        .await
+    {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::CONFLICT

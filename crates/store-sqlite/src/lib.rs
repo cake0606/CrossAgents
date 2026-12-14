@@ -396,6 +396,28 @@ fn not_found(key: &AgentKey) -> CoreError {
     CoreError::NotFound { kind: "agent", id }
 }
 
+// Read the candidate and the ambiguity check from the same snapshot. Seek
+// session starts by type (not the entire transcript), then check only matching
+// IDs against existing agents and later starts. A move keeps the agent ID;
+// a fork or a subsequent independent start has its own latest vendor ID.
+const REMOTE_RESUME_CANDIDATE: &str = "
+    SELECT json_extract(mine.data, '$.session_id'),
+           (SELECT peer.name
+              FROM events AS other INDEXED BY events_type
+              JOIN agents AS peer ON peer.id = other.agent_id
+             WHERE other.type = 'agent.session_started'
+               AND other.agent_id <> ?1
+               AND json_extract(other.data, '$.session_id') = json_extract(mine.data, '$.session_id')
+               AND trim(peer.node) = ?2 COLLATE NOCASE AND peer.plugin = ?3
+               AND NOT EXISTS (
+                   SELECT 1 FROM events AS newer INDEXED BY events_agent_seq
+                    WHERE newer.agent_id = other.agent_id AND newer.seq > other.seq
+                      AND newer.type = 'agent.session_started')
+             LIMIT 1)
+      FROM events AS mine INDEXED BY events_agent_seq
+     WHERE mine.agent_id = ?1 AND mine.type = 'agent.session_started'
+     ORDER BY mine.seq DESC LIMIT 1";
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn unavailable_model(
@@ -1813,6 +1835,19 @@ impl Store for SqliteStore {
         .await
         .map_err(storage)?;
         Ok(row.map(|(id,)| id))
+    }
+
+    async fn remote_resume_candidate(
+        &self,
+        agent: &Agent,
+    ) -> Result<Option<(String, Option<String>)>, CoreError> {
+        sqlx::query_as(REMOTE_RESUME_CANDIDATE)
+            .bind(agent.id.to_string())
+            .bind(agent.node.as_deref().map(str::trim))
+            .bind(&agent.plugin)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage)
     }
 
     async fn latest_agent_cost(&self, agent: AgentId) -> Result<Option<f64>, CoreError> {
@@ -3815,6 +3850,66 @@ mod tests {
             store.last_session_id(id).await.unwrap().as_deref(),
             Some("new")
         );
+    }
+
+    #[tokio::test]
+    async fn remote_resume_checks_only_competing_latest_sessions_using_indexes() {
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let mut a = agent("A");
+        a.node = Some("mac".into());
+        let mut b = agent("B");
+        b.node = a.node.clone();
+        let mut other_device = agent("elsewhere");
+        other_device.node = Some("linux".into());
+        let mut other_plugin = agent("other");
+        other_plugin.node = a.node.clone();
+        other_plugin.plugin = "codex".into();
+        let local = agent("local");
+        let started = |id, sid: &str| EventKind::AgentSessionStarted {
+            id,
+            session_id: sid.into(),
+        };
+        for agent in [&a, &b, &other_device, &other_plugin, &local] {
+            store.insert_agent(agent).await.unwrap();
+        }
+        assert_eq!(store.remote_resume_candidate(&a).await.unwrap(), None);
+        for id in [a.id, other_device.id, local.id, other_plugin.id, a.id] {
+            store.append_event(started(id, "same")).await.unwrap();
+        }
+        store
+            .update_agent_cwd(a.id, Path::new("/moved"))
+            .await
+            .unwrap();
+        store.append_event(started(b.id, "fork")).await.unwrap();
+        let unique = Some(("same".to_owned(), None));
+        assert_eq!(store.remote_resume_candidate(&a).await.unwrap(), unique);
+        store.append_event(started(b.id, "same")).await.unwrap();
+        for (agent, peer) in [(&a, &b), (&b, &a)] {
+            assert_eq!(
+                store.remote_resume_candidate(agent).await.unwrap(),
+                Some(("same".to_owned(), Some(peer.name.clone())))
+            );
+        }
+        // A historical match is no longer a competing latest session.
+        store.append_event(started(b.id, "next")).await.unwrap();
+        assert_eq!(store.remote_resume_candidate(&a).await.unwrap(), unique);
+        store.append_event(started(b.id, "same")).await.unwrap();
+        store.delete_agent(b.id).await.unwrap();
+        assert_eq!(store.remote_resume_candidate(&a).await.unwrap(), unique);
+
+        let plan = sqlx::QueryBuilder::<Sqlite>::new("EXPLAIN QUERY PLAN ")
+            .push(REMOTE_RESUME_CANDIDATE)
+            .build()
+            .bind(a.id.to_string())
+            .bind("mac")
+            .bind(&a.plugin)
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+        for row in plan {
+            let detail: String = row.get("detail");
+            assert!(!detail.starts_with("SCAN "), "{detail}");
+        }
     }
 
     #[tokio::test]

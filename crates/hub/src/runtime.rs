@@ -1187,6 +1187,44 @@ impl Runtime {
             Err(err) => return Err(err),
         };
 
+        // Carry on the agent's last conversation when the driver can, unless it is known
+        // not to carry on from where the agent is now.
+        let lost = agent.context_lost().map(str::to_owned);
+        // A renewed session (a new round's lead) starts fresh without a warning: it is the
+        // normal way a round starts, and the handoff in its kickoff carries the facts.
+        let renewed = agent.config.get(NEW_SESSION).is_some();
+        // Check before preparing credentials or dispatching any driver op.
+        // An ambiguity or a failed lookup must not enter the fresh-open fallback.
+        let previous = if !resolved.driver.capabilities().resume || lost.is_some() || renewed {
+            None
+        } else if is_remote_agent(&agent) {
+            match self.store().remote_resume_candidate(&agent).await? {
+                Some((_, Some(peer))) => {
+                    let message = format!(
+                        "{} 与 {peer} 在同一远程节点上的最新 {} 会话 ID 相同，已拒绝自动恢复。请先核实会话归属，或新建独立对话。",
+                        agent.name, agent.plugin
+                    );
+                    publish(
+                        &self.bus,
+                        EventKind::AgentError {
+                            id: agent.id,
+                            message: message.clone(),
+                        },
+                    )
+                    .await;
+                    set_status(&self.bus, agent.id, AgentStatus::Error).await;
+                    return Err(CoreError::Conflict(message));
+                }
+                Some((id, None)) => Some(id),
+                None => None,
+            }
+        } else {
+            self.store()
+                .last_session_id(agent.id)
+                .await
+                .unwrap_or_default()
+        };
+
         set_status(&self.bus, agent.id, AgentStatus::Starting).await;
         if let Some(message) = resolved.warning {
             publish(
@@ -1223,23 +1261,12 @@ impl Runtime {
             env: extras.env.clone(),
             events: events.clone(),
         };
-        // Carry on the agent's last conversation when the driver can, unless it is known
-        // not to carry on from where the agent is now.
-        let lost = agent.context_lost().map(str::to_owned);
-        // A renewed session (a new round's lead) starts fresh without a warning: it is the
-        // normal way a round starts, and the handoff in its kickoff carries the facts.
-        let renewed = agent.config.get(NEW_SESSION).is_some();
-        let previous = if resolved.driver.capabilities().resume && lost.is_none() && !renewed {
-            self.store()
-                .last_session_id(agent.id)
-                .await
-                .unwrap_or_default()
-        } else {
-            None
-        };
         let opened = match previous {
             Some(previous) => match resolved.driver.resume(&previous, spec(&events_tx)).await {
                 Ok(session) => Ok(session),
+                // The node may already have resumed it. Never follow an
+                // ambiguous result with a second, fresh session.
+                Err(err @ CoreError::OutcomeUnknown(_)) => Err(err),
                 Err(err) if carry => Err(CoreError::Agent(format!(
                     "cannot resume {}'s session in {} ({err}): its context was not carried over",
                     agent.name,
@@ -1700,6 +1727,9 @@ impl Runtime {
             ),
             Err(_) => (StreamRules::default(), None),
         };
+        // A node can restart between Open's Return and installation. Its
+        // buffered Exited must find this generation and evict it.
+        self.live.lock().await.insert(id, live);
         tokio::spawn(forward_events(
             self.bus.clone(),
             id,
@@ -1722,7 +1752,6 @@ impl Runtime {
             self.notice_state.clone(),
             self.store().clone(),
         ));
-        self.live.lock().await.insert(id, live);
         inbox
     }
 
@@ -2282,6 +2311,9 @@ impl Runtime {
         // Deciding whether it waits and putting it in line are one step: two concurrent
         // sends cannot both be told they are next (docs/tasks/DELIVERY-AUDIT.md §7, item 8).
         let admission = live.inbox.admit.lock().await;
+        if live.inbox.is_closed() {
+            return Err(CoreError::Agent(format!("agent {} stopped", agent.name)));
+        }
         let carried = if _human_gate.is_some() {
             self.absorb_pending_locked(agent.id, Some(&live.inbox))
                 .await
@@ -3863,6 +3895,10 @@ async fn handle_session_event(
             };
             drop(map);
             if let Some(gone) = gone {
+                // Pair with admission: finish or refuse an overlapping send
+                // before draining, even when the sender still holds a Live.
+                let admission = gone.inbox.admit.lock().await;
+                gone.inbox.close();
                 let waiting: Vec<MessageId> = gone
                     .inbox
                     .waiting
@@ -3871,6 +3907,7 @@ async fn handle_session_event(
                     .drain(..)
                     .map(|(m, _)| m)
                     .collect();
+                drop(admission);
                 for message_id in waiting {
                     // A person's message carries notices without being the digest. The
                     // process is gone, so the turn will not finish and release them.
