@@ -1,22 +1,47 @@
 // Execution nodes: the centre hub machine plus any connected (or known offline) remote nodes.
 // Shared across Sidebar, Home composer, Session header, and Devices page.
 
-import { useCallback, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { RemoteNodeInfo } from "@bindings/RemoteNodeInfo";
+import type { ConnectionState } from "./bridge";
 import { api } from "./api";
 import { useHubData, usePlugins } from "./hub";
 import { useConnectionState } from "./lib/useConnection";
+import {
+  cleanAccountLabel,
+  groupAccountsByDevice,
+  isCentreNode,
+  isRemoteHubMode,
+  isThisMachineNode,
+  nodeApiParam,
+  nodeDisplayName,
+  nodeFullLabel,
+  nodeRoleBadge,
+  normalizeOs,
+  pickBestNode,
+  sortNodesDeviceFirst,
+  type DeviceAccountGroup,
+  type NodeOs,
+} from "./lib/nodeIdentity";
 import { CENTRE_MACHINE } from "./lib/sidebarTree";
 
-export type NodeOs = "windows" | "macos" | "linux" | undefined;
+export {
+  cleanAccountLabel,
+  groupAccountsByDevice,
+  isCentreNode,
+  isRemoteHubMode,
+  isThisMachineNode,
+  nodeApiParam,
+  nodeDisplayName,
+  nodeFullLabel,
+  nodeRoleBadge,
+  pickBestNode,
+  sortNodesDeviceFirst,
+  type DeviceAccountGroup,
+  type NodeOs,
+};
 
-export function normalizeNodeOs(os?: string | null): NodeOs {
-  const v = os?.trim().toLowerCase();
-  if (v === "windows") return "windows";
-  if (v === "macos" || v === "darwin") return "macos";
-  if (v === "linux") return "linux";
-  return undefined;
-}
+export const normalizeNodeOs = normalizeOs;
 
 export function isRemoteNodeId(node?: string | null): node is string {
   const v = node?.trim();
@@ -41,20 +66,15 @@ export function nodeHasCapability(node: RemoteNodeInfo | undefined, capability: 
 
 /**
  * Picks the best default node for Settings → Models / CLIs:
- * - If the centre hub has installed CLIs, default to centre (`""`).
- * - Otherwise (headless cloud hub), pick the first online remote node with installed CLIs,
- *   then the first offline node with cached installed CLIs, then the first online remote node.
+ * - In remote mode, prefers THIS machine ("本机") over the remote Hub server.
+ * - Otherwise picks the first node (in device-first order) with installed CLIs.
  */
-export function pickDefaultCatalogNode(nodes: readonly RemoteNodeInfo[]): string {
-  const local = nodes.find((n) => n.local);
-  if (local && (local.plugins ?? []).some((p) => p.installed)) return "";
-  const onlineWithCli = nodes.find((n) => !n.local && n.online && (n.plugins ?? []).some((p) => p.installed));
-  if (onlineWithCli) return onlineWithCli.id;
-  const cachedWithCli = nodes.find((n) => !n.local && (n.plugins ?? []).some((p) => p.installed));
-  if (cachedWithCli) return cachedWithCli.id;
-  const onlineRemote = nodes.find((n) => !n.local && n.online);
-  if (onlineRemote) return onlineRemote.id;
-  return "";
+export function pickDefaultCatalogNode(
+  nodes: readonly RemoteNodeInfo[],
+  conn?: ConnectionState | null,
+  options?: { preferSelfEvenIfEmpty?: boolean },
+): string {
+  return pickBestNode(nodes, conn, options);
 }
 
 export function useNodes() {
@@ -83,9 +103,12 @@ export function useNodePlugins(nodeId?: string | null) {
 
 /**
  * Per-Hub persisted node selector for Settings pages (Models / Vendor CLIs).
- * Auto-selects the best node with installed CLIs on first visit (skipping headless cloud hubs).
+ * Orders devices device-first (本机 → 中心 → online → offline) and defaults to THIS machine.
  */
-export function useSettingsNode(storageKey: string) {
+export function useSettingsNode(
+  storageKey: string,
+  options?: { preferSelfEvenIfEmpty?: boolean },
+) {
   const nodes = useNodes();
   const connection = useConnectionState();
   const hubKey =
@@ -100,7 +123,14 @@ export function useSettingsNode(storageKey: string) {
       return null;
     }
   });
-  const list = nodes.data ?? [];
+  useEffect(() => {
+    try {
+      setStored(localStorage.getItem(fullKey));
+    } catch {
+      setStored(null);
+    }
+  }, [fullKey]);
+  const list = sortNodesDeviceFirst(nodes.data ?? [], connection);
   const validStored =
     stored !== null &&
     (stored === "" || list.some((n) => !n.local && (n.id === stored || n.name === stored)));
@@ -108,7 +138,7 @@ export function useSettingsNode(storageKey: string) {
     ? stored === ""
       ? ""
       : (list.find((n) => !n.local && (n.id === stored || n.name === stored))?.id ?? "")
-    : pickDefaultCatalogNode(list);
+    : pickDefaultCatalogNode(list, connection, options);
   const setTargetNodeId = useCallback(
     (next: string) => {
       const normalized = isRemoteNodeId(next) ? next.trim() : "";
@@ -126,11 +156,19 @@ export function useSettingsNode(storageKey: string) {
     : list.find((n) => n.local);
   return {
     nodes,
+    connection,
     list,
     targetNodeId: resolved,
     setTargetNodeId,
     activeNode,
+    /** Whether the selected node is a remote execution node (not the Hub server). */
     isRemote: !!resolved,
+    /** Whether the selected node is THIS computer (e.g. Mac when connected to a Linux Hub). */
+    isThisMachine: isThisMachineNode(activeNode, connection),
+    /** Whether the selected node is the Hub server. */
+    isCentre: isCentreNode(activeNode),
+    activeName: nodeDisplayName(activeNode, connection),
+    activeRole: nodeRoleBadge(activeNode, connection),
     isOnline: activeNode ? activeNode.online : true,
   };
 }
@@ -139,6 +177,13 @@ export function useSettingsNode(storageKey: string) {
 
 const NODE_STORAGE = "crossagents.node";
 const nodeListeners = new Set<() => void>();
+let selectedNodeExplicit = (() => {
+  try {
+    return localStorage.getItem(NODE_STORAGE) !== null;
+  } catch {
+    return false;
+  }
+})();
 let selectedNode = (() => {
   try {
     return localStorage.getItem(NODE_STORAGE) ?? "";
@@ -147,8 +192,13 @@ let selectedNode = (() => {
   }
 })();
 
+export function hasExplicitSelectedNode(): boolean {
+  return selectedNodeExplicit;
+}
+
 export function selectNode(nodeId: string) {
   const next = isRemoteNodeId(nodeId) ? nodeId.trim() : "";
+  selectedNodeExplicit = true;
   if (selectedNode === next) return;
   selectedNode = next;
   try {

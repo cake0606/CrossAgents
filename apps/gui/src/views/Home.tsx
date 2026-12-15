@@ -11,7 +11,22 @@ import { Avatar, BrandMark, ErrorBox, Field, Icon, VendorMark, agentLine, agentT
 import { sessionNumber } from "../lib/agentName";
 import { useHubData } from "../hub";
 import { CENTRE_MACHINE } from "../lib/sidebarTree";
-import { accountNodeId, agentMachineKey, nodeHasCapability, normalizeNodeOs, selectNode, useNodePlugins, useNodes, useSelectedNode } from "../nodes";
+import {
+  accountNodeId,
+  agentMachineKey,
+  hasExplicitSelectedNode,
+  isThisMachineNode,
+  nodeApiParam,
+  nodeDisplayName,
+  nodeHasCapability,
+  nodeRoleBadge,
+  normalizeNodeOs,
+  selectNode,
+  sortNodesDeviceFirst,
+  useNodePlugins,
+  useNodes,
+  useSelectedNode,
+} from "../nodes";
 import { OsIcon } from "../osIcon";
 import { useConnectionState } from "../lib/useConnection";
 import { t } from "../lib/i18n";
@@ -109,12 +124,18 @@ export function HomeView({
 } = {}) {
   const agents = useAgents();
   const nodes = useNodes();
+  const conn = useConnectionState();
   const selectedNode = useSelectedNode();
-  const remoteNodes = (nodes.data ?? []).filter((n) => !n.local);
-  const localNode = (nodes.data ?? []).find((n) => n.local);
+  const sortedNodes = sortNodesDeviceFirst(nodes.data ?? [], conn);
+  const remoteNodes = sortedNodes.filter((n) => !n.local);
+  const localNode = sortedNodes.find((n) => n.local);
+  const selfRemoteNode =
+    conn?.mode === "remote" ? remoteNodes.find((n) => isThisMachineNode(n, conn) && n.online) : undefined;
   const activeRemote = selectedNode
     ? remoteNodes.find((n) => n.id === selectedNode || n.name === selectedNode)
-    : undefined;
+    : !hasExplicitSelectedNode()
+      ? selfRemoteNode
+      : undefined;
   const activeNodeId = activeRemote?.id ?? "";
   const isRemoteNode = !!activeRemote;
   const remoteSupportsWorkspaces = !isRemoteNode || nodeHasCapability(activeRemote, "workspaces");
@@ -148,7 +169,7 @@ export function HomeView({
   const [folder, setFolder] = useState<string>();
   // A remote hub or a remote execution node has its folders on that machine: there is no
   // local system dialog for them, so the person types the path on that machine.
-  const remote = useConnectionState()?.mode === "remote";
+  const remote = conn?.mode === "remote";
   const manualOnly = remote || isRemoteNode;
   const [pathEntry, setPathEntry] = useState(false);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
@@ -663,7 +684,7 @@ export function HomeView({
       setFolder(dir);
     }
   };
-  const centreLabel = localNode?.hostname || "中心";
+  const centreLabel = nodeDisplayName(localNode, conn);
   const browseTargetNode = isRemoteNode ? activeRemote.id : "local";
   const browseTargetLabel = isRemoteNode ? activeRemote.name : centreLabel;
   const browseTargetOs = isRemoteNode ? activeRemote.os : localNode?.os;
@@ -758,32 +779,27 @@ export function HomeView({
   };
   const nodeItems: MenuItem[] =
     remoteNodes.length > 0
-      ? [
-          {
+      ? sortedNodes.map((n): MenuItem => {
+          const val = nodeApiParam(n);
+          const role = nodeRoleBadge(n, conn);
+          const name = nodeDisplayName(n, conn);
+          const installed = (n.plugins ?? []).filter((p) => p.installed).map((p) => vendorLabel(p.name));
+          const subParts = [
+            role,
+            n.online ? "在线" : "离线（请在该机器运行 crossagents node run）",
+            n.online ? (installed.length ? installed.join(" / ") : n.os && n.os !== "unknown" ? n.os : undefined) : undefined,
+          ].filter(Boolean);
+          return {
             kind: "item",
-            key: "node:local",
-            label: centreLabel,
-            sub: `中心 · 在线${localNode?.plugins?.filter((p) => p.installed).length ? ` · ${localNode.plugins.filter((p) => p.installed).map((p) => vendorLabel(p.name)).join(" / ")}` : ""}`,
-            icon: <OsIcon os={normalizeNodeOs(localNode?.os)} size={14} />,
-            on: !isRemoteNode,
-            onPick: () => switchTargetNode(""),
-          },
-          ...remoteNodes.map((n): MenuItem => {
-            const installed = (n.plugins ?? []).filter((p) => p.installed).map((p) => vendorLabel(p.name));
-            return {
-              kind: "item",
-              key: `node:${n.id}`,
-              label: n.name,
-              sub: n.online
-                ? `在线${installed.length ? ` · ${installed.join(" / ")}` : ` · ${n.os}`}`
-                : "离线（请在该机器运行 crossagents node run）",
-              icon: <OsIcon os={normalizeNodeOs(n.os)} size={14} />,
-              on: activeNodeId === n.id,
-              disabled: !n.online,
-              onPick: () => switchTargetNode(n.id),
-            };
-          }),
-        ]
+            key: `node:${val || "local"}`,
+            label: role ? `${name}（${role}）` : name,
+            sub: subParts.join(" · "),
+            icon: <OsIcon os={normalizeNodeOs(n.os)} size={14} />,
+            on: activeNodeId === val,
+            disabled: !n.online,
+            onPick: () => switchTargetNode(val),
+          };
+        })
       : [];
 
   /**
@@ -1137,8 +1153,16 @@ export function HomeView({
               {nodeItems.length > 0 && (
                 <ChipMenu
                   icon={<OsIcon os={normalizeNodeOs(isRemoteNode ? activeRemote.os : localNode?.os)} size={14} />}
-                  label={isRemoteNode ? activeRemote.name : centreLabel}
-                  title={`执行机器：${isRemoteNode ? `${activeRemote.name}（${activeRemote.os}）` : `${centreLabel}（中心）`}`}
+                  label={
+                    isRemoteNode
+                      ? isThisMachineNode(activeRemote, conn)
+                        ? `${activeRemote.name} · 本机`
+                        : activeRemote.name
+                      : remote
+                        ? `${centreLabel} · 中心`
+                        : centreLabel
+                  }
+                  title={`执行设备：${isRemoteNode ? `${activeRemote.name}${isThisMachineNode(activeRemote, conn) ? "（本机）" : ""}（${activeRemote.os}）` : `${centreLabel}（${remote ? "中心" : "本机 · 中心"}）`}`}
                   items={nodeItems}
                   up
                 />

@@ -13,7 +13,16 @@ import { avatarDataUrlFromFile } from "../avatarImages";
 import { ChatAvatar } from "../ChatAvatar";
 import { ErrorBox, FamilyMark, Icon, VendorMark, ago, type IconName } from "../components";
 import { onHubEvent, useConnectionStatus } from "../hub";
-import { useNodePlugins, useSettingsNode } from "../nodes";
+import {
+  isThisMachineNode,
+  nodeApiParam,
+  nodeDisplayName,
+  nodeRoleBadge,
+  normalizeNodeOs,
+  useNodePlugins,
+  useSettingsNode,
+} from "../nodes";
+import { OsIcon } from "../osIcon";
 import { useFeatureSupport } from "../lib/features";
 import { buildTag } from "../lib/build";
 import { setChatProfile, useChatProfile, type ChatProfile } from "../lib/chatProfile";
@@ -532,14 +541,23 @@ function UpdateCard() {
   );
 }
 
-/** Per vendor, every model its logins can use on the selected execution node, each with an incremental switch. */
+/** Per device, then per vendor, every model its logins can use on the selected device. */
 function ModelsPage() {
-  const { list: nodeList, targetNodeId, setTargetNodeId, activeNode, isRemote, isOnline } =
-    useSettingsNode("crossagents.settings.modelsNode");
+  const {
+    list: nodeList,
+    connection,
+    targetNodeId,
+    setTargetNodeId,
+    activeNode,
+    activeName,
+    activeRole,
+    isRemote,
+    isThisMachine,
+    isOnline,
+  } = useSettingsNode("crossagents.settings.modelsNode");
   const plugins = useNodePlugins(targetNodeId);
   const [query, setQuery] = useState("");
   const list = (plugins.data ?? []).filter((p) => p.all_models.length > 0);
-  const activeName = isRemote ? activeNode?.name || targetNodeId : activeNode?.hostname || "中心机器";
   const updatedAt = activeNode?.plugins_updated_at;
   return (
     <>
@@ -547,32 +565,42 @@ function ModelsPage() {
         新建 Chat、Work 和切换模型时，只列这里打开的模型；agent 找帮手、主导 agent 招人也只在这里面选。
       </p>
       {nodeList.length > 1 && (
-        <div className="setting-card" style={{ marginBottom: 12 }}>
-          <div className="setting-line">
-            <div>
-              <div className="setting-label">查看节点</div>
-              <div className="setting-hint">
-                可用性来自「{activeName}」
-                {isRemote ? (isOnline ? "（在线）" : `（离线快照${updatedAt ? ` · ${ago(updatedAt)}` : ""}）`) : "（中心）"}
-                ；启停策略对所有节点生效，仅增量改动本次勾选的模型，不影响其他节点独有模型。
-              </div>
+        <div className="setting-card device-picker-card" style={{ marginBottom: 12 }}>
+          <div className="device-picker-head">
+            <div className="setting-label">按设备查看可用模型</div>
+            <div className="setting-hint">
+              当前查看「{activeName}」
+              {activeRole ? `（${activeRole}）` : ""}
+              {isRemote ? (isOnline ? " · 在线" : ` · 离线快照${updatedAt ? ` · ${ago(updatedAt)}` : ""}`) : ""}
+              ；开关策略对所有设备生效，仅增量改动本次勾选的模型。
             </div>
-            <select
-              aria-label="选择节点查看可用模型"
-              value={targetNodeId}
-              onChange={(e) => setTargetNodeId(e.target.value)}
-            >
-              {nodeList.map((n) => {
-                const installedCount = (n.plugins ?? []).filter((p) => p.installed).length;
-                const val = n.local ? "" : n.id;
-                const label = n.local ? `${n.hostname || "中心"}（中心）` : n.name;
-                return (
-                  <option key={val || "local"} value={val}>
-                    {label} · {n.online ? "在线" : "离线"} · {installedCount} 个 CLI
-                  </option>
-                );
-              })}
-            </select>
+          </div>
+          <div className="device-tabs" role="tablist" aria-label="选择设备查看可用模型">
+            {nodeList.map((n) => {
+              const val = nodeApiParam(n);
+              const selected = val === targetNodeId;
+              const self = isThisMachineNode(n, connection);
+              const role = nodeRoleBadge(n, connection);
+              const name = nodeDisplayName(n, connection);
+              const installedCount = (n.plugins ?? []).filter((p) => p.installed).length;
+              return (
+                <button
+                  key={val || "local"}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  className={`device-tab ${selected ? "active" : ""} ${!n.online ? "offline" : ""}`}
+                  onClick={() => setTargetNodeId(val)}
+                >
+                  <OsIcon os={normalizeNodeOs(n.os)} size={14} />
+                  <span className="device-tab-name">{name}</span>
+                  {role && <span className={`chip small ${self ? "accent" : ""}`}>{role}</span>}
+                  <span className="device-tab-meta">
+                    {n.online ? `${installedCount} CLI` : "离线"}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
@@ -592,11 +620,13 @@ function ModelsPage() {
       ))}
       {plugins.data && !list.length && (
         <div className="muted">
-          {isRemote
-            ? `节点「${activeName}」还没有上报可用模型：请确认该机器已安装 CLI 并登录账号，或切换到其他节点。`
-            : nodeList.length > 1
-              ? `中心机器（${activeName}）上没有安装可用的 CLI；请上方切换到已安装 CLI 的执行节点（例如你的桌面电脑）。`
-              : "还没有可用的模型：先在「订阅与额度」里登录一个账号。"}
+          {isThisMachine
+            ? "本机还没有检测到可用的 CLI 模型：请先在「设置 → 智能体」安装 CLI，并在「订阅与额度」登录账号。"
+            : isRemote
+              ? `设备「${activeName}」还没有上报可用模型：请确认该机器已安装 CLI 并登录账号，或切换到其他设备。`
+              : nodeList.length > 1
+                ? `中心机器（${activeName}）上没有安装可用的 CLI；请上方切换到已安装 CLI 的设备（例如本机）。`
+                : "还没有可用的模型：先在「订阅与额度」里登录一个账号。"}
         </div>
       )}
     </>

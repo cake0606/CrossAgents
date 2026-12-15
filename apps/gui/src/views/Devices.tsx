@@ -12,7 +12,7 @@ import type { RemoteNodeInfo } from "@bindings/RemoteNodeInfo";
 import { ApiError, api, errorText } from "../api";
 import { ErrorBox } from "../components";
 import { onHubEvent, useHubData } from "../hub";
-import { normalizeNodeOs, useNodes } from "../nodes";
+import { isRemoteHubMode, isThisMachineNode, normalizeNodeOs, sortNodesDeviceFirst, useNodes } from "../nodes";
 import { vendorLabel } from "../lib/models";
 import { isOnline, isRevoked, isThisWindow, KIND_LABELS, LEVEL_LABELS, OS_UNKNOWN_HINT, sortDevices } from "../lib/devices";
 import { OsIcon, osName } from "../osIcon";
@@ -34,14 +34,16 @@ export function DevicesPage() {
   const revoke = useOperation("devices.revoke");
   const refused = revoke.refused ? revoke.reason : undefined;
   const [error, setError] = useState<string>();
+  const conn = useConnectionState();
+  const remoteHub = isRemoteHubMode(conn);
   const list = sortDevices(devices.data ?? []);
   const nodes = useNodes();
-  const remoteNodes = (nodes.data ?? []).filter((n) => !n.local);
+  const remoteNodes = sortNodesDeviceFirst((nodes.data ?? []).filter((n) => !n.local), conn);
   const [hub, setHub] = useState<HubInfo>();
   useEffect(() => {
     api.info().then(setHub, () => {});
   }, []);
-  const thisDevice = useConnectionState()?.remote?.deviceId;
+  const thisDevice = conn?.remote?.deviceId;
   useEffect(() => {
     if (!thisDevice) return;
     return onHubEvent((e) => {
@@ -84,14 +86,18 @@ export function DevicesPage() {
           <div className="device-name">
             <div className="setting-label">
               <OsIcon os={hub?.machine?.os} size={16} />
-              {hub?.machine?.hostname || "中心"}
-              <span className="chip small ok">中心 · hub 在这里</span>
+              {hub?.machine?.hostname || (remoteHub ? conn?.remote?.target.host || "远程中心" : "本机")}
+              <span className={`chip small ${remoteHub ? "ok" : "accent"}`}>
+                {remoteHub ? "远程中心 · hub 在这里" : "本机 · 中心"}
+              </span>
             </div>
             {!hub?.machine && <div className="setting-hint">{hub ? "这台 hub 还不报告所在机器" : "正在读取…"}</div>}
           </div>
         </div>
         {remoteNodes.length > 0 ? (
-          remoteNodes.map((node) => <RemoteNodeRow key={node.id} node={node} />)
+          remoteNodes.map((node) => (
+            <RemoteNodeRow key={node.id} node={node} isThisMachine={isThisMachineNode(node, conn)} />
+          ))
         ) : (
           <div className="setting-line">
             <div className="device-name">
@@ -101,7 +107,7 @@ export function DevicesPage() {
               </div>
               <div className="setting-hint">
                 在中心运行 <code>crossagents device add &lt;名字&gt; --kind node</code> 拿到凭据，再到 Mac / Linux / Windows 目标机运行{" "}
-                <code>crossagents node run --hub &lt;hub地址&gt; --token &lt;token&gt;</code>，本机 agent 即可跨系统读写文件、执行命令。
+                <code>crossagents node run --hub &lt;hub地址&gt; --token &lt;token&gt;</code>，即可跨系统读写文件、执行命令。
               </div>
             </div>
           </div>
@@ -143,7 +149,7 @@ export function DevicesPage() {
   );
 }
 
-function RemoteNodeRow({ node }: { node: RemoteNodeInfo }) {
+function RemoteNodeRow({ node, isThisMachine }: { node: RemoteNodeInfo; isThisMachine: boolean }) {
   const os = normalizeNodeOs(node.os);
   const installedPlugins = (node.plugins ?? []).filter((p) => p.installed);
   return (
@@ -152,6 +158,7 @@ function RemoteNodeRow({ node }: { node: RemoteNodeInfo }) {
         <div className="setting-label">
           <OsIcon os={os} size={15} />
           {node.name}
+          {isThisMachine && <span className="chip small accent">本机</span>}
           <span className={`chip small ${node.online ? "ok" : ""}`}>{node.online ? "在线节点" : "离线节点"}</span>
           {node.os && node.os !== "unknown" && (
             <span className="chip small">{node.arch ? `${node.os}/${node.arch}` : node.os}</span>
