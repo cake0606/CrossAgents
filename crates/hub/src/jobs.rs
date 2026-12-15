@@ -152,8 +152,9 @@ impl SessionJobs {
             ))
         })?;
 
-        let raw_uuid = uuid::Uuid::now_v7().simple().to_string();
-        let id = format!("job-{}", &raw_uuid[..10]);
+        // The first ten hex digits of a v7 UUID contain only time. Concurrent jobs
+        // must never share a cancellation handle or truncate each other's logs.
+        let id = format!("job-{}", uuid::Uuid::now_v7().simple());
         let log_path = self.logs_dir.join(format!("{id}.log"));
         let log_file = OpenOptions::new()
             .create(true)
@@ -175,6 +176,9 @@ impl SessionJobs {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // A surviving shell child can keep both output pipes open after cancellation.
+        #[cfg(unix)]
+        child_cmd.process_group(0);
         let mut child = child_cmd.spawn().map_err(|e| {
             CoreError::Agent(format!("cannot spawn background job `{label}`: {e}"))
         })?;
@@ -465,6 +469,11 @@ fn shell_command(command: &str) -> Command {
 }
 
 async fn kill_child_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(group) = child.id().filter(|id| *id > 1) {
+        // Only the private group created at spawn, while its leader is unreaped.
+        crossagents_core::process::kill_group(group);
+    }
     #[cfg(windows)]
     if let Some(pid) = child.id() {
         let mut kill = Command::new("taskkill");
@@ -792,6 +801,24 @@ mod tests {
                 && n.line.contains("succeeded")),
             "expected Decide wakeup notice, got: {notices:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_shell_and_its_children_leaves_other_jobs_running() {
+        let (jobs, _store, agent, _dir) = setup().await;
+        let (first, second) = tokio::join!(
+            jobs.start(&agent, "sleep 30 & wait".into(), None, None),
+            jobs.start(&agent, "sleep 30 & wait".into(), None, None),
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_ne!(first.id, second.id);
+        assert_ne!(first.log_path, second.log_path);
+        let stopped = jobs.cancel(&first.id, Some(agent.id)).await.unwrap();
+        assert_eq!(stopped.status, SessionJobStatus::Cancelled);
+        assert_eq!(jobs.get(&second.id).await.unwrap().status, SessionJobStatus::Running);
+        let stopped = jobs.cancel(&second.id, Some(agent.id)).await.unwrap();
+        assert_eq!(stopped.status, SessionJobStatus::Cancelled);
     }
 
     #[tokio::test]

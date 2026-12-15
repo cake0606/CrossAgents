@@ -124,10 +124,11 @@ fn same_file(left: &Path, right: &Path) -> bool {
 /// The shim name `argv[0]` asks for, if any: `C:\…\cargo.exe` and `cargo` are `cargo`, in any
 /// case.
 pub fn invoked_as(argv0: &OsStr) -> Option<&'static str> {
-    let name = Path::new(argv0).file_name()?.to_string_lossy().into_owned();
+    let file = Path::new(argv0).file_name()?.to_string_lossy();
+    let name = file.rsplit('\\').next()?;
     let stem = match name.to_lowercase().strip_suffix(".exe") {
         Some(_) => &name[..name.len() - 4],
-        None => name.as_str(),
+        None => name,
     };
     NAMES
         .iter()

@@ -127,10 +127,12 @@ pub fn build(f: &Facts, shell: Shell) -> ResumeCommandResponse {
         .is_some_and(|spec| spec.session_file_cwd_scoped);
     if let Some(file) = &f.session_file
         && session_file_cwd_scoped
+        // A Windows session path can be inspected by a Unix Hub.
         && file
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|dir| !is_project_dir_of(&dir.to_string_lossy(), &f.cwd))
+            .to_string_lossy()
+            .rsplit(['/', '\\'])
+            .nth(1)
+            .is_some_and(|dir| !is_project_dir_of(dir, &f.cwd))
     {
         out.notes.push(format!(
             "会话文件在 {}：CLI 按当前目录列出会话，在这个目录直接打开恢复列表可能看不到它，按 id 恢复不受影响",
