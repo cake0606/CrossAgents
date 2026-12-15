@@ -1947,7 +1947,8 @@ fn runs_when_opened(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DockEdge, PxRect, WindowAction, WindowMode, compute_dock_positions, compute_snap_edge,
+        DockEdge, PxRect, WindowAction, WindowMode, can_pick_local_folder, compute_dock_positions,
+        compute_snap_edge,
     };
 
     #[test]
