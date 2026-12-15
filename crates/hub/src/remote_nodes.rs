@@ -738,6 +738,18 @@ impl RemoteNodes {
             .cloned()
     }
 
+    /// Resolves `(display_name, os)` for a remote node from live connections or persisted snapshots.
+    pub async fn describe_node(&self, key: &str) -> Option<(String, String)> {
+        let (device_id, online) = self.resolve_any_id(key).await?;
+        if let Some(info) = online {
+            return Some((info.name, info.os));
+        }
+        let snaps = self.snapshots.read().await;
+        snaps
+            .get(&device_id)
+            .map(|s| (s.name.clone(), s.os.clone()))
+    }
+
     /// Returns all sanitized remote accounts (online and offline snapshots) enriched with node
     /// display name, online state, observation timestamp, and active agents bound to `(node, account)`.
     pub async fn all_remote_accounts(

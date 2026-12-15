@@ -37,6 +37,15 @@ impl Shell {
         }
     }
 
+    /// Shell matching a remote node's reported OS (`"windows"` -> PowerShell, others -> `sh`).
+    pub fn for_os(os: &str) -> Self {
+        if os.trim().eq_ignore_ascii_case("windows") {
+            Self::PowerShell
+        } else {
+            Self::Sh
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::PowerShell => "powershell",

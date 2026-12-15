@@ -504,6 +504,27 @@ pub fn is_remote_agent(agent: &Agent) -> bool {
     )
 }
 
+fn normalize_remote_os(raw_os: &str, cwd: &Path) -> &'static str {
+    match raw_os.trim().to_ascii_lowercase().as_str() {
+        "windows" => "windows",
+        "macos" | "darwin" => "macos",
+        "linux" => "linux",
+        _ => {
+            let s = cwd.to_string_lossy();
+            let bytes = s.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+            {
+                "windows"
+            } else {
+                "linux"
+            }
+        }
+    }
+}
+
 /// Messages to an agent's event forwarder, kept in order with the session's own events.
 enum Control {
     TurnStarted(MessageId),
@@ -3191,18 +3212,7 @@ impl Runtime {
         use crate::resume;
         let agent = self.store().get_agent(key).await?;
         if is_remote_agent(&agent) {
-            let session_id = self.store().last_session_id(agent.id).await?;
-            return Ok(crossagents_api_types::ResumeCommandResponse {
-                command: None,
-                unavailable: Some(
-                    "该会话运行在远程节点上，暂不支持在中心生成本机终端恢复命令".into(),
-                ),
-                session_id,
-                cwd: agent.cwd.display().to_string(),
-                shell: String::new(),
-                env: Vec::new(),
-                notes: Vec::new(),
-            });
+            return self.remote_resume_command(&agent).await;
         }
         let external = agent.plugin == EXTERNAL_PLUGIN;
         let resolved = if external {
@@ -3261,6 +3271,118 @@ impl Runtime {
             session_file,
         };
         Ok(resume::build(&facts, resume::Shell::here()))
+    }
+
+    /// Generates a terminal resume command targeting a remote execution node's own OS and shell.
+    async fn remote_resume_command(
+        &self,
+        agent: &Agent,
+    ) -> Result<crossagents_api_types::ResumeCommandResponse, CoreError> {
+        use crate::resume;
+
+        let node_key = agent.node.as_deref().unwrap_or_default().trim();
+        let (node_name, raw_os) = match &self.remote_nodes {
+            Some(nodes) => nodes
+                .describe_node(node_key)
+                .await
+                .unwrap_or_else(|| (node_key.to_owned(), String::new())),
+            None => (node_key.to_owned(), String::new()),
+        };
+        let os_key = normalize_remote_os(&raw_os, &agent.cwd);
+        let shell = resume::Shell::for_os(os_key);
+        let external = agent.plugin == EXTERNAL_PLUGIN;
+        let resolved = if external {
+            None
+        } else {
+            self.plugins
+                .local_driver(&agent.plugin, agent.driver.as_deref())
+                .ok()
+        };
+        let kind = resolved.as_ref().map(|driver| driver.kind());
+        let resumes = match self.capabilities(agent).await {
+            Some(caps) => caps.resume,
+            None => resolved.as_ref().is_some_and(|d| d.capabilities().resume),
+        };
+        let session_id = self.store().last_session_id(agent.id).await?;
+        let program = command_of(agent).or_else(|| {
+            let config = self
+                .plugins
+                .config(&agent.plugin)
+                .or_else(|| crossagents_plugins::builtin::config(&agent.plugin).cloned())?;
+            if let Some(cmd) = config
+                .locate
+                .commands
+                .get_for(os_key)
+                .and_then(|cmds| cmds.first())
+            {
+                return Some(vec![cmd.clone()]);
+            }
+            if !config.native_command.is_empty() {
+                return Some(config.native_command.clone());
+            }
+            if !config.command.is_empty() {
+                return Some(config.command.clone());
+            }
+            None
+        });
+        let base_spec = resolved
+            .as_ref()
+            .and_then(|driver| driver.terminal_resume_spec(&[]));
+        let mut env = Vec::new();
+        if let Some(nodes) = &self.remote_nodes
+            && let Some(account_id) = agent
+                .config
+                .get("account")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Some(quota) = nodes.find_account(node_key, account_id).await
+        {
+            if let Some(var) = base_spec
+                .as_ref()
+                .and_then(|spec| spec.config_dir_env.as_deref())
+            {
+                let home = quota.account.home.to_string_lossy();
+                let home = home.trim();
+                if !home.is_empty() {
+                    env.push((var.to_owned(), home.to_owned()));
+                }
+            }
+            if let Some(proxy) = quota
+                .account
+                .proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("direct"))
+            {
+                env.push(("HTTPS_PROXY".to_owned(), proxy.to_owned()));
+            }
+        }
+        let resume_spec = resolved
+            .as_ref()
+            .and_then(|driver| driver.terminal_resume_spec(&env));
+        let facts = resume::Facts {
+            name: agent.name.clone(),
+            external,
+            kind,
+            resume_spec,
+            resumes,
+            session_id,
+            context_lost: agent.context_lost().map(str::to_owned),
+            cwd_exists: true,
+            moved_away: agent.archived_at.is_some() && agent.cwd != agent.home(),
+            cwd: agent.cwd.clone(),
+            program,
+            env,
+            live: self.is_live(agent.id).await,
+            session_file: None,
+        };
+        let mut out = resume::build(&facts, shell);
+        if out.command.is_some() && !node_name.is_empty() {
+            out.notes
+                .insert(0, format!("此命令需在节点「{node_name}」的终端中运行"));
+        }
+        Ok(out)
     }
 
     /// Drops the [`crossagents_core::CONTEXT_LOST`] mark once a new session has opened.
@@ -5587,6 +5709,122 @@ mod tests {
                 (Some("gemini-4-neon-xhigh".into()), Some(String::new())),
                 (Some("gemini-4-neon-xhigh".into()), Some(String::new())),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_agent_resume_command_matches_target_node_os() {
+        let store = Arc::new(
+            crossagents_store_sqlite::SqliteStore::open_in_memory()
+                .await
+                .unwrap(),
+        );
+        let bus = Arc::new(EventBus::new(store.clone()));
+        let remote_nodes = Arc::new(crate::remote_nodes::RemoteNodes::new());
+        let (_mac_rx, _mac_reg) = remote_nodes
+            .register(crossagents_api_types::RemoteNodeInfo {
+                id: "mac-node-1".into(),
+                name: "Mac".into(),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                hostname: "MacBook-Pro".into(),
+                shell: "zsh".into(),
+                default_cwd: "/Users/me".into(),
+                chats_dir: None,
+                worktrees_dir: None,
+                version: "0.3.41".into(),
+                connected_at: Utc::now(),
+                local: false,
+                online: true,
+                capabilities: vec![],
+                plugins: vec![],
+                plugins_updated_at: None,
+                accounts_updated_at: None,
+            })
+            .await;
+
+        let runtime = Runtime::new(bus.clone(), PluginRegistry::with_config(&Default::default()))
+            .with_remote_nodes(remote_nodes);
+
+        // 1. macOS remote Claude session -> POSIX `sh` command with node note.
+        let mac_agent = Agent {
+            node: Some("mac-node-1".into()),
+            id: AgentId::new(),
+            name: "MacClaude".into(),
+            name_source: Default::default(),
+            plugin: "claude".into(),
+            driver: None,
+            model: Some("claude-sonnet".into()),
+            role: crossagents_core::Role::Worker,
+            home: PathBuf::from("/Users/me/repo"),
+            cwd: PathBuf::from("/Users/me/repo"),
+            config: serde_json::json!({}),
+            status: AgentStatus::Stopped,
+            created_at: Utc::now(),
+            profile: Default::default(),
+            topic: None,
+            archived_at: None,
+        };
+        store.insert_agent(&mac_agent).await.unwrap();
+        bus.publish(EventKind::AgentSessionStarted {
+            id: mac_agent.id,
+            session_id: "sess-mac-1".into(),
+        })
+        .await
+        .unwrap();
+
+        let mac_res = runtime
+            .resume_command(&AgentKey::Id(mac_agent.id))
+            .await
+            .unwrap();
+        assert_eq!(mac_res.unavailable, None);
+        assert_eq!(mac_res.shell, "sh");
+        assert_eq!(
+            mac_res.command.as_deref(),
+            Some("cd '/Users/me/repo' && 'claude' --resume 'sess-mac-1'")
+        );
+        assert!(
+            mac_res.notes.iter().any(|n| n.contains("Mac")),
+            "expected node note in {:?}",
+            mac_res.notes
+        );
+
+        // 2. Offline Windows remote Codex session -> PowerShell inferred from Windows cwd.
+        let win_agent = Agent {
+            node: Some("win-offline".into()),
+            id: AgentId::new(),
+            name: "WinCodex".into(),
+            name_source: Default::default(),
+            plugin: "codex".into(),
+            driver: None,
+            model: Some("gpt-5".into()),
+            role: crossagents_core::Role::Worker,
+            home: PathBuf::from(r"C:\work\app"),
+            cwd: PathBuf::from(r"C:\work\app"),
+            config: serde_json::json!({}),
+            status: AgentStatus::Stopped,
+            created_at: Utc::now(),
+            profile: Default::default(),
+            topic: None,
+            archived_at: None,
+        };
+        store.insert_agent(&win_agent).await.unwrap();
+        bus.publish(EventKind::AgentSessionStarted {
+            id: win_agent.id,
+            session_id: "sess-win-2".into(),
+        })
+        .await
+        .unwrap();
+
+        let win_res = runtime
+            .resume_command(&AgentKey::Id(win_agent.id))
+            .await
+            .unwrap();
+        assert_eq!(win_res.unavailable, None);
+        assert_eq!(win_res.shell, "powershell");
+        assert_eq!(
+            win_res.command.as_deref(),
+            Some(r"Set-Location -LiteralPath 'C:\work\app'; & 'codex' 'resume' 'sess-win-2'")
         );
     }
 }

@@ -209,7 +209,7 @@ export function installTauriBridge() {
       statuses.add(listener);
       return () => statuses.delete(listener);
     },
-    pickFolder: () => invoke<string | null>("pick_folder", {}),
+    pickFolder: (opts) => invoke<string | null>("pick_folder", { allowSelfNode: opts?.allowSelfNode ?? false }),
     openPath: (scope, path) => invoke<{ copy: boolean }>("open_path", { scope, path }),
     writeClipboard: (text) => invoke<void>("write_clipboard", { text }),
     setTheme: ({ dark }) => { void invoke("set_theme", { dark }).catch(console.warn); },

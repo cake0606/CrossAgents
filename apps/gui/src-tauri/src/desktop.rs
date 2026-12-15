@@ -1689,14 +1689,19 @@ pub fn show_window(app: &AppHandle) {
     }
 }
 
+fn can_pick_local_folder(is_remote: bool, allow_self_node: bool) -> bool {
+    !is_remote || allow_self_node
+}
+
 #[tauri::command]
 pub async fn pick_folder(
     app: AppHandle,
     window: Window,
     remote: State<'_, Remote>,
+    allow_self_node: Option<bool>,
 ) -> Result<Option<String>, String> {
-    if remote.is_remote() {
-        return Err("远程模式下不能选择本机目录".into());
+    if !can_pick_local_folder(remote.is_remote(), allow_self_node.unwrap_or(false)) {
+        return Err("远程模式下仅在目标设备为本机时可调用系统目录选择器".into());
     }
     let (send, receive) = tokio::sync::oneshot::channel();
     app.dialog()
@@ -2047,5 +2052,13 @@ mod tests {
             !code.contains("get_webview_window"),
             "desktop.rs must use get_window instead of get_webview_window"
         );
+    }
+
+    #[test]
+    fn local_folder_picker_allows_self_node_in_remote_mode() {
+        assert!(can_pick_local_folder(false, false));
+        assert!(can_pick_local_folder(false, true));
+        assert!(!can_pick_local_folder(true, false));
+        assert!(can_pick_local_folder(true, true));
     }
 }

@@ -167,10 +167,12 @@ export function HomeView({
   })();
   const current = list.find((w) => w.key === scope);
   const [folder, setFolder] = useState<string>();
-  // A remote hub or a remote execution node has its folders on that machine: there is no
-  // local system dialog for them, so the person types the path on that machine.
+  // A remote hub or another remote execution node has its folders on that machine: only when
+  // targeting THIS computer (local mode on centre, or remote mode targeting this computer's own
+  // execution node) can the native system folder dialog pick a valid directory.
   const remote = conn?.mode === "remote";
-  const manualOnly = remote || isRemoteNode;
+  const targetIsThisMachine = isRemoteNode ? isThisMachineNode(activeRemote, conn) : !remote;
+  const manualOnly = !targetIsThisMachine;
   const [pathEntry, setPathEntry] = useState(false);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
   const [manualPath, setManualPath] = useState("");
@@ -754,13 +756,18 @@ export function HomeView({
               label: t("home.pickFolder"),
               icon: <Icon name="folder" size={14} />,
               onPick: async () => {
-                const dir = await pickFolder();
-                if (!dir) return;
-                const known = list.find((w) => w.key === wsKey(dir));
-                if (known) {
-                  setFolder(undefined);
-                  selectWorkspace(known.key);
-                } else setFolder(dir);
+                try {
+                  const dir = await pickFolder({ allowSelfNode: remote });
+                  if (!dir) return;
+                  const known = list.find((w) => w.key === wsKey(dir));
+                  if (known) {
+                    setFolder(undefined);
+                    selectWorkspace(known.key);
+                  } else setFolder(dir);
+                } catch {
+                  // Fallback for older desktop shells that still reject `pick_folder` in remote mode.
+                  setDirPickerOpen(true);
+                }
               },
             } satisfies MenuItem,
           ]
@@ -1169,7 +1176,14 @@ export function HomeView({
               )}
               <ChipMenu
                 icon={wsLabel ? <span className={`ws-dot av-${hueOf(wsKey(folder ?? current!.path))}`} /> : <Icon name={mode === "chat" ? "chat" : "folder"} size={14} />}
-                label={wsLabel ?? (isRemoteNode ? `${activeRemote.name} · 随便聊聊` : remote ? "输入中心上的路径" : t(mode === "chat" ? "home.noProject" : "home.chooseWorkspace"))}
+                label={
+                  wsLabel ??
+                  (targetIsThisMachine
+                    ? t(mode === "chat" ? "home.noProject" : "home.chooseWorkspace")
+                    : isRemoteNode
+                      ? `${activeRemote.name} · 随便聊聊`
+                      : "输入中心上的路径")
+                }
                 title={folder ?? current?.path}
                 items={wsItems}
                 up
