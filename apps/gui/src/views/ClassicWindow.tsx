@@ -44,7 +44,8 @@ import { CENTRE_MACHINE, agentMachine, shortSince, summaryText } from "../lib/si
 import { todoItems } from "../lib/todos";
 import { stepLine } from "../lib/workGroups";
 import { RowElapsed, useRowLive } from "../liveTurn";
-import { normalizeNodeOs, selectNode, useNodes } from "../nodes";
+import { isRemoteHubMode, isThisMachineNode, normalizeNodeOs, selectNode, sortNodesDeviceFirst, useNodes } from "../nodes";
+import { useConnectionState } from "../lib/useConnection";
 import { OsIcon } from "../osIcon";
 import { useQuestions } from "../questions";
 import { ScopedNameLabel, encodeSessionDrag } from "../sessionRef";
@@ -68,6 +69,8 @@ type MachineSummary = {
   key: string;
   label: string;
   subtitle?: string;
+  role?: string;
+  isThisMachine: boolean;
   os?: string;
   remote: boolean;
   online: boolean;
@@ -77,9 +80,12 @@ type MachineSummary = {
   node?: RemoteNodeInfo;
 };
 
-/** Friendly short name for the local centre machine (avoid ugly `DESKTOP-Q7A9...` truncation). */
-function localMachineLabel(hostname?: string | null): { label: string; subtitle?: string } {
+/** Friendly short name for the centre machine; never calls a remote Hub "本机". */
+function centreMachineLabel(hostname?: string | null, remoteHub?: boolean, remoteHost?: string): { label: string; subtitle?: string } {
   const h = hostname?.trim();
+  if (remoteHub) {
+    return { label: h || remoteHost || "远程中心" };
+  }
   if (!h) return { label: "本机" };
   if (/^(?:DESKTOP|LAPTOP|WIN)-[A-Z0-9_-]{4,}$/i.test(h)) {
     return { label: "本机", subtitle: h };
@@ -93,6 +99,8 @@ export function ClassicWindow({ route }: { route: string[] }) {
   const tree = useRunTree();
   const questions = useQuestions();
   const nodesData = useNodes();
+  const conn = useConnectionState();
+  const remoteHub = isRemoteHubMode(conn);
   const unread = useUnread();
   const runningJobs = useRunningJobs();
   const status = useConnectionStatus();
@@ -136,34 +144,38 @@ export function ClassicWindow({ route }: { route: string[] }) {
   const runningAgents = useMemo(() => agents.filter(isRunning), [agents, unread, runningJobs]);
   const unreadCount = useMemo(() => Object.values(unread).filter((u) => u.kind === "done" || u.kind === "error").length, [unread]);
 
-  // All execution machines: centre first, then remote nodes, then any historical node ids.
+  // All execution machines: 本机 first, then centre (if remote), then remote nodes.
   const machines = useMemo<MachineSummary[]>(() => {
-    const order: string[] = [CENTRE_MACHINE];
-    const seen = new Set<string>(order);
-    for (const n of remoteNodes) {
-      if (!seen.has(n.id)) {
-        seen.add(n.id);
-        order.push(n.id);
-      }
-    }
-    for (const a of agents) {
-      const k = agentMachine(a);
+    const sortedRemotes = sortNodesDeviceFirst(remoteNodes, conn);
+    const selfId = remoteHub ? conn?.remote?.deviceId : undefined;
+    const order: string[] = [];
+    const seen = new Set<string>();
+    const pushKey = (k: string) => {
       if (!seen.has(k)) {
         seen.add(k);
         order.push(k);
       }
-    }
-    const localName = localMachineLabel(hubInfo?.machine?.hostname);
+    };
+    if (selfId && sortedRemotes.some((n) => n.id === selfId)) pushKey(selfId);
+    pushKey(CENTRE_MACHINE);
+    for (const n of sortedRemotes) pushKey(n.id);
+    for (const a of agents) pushKey(agentMachine(a));
+
+    const centreName = centreMachineLabel(hubInfo?.machine?.hostname, remoteHub, conn?.remote?.target.host);
     return order.map((key) => {
       const list = agents.filter((a) => agentMachine(a) === key);
       const node = key === CENTRE_MACHINE ? undefined : remoteNodeMap.get(key);
       const remote = key !== CENTRE_MACHINE;
+      const self = remote ? isThisMachineNode(node, conn) : !remoteHub;
+      const role = self ? (remote ? "本机" : "本机 · 中心") : !remote ? "中心" : undefined;
       const busy = list.filter(isRunning).length;
       const needs = list.filter((a) => todoIdSet.has(a.id) || a.status === "error").length;
       return {
         key,
-        label: remote ? node?.name || key : localName.label,
-        subtitle: remote ? (node?.hostname && node.hostname !== node.name ? node.hostname : undefined) : localName.subtitle,
+        label: remote ? node?.name || key : centreName.label,
+        subtitle: remote ? (node?.hostname && node.hostname !== node.name ? node.hostname : undefined) : centreName.subtitle,
+        role,
+        isThisMachine: self,
         os: remote ? normalizeNodeOs(node?.os) : normalizeNodeOs(hubInfo?.machine?.os),
         remote,
         online: remote ? Boolean(node?.online) : status === "connected",
@@ -173,7 +185,7 @@ export function ClassicWindow({ route }: { route: string[] }) {
         node,
       };
     });
-  }, [agents, remoteNodes, remoteNodeMap, todoIdSet, hubInfo?.machine?.hostname, hubInfo?.machine?.os, status, unread, runningJobs]);
+  }, [agents, remoteNodes, remoteNodeMap, todoIdSet, hubInfo?.machine?.hostname, hubInfo?.machine?.os, status, unread, runningJobs, conn, remoteHub]);
 
   const machineMap = useMemo(() => new Map(machines.map((m) => [m.key, m])), [machines]);
   const hasMultipleNodes = machines.length > 1;
@@ -487,7 +499,7 @@ export function ClassicWindow({ route }: { route: string[] }) {
                       <span className="classic-popover-main">
                         <span className="classic-popover-name">
                           {m.label}
-                          {!m.remote && <span className="classic-popover-tag">中心</span>}
+                          {m.role && <span className={`classic-popover-tag ${m.isThisMachine ? "is-self" : ""}`}>{m.role}</span>}
                         </span>
                         <span className="classic-popover-sub">
                           {m.subtitle ? `${m.subtitle} · ` : ""}

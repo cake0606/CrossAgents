@@ -15,7 +15,19 @@ import { api, errorText } from "../api";
 import { DayColumns, RankBars, compact, dailySeries } from "../charts";
 import { ErrorBox, Field, Icon, VendorMark, ago, vendorName } from "../components";
 import { onHubEvent, useHubData, usePlugins } from "../hub";
-import { accountNodeId, nodeHasCapability, pickDefaultCatalogNode, useNodes } from "../nodes";
+import {
+  accountNodeId,
+  cleanAccountLabel,
+  groupAccountsByDevice,
+  isThisMachineNode,
+  nodeDisplayName,
+  nodeFullLabel,
+  nodeHasCapability,
+  pickDefaultCatalogNode,
+  sortNodesDeviceFirst,
+  useNodes,
+} from "../nodes";
+import { OsIcon } from "../osIcon";
 import type { RemoteNodeInfo } from "@bindings/RemoteNodeInfo";
 import { creditText, egressOf, level, planLabel, resetText, windowLabel, type Level } from "../lib/quota";
 import { prettyModel, providerLabel, regionLabel, vendorRegion } from "../lib/models";
@@ -77,8 +89,10 @@ function accountRowKey(a: AccountQuota): string {
 export function QuotaSection() {
   const quota = useQuota();
   const nodes = useNodes();
-  const nodeList = nodes.data ?? [];
-  const localNodeName = nodeList.find((n) => n.local)?.hostname || "中心";
+  const conn = useConnectionState();
+  const nodeList = sortNodesDeviceFirst(nodes.data ?? [], conn);
+  const localNode = nodeList.find((n) => n.local);
+  const localNodeName = nodeDisplayName(localNode, conn);
   const [adding, setAdding] = useState(false);
   const [open, setOpen] = useState<string>();
   const [layout, setLayout] = useState<ViewLayout>("deck");
@@ -108,14 +122,14 @@ export function QuotaSection() {
     const map = new Map<string, { id: string; label: string; online: boolean }>();
     for (const n of nodeList) {
       const id = n.local ? "local" : n.id;
-      map.set(id, { id, label: n.local ? `${n.hostname || "中心"}（中心）` : n.name, online: n.online });
+      map.set(id, { id, label: nodeFullLabel(n, conn), online: n.online });
     }
     for (const a of accounts) {
       const nid = accountNodeId(a) || "local";
       if (!map.has(nid)) {
         map.set(nid, {
           id: nid,
-          label: nid === "local" ? `${localNodeName}（中心）` : (a.node_name || nid),
+          label: nid === "local" ? nodeFullLabel(localNode, conn) : (a.node_name || nid),
           online: a.node_online ?? true,
         });
       }
@@ -130,6 +144,8 @@ export function QuotaSection() {
   const counts = { ok: 0, warn: 0, danger: 0, unknown: 0 };
   for (const a of filtered) counts[accountHealth(a)]++;
   const visible = filtered.filter((a) => statusFilter === "all" || accountHealth(a) === statusFilter);
+  const deviceGroups = groupAccountsByDevice(visible, nodeList, conn);
+  const groupByDevice = hasMultipleNodes && activeNodeFilter === "all";
   const localAccounts = accounts.filter((a) => !accountNodeId(a));
 
   return (
@@ -192,26 +208,69 @@ export function QuotaSection() {
           </div>
 
           {visible.length > 0 ? (
-            <div className={`accounts accounts-${layout}`}>
-              {visible.map((a) => {
-                const rowKey = accountRowKey(a);
-                return (
-                  <AccountRow
-                    key={rowKey}
-                    quota={a}
-                    meta={providerMeta[a.account.provider]}
-                    showNodeBadge={hasMultipleNodes}
-                    localNodeName={localNodeName}
-                    color={seriesColor(accounts.indexOf(a))}
-                    meterMode={meterMode}
-                    open={open === rowKey}
-                    signingIn={signingIn.includes(a.account.id)}
-                    onToggle={() => setOpen(open === rowKey ? undefined : rowKey)}
-                    onChange={quota.reload}
-                  />
-                );
-              })}
-            </div>
+            groupByDevice ? (
+              <div className="quota-device-groups">
+                {deviceGroups.map((g) => (
+                  <div key={g.key} className="quota-device-group">
+                    <div className="quota-device-head">
+                      <OsIcon os={g.os} size={15} />
+                      <h3 className="quota-device-name">{g.name}</h3>
+                      {g.role && <span className={`chip small ${g.isThisMachine ? "accent" : ""}`}>{g.role}</span>}
+                      {!g.online && <span className="chip small muted">离线快照</span>}
+                      <span className="muted small">{g.accounts.length} 个账号</span>
+                    </div>
+                    <div className={`accounts accounts-${layout}`}>
+                      {g.accounts.map((a) => {
+                        const rowKey = accountRowKey(a);
+                        return (
+                          <AccountRow
+                            key={rowKey}
+                            quota={a}
+                            meta={providerMeta[a.account.provider]}
+                            showNodeBadge={false}
+                            isThisMachine={g.isThisMachine}
+                            localNodeName={localNodeName}
+                            color={seriesColor(accounts.indexOf(a))}
+                            meterMode={meterMode}
+                            open={open === rowKey}
+                            signingIn={signingIn.includes(a.account.id)}
+                            onToggle={() => setOpen(open === rowKey ? undefined : rowKey)}
+                            onChange={quota.reload}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className={`accounts accounts-${layout}`}>
+                {visible.map((a) => {
+                  const rowKey = accountRowKey(a);
+                  const nid = accountNodeId(a);
+                  const ownerNode = nid ? nodeList.find((n) => !n.local && n.id === nid) : localNode;
+                  const selfMachine = ownerNode
+                    ? isThisMachineNode(ownerNode, conn)
+                    : !nid && conn?.mode !== "remote";
+                  return (
+                    <AccountRow
+                      key={rowKey}
+                      quota={a}
+                      meta={providerMeta[a.account.provider]}
+                      showNodeBadge={hasMultipleNodes}
+                      isThisMachine={selfMachine}
+                      localNodeName={localNodeName}
+                      color={seriesColor(accounts.indexOf(a))}
+                      meterMode={meterMode}
+                      open={open === rowKey}
+                      signingIn={signingIn.includes(a.account.id)}
+                      onToggle={() => setOpen(open === rowKey ? undefined : rowKey)}
+                      onChange={quota.reload}
+                    />
+                  );
+                })}
+              </div>
+            )
           ) : <p className="muted quota-no-match">没有匹配的账号。</p>}
           {localAccounts.length > 0 && <AllUsage accounts={localAccounts} providerMeta={providerMeta} />}
         </>
@@ -264,6 +323,7 @@ function AccountRow({
   quota,
   meta,
   showNodeBadge,
+  isThisMachine,
   localNodeName,
   color,
   meterMode,
@@ -275,6 +335,7 @@ function AccountRow({
   quota: AccountQuota;
   meta?: AccountProviderMeta;
   showNodeBadge: boolean;
+  isThisMachine: boolean;
   localNodeName: string;
   color: string;
   meterMode: MeterMode;
@@ -310,7 +371,7 @@ function AccountRow({
     ? (meta?.sites?.find((s) => s.id === account.codebuddy_site)?.label ??
         (account.codebuddy_site === "china" ? "国内站" : "国际站"))
     : undefined;
-  const name = account.label || account.id;
+  const name = cleanAccountLabel(account.label || account.id, isThisMachine) || account.id;
   const plan = planLabel(status.plan);
   const credits = status.credits;
   const balance = credits && (credits.has_credits || credits.unlimited)
@@ -507,9 +568,9 @@ function AccountRow({
                 (atRisk
                   ? "账号因风控暂停，请先完成厂商验证，再手动解除暂停"
                   : remoteLocalOnly
-                    ? `${providerLabelText} 授权只能在本机（Hub 所在电脑）上完成，请到中心电脑发起登录`
+                    ? `${providerLabelText} 授权只能在中心电脑（${nodeLabel}）的桌面上完成，请到中心电脑发起登录`
                     : localBrowserOnly && cliMissing
-                      ? `本机没有找到 ${providerLabelText} CLI，先在「本机的 CLI」里安装，或确认它在 Hub 所在电脑的 PATH 中`
+                      ? `「${nodeLabel}」没有找到 ${providerLabelText} CLI，先在「设置 → 智能体」里为该设备安装`
                       : localSigningIn
                         ? `${providerLabelText} 授权正在进行：请在厂商页面上完成，或先取消当前授权`
                         : undefined)
@@ -554,7 +615,7 @@ function AccountRow({
           )}
           {remoteLocalOnly && (
             <div className="notice">
-              当前是远程连接。{providerLabelText} 授权只能在 Hub 所在电脑的桌面上完成；这里只能查看中心已有的账号，发起或取消登录请到中心电脑。
+              当前是远程连接。{providerLabelText} 授权只能在中心电脑（{nodeLabel}）的桌面上完成；这里只能查看中心已有的账号，发起或取消登录请到中心电脑。
             </div>
           )}
           {localBrowserOnly && !remoteLocalOnly && signingIn && !login && (
@@ -588,8 +649,8 @@ function AccountRow({
                 <div className="account-login-pending">
                   <span title={login.command}>
                     {meta?.login_notice
-                      ? `已在 Hub 所在电脑的浏览器打开 ${providerLabelText} 授权页。${meta.login_notice}`
-                      : `已在 Hub 所在电脑的浏览器打开 ${providerLabelText} 授权页，完成授权后这里会自动变成已登录。`}
+                      ? `已在「${nodeLabel}」的浏览器打开 ${providerLabelText} 授权页。${meta.login_notice}`
+                      : `已在「${nodeLabel}」的浏览器打开 ${providerLabelText} 授权页，完成授权后这里会自动变成已登录。`}
                   </span>
                   <button className="ghost small" onClick={cancelLogin} disabled={cancelling}>
                     {cancelling ? "正在取消…" : "取消登录"}
@@ -883,16 +944,21 @@ function AddAccount({
   const connection = useConnectionState();
   const isRemote = connection?.mode === "remote";
   const plugins = usePlugins();
-  const selectableNodes = nodes.filter((n) => n.local || (n.online && nodeHasCapability(n, "accounts")));
+  const selectableNodes = sortNodesDeviceFirst(
+    nodes.filter((n) => n.local || (n.online && nodeHasCapability(n, "accounts"))),
+    connection,
+  );
   const [targetNode, setTargetNode] = useState<string>(() => {
     if (defaultNode !== undefined) return defaultNode;
-    const picked = pickDefaultCatalogNode(nodes);
+    const picked = pickDefaultCatalogNode(nodes, connection, { preferSelfEvenIfEmpty: true });
     if (!picked) return "";
     return selectableNodes.some((n) => !n.local && n.id === picked) ? picked : "";
   });
   const isTargetRemote = !!targetNode;
   const targetNodeObj = targetNode ? nodes.find((n) => !n.local && n.id === targetNode) : nodes.find((n) => n.local);
-  const targetNodeName = isTargetRemote ? targetNodeObj?.name || targetNode : targetNodeObj?.hostname || "中心";
+  const targetIsThisMachine = isThisMachineNode(targetNodeObj, connection);
+  const targetNodeName = nodeDisplayName(targetNodeObj, connection);
+  const targetMachineWord = targetIsThisMachine ? "本机" : `「${targetNodeName}」`;
   const [provider, setProvider] = useState("");
   const [id, setId] = useState("");
   const [label, setLabel] = useState("");
@@ -1108,15 +1174,16 @@ function AddAccount({
   return (
     <form className="card form" onSubmit={submit}>
       {selectableNodes.length > 1 && (
-        <Field label="归属节点">
+        <Field label="归属设备">
           <select value={targetNode} onChange={(e) => setTargetNode(e.target.value)}>
             {selectableNodes.map((n) => (
               <option key={n.local ? "local" : n.id} value={n.local ? "" : n.id}>
-                {n.local ? `${n.hostname || "中心"}（中心）` : `${n.name}（${n.os}）`}
+                {nodeFullLabel(n, connection)}
+                {!n.local && n.os && n.os !== "unknown" ? ` · ${n.os}` : ""}
               </option>
             ))}
           </select>
-          <span className="muted">凭据只保存在「{targetNodeName}」本机，不会上传到中心或其他节点。</span>
+          <span className="muted">凭据只保存在「{targetNodeName}」上，不会上传到其他设备。</span>
         </Field>
       )}
       {isRemote && !isTargetRemote && selectableNodes.length <= 1 && (
@@ -1150,7 +1217,7 @@ function AddAccount({
           <label>
             <input type="radio" checked={source === "new"} onChange={() => setSource("new")} />{" "}
             {localBrowserOnly
-              ? `新的独立登录（Hub 所在电脑会打开 ${chosenLabel} 授权页）`
+              ? `新的独立登录（会在${targetMachineWord}打开 ${chosenLabel} 授权页）`
               : "新的独立登录（会打开浏览器登录）"}
           </label>
         )}
@@ -1158,26 +1225,26 @@ function AddAccount({
           <label>
             <input type="radio" checked={source === "local"} onChange={() => setSource("local")} />{" "}
             {localBrowserOnly
-              ? `使用本机已有的 ${chosenLabel} 登录（与本机 CLI 共用）`
-              : "使用本机已有的登录（与本机共用）"}
+              ? `使用${targetMachineWord}已有的 ${chosenLabel} 登录（与该设备 CLI 共用）`
+              : `使用${targetMachineWord}已有的登录（与该设备共用）`}
           </label>
         )}
         {supportsCopy && (
           <label>
             <input type="radio" checked={source === "copy"} onChange={() => setSource("copy")} />{" "}
-            从本机登录复制一份到独立目录
+            从{targetMachineWord}登录复制一份到独立目录
           </label>
         )}
       </div>
       {meta?.login_notice && <div className="notice">{meta.login_notice}</div>}
       {localRemote && (
         <div className="notice">
-          当前是远程连接。{chosenLabel} 授权需要在本机（Hub 所在电脑）的桌面上完成，请到中心电脑上添加；这里只显示中心已有的账号。
+          当前是远程连接。{chosenLabel} 授权需要在中心电脑（{targetNodeName}）的桌面上完成，请到中心电脑上添加，或将上方「归属设备」切换为本机。
         </div>
       )}
       {localCliMissing && (
         <div className="notice">
-          本机没有检测到 {chosenLabel} CLI。可以先登记账号，再到「本机的 CLI」安装；装好后在账号详情里点「登录」。
+          {targetMachineWord}没有检测到 {chosenLabel} CLI。可以先登记账号，再到「设置 → 智能体」为该设备安装；装好后在账号详情里点「登录」。
         </div>
       )}
       {meta?.shared_login_notice && <p className="muted small">{meta.shared_login_notice}</p>}

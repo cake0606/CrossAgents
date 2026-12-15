@@ -31,7 +31,7 @@ import { stepLine } from "./lib/workGroups";
 import { WorkDetails } from "./lib/workDetails";
 import { SessionPeek, TaskSegments, type PeekFacts } from "./SessionPeek";
 import { CENTRE_MACHINE, buildMachineGroups, machineFoldKey, reorderIds, searchMachineGroups, type SidebarMachine, capped, groupClosed, shortSince, summaryText, type SidebarGroup, type SidebarMember } from "./lib/sidebarTree";
-import { agentMachineKey, normalizeNodeOs, selectNode, useNodes } from "./nodes";
+import { agentMachineKey, cleanAccountLabel, groupAccountsByDevice, isThisMachineNode, normalizeNodeOs, selectNode, sortNodesDeviceFirst, useNodes } from "./nodes";
 import { todoItems, visibleTodos, type TodoItem } from "./lib/todos";
 import { useUnsortedIssues } from "./lessons/unsorted";
 import { useUnboundProjects } from "./lessons/projects";
@@ -695,9 +695,12 @@ export function Sidebar({ route }: { route: string[] }) {
     await Promise.allSettled(targets.map((a) => api.archiveAgent(a.id, true)));
     flashToast(`已归档 ${targets.length} 个空闲会话`);
   };
-  const remoteNodes = (nodes.data ?? []).filter((n) => !n.local);
+  const conn = useConnectionState();
+  const sortedNodes = sortNodesDeviceFirst(nodes.data ?? [], conn);
+  const remoteNodes = sortedNodes.filter((n) => !n.local);
   const remoteNodeMap = new Map(remoteNodes.map((n) => [n.id, n]));
-  const allMachines = buildMachineGroups(
+  const selfNodeId = conn?.mode === "remote" ? conn.remote?.deviceId : undefined;
+  const rawMachines = buildMachineGroups(
     everyone,
     runs,
     remoteNodes.map((n) => n.id),
@@ -705,6 +708,13 @@ export function Sidebar({ route }: { route: string[] }) {
     [...order],
     sessionOrder,
   );
+  // Put this computer ("本机") first even when connected to a remote Hub.
+  const allMachines = selfNodeId
+    ? [
+        ...rawMachines.filter((m) => m.key === selfNodeId),
+        ...rawMachines.filter((m) => m.key !== selfNodeId),
+      ]
+    : rawMachines;
   const groups = allMachines.flatMap((m) => m.groups);
   const isActiveMember = (m: SidebarMember) => {
     const state = deliveryOf(m.agent.id)?.state;
@@ -1935,13 +1945,15 @@ function SidebarFooter({ route }: { route: string[] }) {
   );
 }
 
-/** Compact quota pill (`4/8`) with a hover/focus popover grouped by vendor. */
+/** Compact quota pill (`4/8`) with a hover/focus popover grouped by device -> CLIs. */
 function QuotaPill() {
   const quota = useQuota();
+  const nodes = useNodes();
+  const conn = useConnectionState();
   const accounts = quota.data?.accounts ?? [];
   if (!accounts.length) return null;
 
-  const cells = accounts.map((a) => {
+  const toCell = (a: (typeof accounts)[number]) => {
     const top = tightest([{ ...a, windows: a.status.rate_limits }])?.window;
     const used = top ? Math.max(0, Math.min(100, Math.round(top.used_percent))) : 0;
     const offline = a.node_online === false;
@@ -1949,8 +1961,9 @@ function QuotaPill() {
     const tone = unavailable ? "danger" : top ? level(top.used_percent, a.status.limit_reached) : "ok";
     const rank = tone === "ok" ? 0 : tone === "warn" ? 1 : 2;
     return { a, top, used, tone, offline, unavailable, rank };
-  });
+  };
 
+  const cells = accounts.map(toCell);
   const okCount = cells.filter((c) => !c.unavailable).length;
   const pillTone =
     okCount === 0
@@ -1959,18 +1972,16 @@ function QuotaPill() {
         ? "warn"
         : "ok";
 
-  // Group by provider in stable order, sorting healthy accounts before exhausted/unavailable ones.
-  const byVendor = new Map<string, typeof cells>();
-  for (const c of cells) {
-    const list = byVendor.get(c.a.account.provider) ?? [];
-    list.push(c);
-    byVendor.set(c.a.account.provider, list);
-  }
   const providerMeta = quota.data?.provider_meta ?? {};
-  const vendorGroups = [...byVendor.entries()].map(([provider, list]) => {
-    const sorted = [...list].sort((x, y) => x.rank - y.rank || x.used - y.used);
-    const ok = sorted.filter((c) => !c.unavailable).length;
-    return { provider, label: vendorLabel(provider, providerMeta[provider]), items: sorted, ok, total: sorted.length };
+  // Group by device first (本机 → 中心 → other nodes), then list each device's CLIs/accounts.
+  const deviceGroups = groupAccountsByDevice(accounts, nodes.data ?? [], conn).map((g) => {
+    const items = g.accounts.map(toCell).sort((x, y) => x.rank - y.rank || x.used - y.used);
+    const ok = items.filter((c) => !c.unavailable).length;
+    const providerCounts = new Map<string, number>();
+    for (const c of items) {
+      providerCounts.set(c.a.account.provider, (providerCounts.get(c.a.account.provider) ?? 0) + 1);
+    }
+    return { ...g, items, ok, total: items.length, providerCounts };
   });
 
   return (
@@ -1988,7 +1999,7 @@ function QuotaPill() {
       </a>
       <div className="quota-peek" role="region" aria-label={t("quota.peekTitle")}>
         <div className="quota-peek-head">
-          <span>账号号池</span>
+          <span>按设备查看 CLI / 账号</span>
           <span className="quota-peek-head-right">
             <span className="quota-peek-summary">
               {okCount}/{accounts.length} 可用
@@ -1999,11 +2010,17 @@ function QuotaPill() {
           </span>
         </div>
         <div className="quota-peek-groups">
-          {vendorGroups.map((g) => (
-            <div key={g.provider} className="quota-peek-group">
+          {deviceGroups.map((g) => (
+            <div key={g.key} className="quota-peek-group">
               <div className="quota-peek-vendor">
-                <VendorMark plugin={g.provider} size={12} />
-                <span className="quota-peek-vendor-name">{g.label}</span>
+                <OsIcon os={g.os} size={12} />
+                <span className="quota-peek-vendor-name">{g.name}</span>
+                {g.role && (
+                  <span className={`quota-peek-role ${g.isThisMachine ? "is-self" : ""}`}>
+                    {g.role}
+                  </span>
+                )}
+                {!g.online && <span className="quota-peek-role is-offline">离线</span>}
                 <span className={`quota-peek-vendor-count ${g.ok === 0 ? "danger" : g.ok < g.total ? "warn" : "ok"}`}>
                   {g.ok}/{g.total}
                 </span>
@@ -2024,15 +2041,23 @@ function QuotaPill() {
                               ? `已用 ${used}%`
                               : "充足";
                   const reset = top?.resets_at ? resetText(top.resets_at) : undefined;
-                  const label = a.account.label || a.account.id;
-                  const nodeSuffix = a.node && a.node !== "local" ? ` · ${a.node_name || a.node}` : "";
+                  const vendor = vendorLabel(a.account.provider, providerMeta[a.account.provider]);
+                  const cleaned = cleanAccountLabel(a.account.label || a.account.id, g.isThisMachine);
+                  const isDefaultLabel =
+                    !cleaned ||
+                    cleaned.toLowerCase() === vendor.toLowerCase() ||
+                    cleaned.toLowerCase() === `${vendor.toLowerCase()} 登录` ||
+                    cleaned.toLowerCase() === `本机 ${vendor.toLowerCase()} 登录` ||
+                    cleaned.toLowerCase() === a.account.provider.toLowerCase();
+                  const showSub = (g.providerCounts.get(a.account.provider) ?? 0) > 1 || !isDefaultLabel;
+                  const rowLabel = showSub ? `${vendor} · ${cleaned}` : vendor;
                   return (
                     <div key={`${a.node ?? "local"}:${a.account.id}`} className={"quota-peek-item" + (unavailable ? " is-down" : "")}>
                       <div className="quota-peek-row">
                         <span className={`dot ${tone}`} aria-hidden="true" />
-                        <span className="quota-peek-name" title={`${label}${nodeSuffix}`}>
-                          {label}
-                          {nodeSuffix}
+                        <VendorMark plugin={a.account.provider} size={12} />
+                        <span className="quota-peek-name" title={`${g.name} · ${rowLabel}`}>
+                          {rowLabel}
                         </span>
                         <span className={`quota-peek-val ${tone}`}>{statusLabel}</span>
                       </div>
@@ -2151,9 +2176,11 @@ function Machine({
     const online = node?.online ?? false;
     const os = normalizeNodeOs(node?.os);
     const name = node?.name || machine.key;
+    const isSelf = isThisMachineNode(node, state);
     const installed = (node?.plugins ?? []).filter((p) => p.installed).map((p) => vendorLabel(p.name));
     const title = [
       node?.hostname && node.hostname !== name ? `${name} (${node.hostname})` : name,
+      isSelf ? "本机" : undefined,
       online ? "执行节点在线" : "执行节点离线，客户端仍可查看中心的对话",
       node?.os && node.os !== "unknown" ? (node.arch ? `${node.os}/${node.arch}` : node.os) : undefined,
       // `installed` is only that the CLI was found; the account may still be signed out.
@@ -2177,6 +2204,7 @@ function Machine({
           <a className={`machine-name conn-where ${online ? "ok" : "muted"}`} href="#/settings/devices" title={title}>
             <OsIcon os={os} size={14} />
             <span className="text">{name}</span>
+            {isSelf && <span className="machine-via is-self">本机</span>}
             {!online && <span className="machine-via">节点离线</span>}
             <span className={`dot ${online ? "ok" : "off"}`} />
           </a>
@@ -2206,8 +2234,8 @@ function Machine({
   const tone = words?.tone ?? (status === "connected" ? "ok" : status === "connecting" ? "warn" : "danger");
   const host = info?.machine?.hostname;
   const remote = state?.mode === "remote";
-  const name = host || (remote ? words?.text : undefined) || "本机";
-  const title = [host, words?.title ?? (status === "connected" ? "已连接" : "未连接")].filter(Boolean).join(" · ");
+  const name = host || (remote ? (state?.remote?.target.host || words?.text || "远程中心") : undefined) || "本机";
+  const title = [host, remote ? "远程中心（Hub 所在机器）" : undefined, words?.title ?? (status === "connected" ? "已连接" : "未连接")].filter(Boolean).join(" · ");
   return (
     <section className="group machine">
       <div className="group-head machine-head">
@@ -2223,7 +2251,7 @@ function Machine({
         <a className={`machine-name conn-where ${tone}`} href="#/settings/connection" title={title}>
           <OsIcon os={info?.machine?.os} size={14} />
           <span className="text">{name}</span>
-          {remote && host && <span className="machine-via">中心</span>}
+          {remote && <span className="machine-via">中心</span>}
           <span className={`dot ${tone === "muted" ? "off" : tone}`} />
         </a>
         <a
