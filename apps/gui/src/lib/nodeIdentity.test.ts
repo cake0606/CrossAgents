@@ -4,6 +4,7 @@ import type { AccountQuota } from "@bindings/AccountQuota";
 import type { RemoteNodeInfo } from "@bindings/RemoteNodeInfo";
 import type { ConnectionState } from "../bridge";
 import {
+  homeRemoteNode,
   cleanAccountLabel,
   groupAccountsByDevice,
   isThisMachineNode,
@@ -159,4 +160,12 @@ test("groupAccountsByDevice groups by device with 本机 first instead of by ven
       { key: "local", name: "ubuntu", role: "中心", isThisMachine: false, count: 1 },
     ],
   );
+});
+
+test("Home distinguishes automatic selection from an explicit centre choice", () => {
+  const mac = makeNode({ id: "mac-dev-1", local: false, online: true });
+  assert.equal(homeRemoteNode([mac], null, remoteConn), mac);
+  assert.equal(homeRemoteNode([mac], "", remoteConn), undefined);
+  assert.equal(homeRemoteNode([{ ...mac, online: false }], null, remoteConn), undefined);
+  assert.equal(homeRemoteNode([mac], null, localConn), undefined);
 });

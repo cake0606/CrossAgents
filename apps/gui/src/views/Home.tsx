@@ -10,11 +10,11 @@ import { navigate } from "../App";
 import { Avatar, BrandMark, ErrorBox, Field, Icon, VendorMark, agentLine, agentTitle, displayName, hueOf, relationText, sessionLabel, useAgents } from "../components";
 import { sessionNumber } from "../lib/agentName";
 import { useHubData } from "../hub";
+import { homeRemoteNode } from "../lib/nodeIdentity";
 import { CENTRE_MACHINE } from "../lib/sidebarTree";
 import {
   accountNodeId,
   agentMachineKey,
-  hasExplicitSelectedNode,
   isThisMachineNode,
   nodeApiParam,
   nodeDisplayName,
@@ -129,13 +129,7 @@ export function HomeView({
   const sortedNodes = sortNodesDeviceFirst(nodes.data ?? [], conn);
   const remoteNodes = sortedNodes.filter((n) => !n.local);
   const localNode = sortedNodes.find((n) => n.local);
-  const selfRemoteNode =
-    conn?.mode === "remote" ? remoteNodes.find((n) => isThisMachineNode(n, conn) && n.online) : undefined;
-  const activeRemote = selectedNode
-    ? remoteNodes.find((n) => n.id === selectedNode || n.name === selectedNode)
-    : !hasExplicitSelectedNode()
-      ? selfRemoteNode
-      : undefined;
+  const activeRemote = homeRemoteNode(remoteNodes, selectedNode, conn);
   const activeNodeId = activeRemote?.id ?? "";
   const isRemoteNode = !!activeRemote;
   const remoteSupportsWorkspaces = !isRemoteNode || nodeHasCapability(activeRemote, "workspaces");

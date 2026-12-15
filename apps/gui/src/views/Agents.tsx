@@ -33,7 +33,7 @@ import {
 } from "../nodes";
 import { OsIcon } from "../osIcon";
 import { useConnectionState } from "../lib/useConnection";
-import { resolveCliActions } from "../lib/cliInstall";
+import { remoteCliResult, resolveCliActions } from "../lib/cliInstall";
 import type { RemoteNodeInfo } from "@bindings/RemoteNodeInfo";
 import { useArmed } from "../parts";
 import { AvatarChoice } from "./AvatarGallery";
@@ -389,52 +389,35 @@ function DeviceCliCard({
   const hasRunningRemoteJob = isRemoteNode && Object.values(jobs).some((j) => !j.done);
   useEffect(() => {
     if (!hasRunningRemoteJob) return;
-    let ticks = 0;
     const timer = setInterval(() => {
-      ticks += 1;
-      void api.refreshPlugins(undefined, targetNodeId).catch(() => {});
-      reload();
-      if (ticks >= 24) {
-        clearInterval(timer);
-        setJobs((all) => {
-          const next = { ...all };
-          for (const [k, j] of Object.entries(next)) {
-            if (!j.done) {
-              next[k] = {
-                ...j,
-                lines: [...j.lines, "安装命令仍在后台执行，可稍后点「重新检测」查看结果。"],
-                done: { ok: true },
-              };
-            }
-          }
-          return next;
-        });
-      }
+      const now = Date.now();
+      setJobs((all) => {
+        const next = { ...all };
+        for (const [plugin, job] of Object.entries(all)) {
+          if (job.done) continue;
+          const done = remoteCliResult(job, undefined, now);
+          if (done) next[plugin] = { ...job, done };
+        }
+        return next;
+      });
+      void api.refreshPlugins(undefined, targetNodeId).catch(() => {}).finally(reload);
     }, 3000);
     return () => clearInterval(timer);
   }, [hasRunningRemoteJob, reload, targetNodeId]);
 
   useEffect(() => {
-    if (!hasRunningRemoteJob || !list.length) return;
+    if (!hasRunningRemoteJob || !plugins.data) return;
+    const now = Date.now();
     setJobs((all) => {
-      let changed = false;
       const next = { ...all };
       for (const [plugin, job] of Object.entries(all)) {
         if (job.done) continue;
-        const p = list.find((item) => item.name === plugin);
-        const nowInstalled = !!p?.cli?.installed;
-        const nowVersion = p?.cli?.version ?? null;
-        const finishedInstall = job.action === "install" && nowInstalled;
-        const finishedUpgrade =
-          job.action === "upgrade" && nowInstalled && nowVersion && nowVersion !== job.beforeVersion;
-        if (finishedInstall || finishedUpgrade) {
-          changed = true;
-          next[plugin] = { ...job, done: { ok: true } };
-        }
+        const done = remoteCliResult(job, plugins.data?.find((p) => p.name === plugin)?.cli ?? undefined, now);
+        if (done) next[plugin] = { ...job, done };
       }
-      return changed ? next : all;
+      return next;
     });
-  }, [hasRunningRemoteJob, list]);
+  }, [hasRunningRemoteJob, plugins.data]);
 
   async function start(job: Job) {
     setConfirm(undefined);
@@ -452,6 +435,7 @@ function DeviceCliCard({
             plugin: job.plugin,
             action: job.action,
             beforeVersion,
+            deadline: Date.now() + 72_000,
             lines: [
               `已在「${deviceFullName}」启动${job.action === "install" ? "安装" : "升级"}命令：`,
               `$ ${accepted.argv.join(" ")}`,
@@ -582,9 +566,8 @@ function DeviceCliCard({
                     {!cli.below_minimum && <VersionStanding cli={cli} />}
                   </div>
                   <div className="cli-actions">
-                    {job ? (
-                      <InstallProgress job={job} />
-                    ) : (
+                    {job && <InstallProgress job={job} />}
+                    {(!job || job.done) && (
                       <>
                         {busy && (
                           <span className="chip small" title={`${deviceName} 正在执行安装命令，等它结束`}>
@@ -614,7 +597,7 @@ function DeviceCliCard({
                                     label: vendorLabel(p.name, p),
                                     action: "upgrade",
                                     argv: resolved.upgradeCommand ?? [],
-                                    described_by: resolved.remoteFallback ? "built-in" : cli.described_by ?? undefined,
+                                    described_by: resolved.remoteFallback ? "remote-node" : cli.described_by ?? undefined,
                                     targetLabel: deviceFullName,
                                   })
                                 }
@@ -653,7 +636,7 @@ function DeviceCliCard({
                                   label: vendorLabel(p.name, p),
                                   action: "install",
                                   argv: resolved.installCommand ?? [],
-                                  described_by: resolved.remoteFallback ? "built-in" : cli.described_by ?? undefined,
+                                  described_by: resolved.remoteFallback ? "remote-node" : cli.described_by ?? undefined,
                                   targetLabel: deviceFullName,
                                 })
                               }
@@ -715,14 +698,16 @@ type Progress = {
   plugin: string;
   action: string;
   beforeVersion?: string | null;
+  deadline?: number;
   lines: string[];
   dropped: number;
-  done?: { ok: boolean; reason?: string; code?: number };
+  done?: { ok: boolean | null; reason?: string; code?: number };
 };
 
 /** What a description says it came from, in words for the confirmation box. */
 function describedBy(source?: string): string {
   if (!source || source === "built-in") return "内置描述";
+  if (source === "remote-node") return "远程节点（参考命令）";
   if (source === "config.toml") return "config.toml 里的覆盖";
   return source;
 }
@@ -802,7 +787,7 @@ function InstallConfirm({ job, onCancel, onRun }: { job: Job; onCancel: () => vo
         <h2>
           在 {job.targetLabel} 上{job.action === "install" ? `安装 ${label}` : `升级 ${label}`}
         </h2>
-        <p className="setting-hint">会在「{job.targetLabel}」上执行下面的命令。命令来自该设备的内置描述文件。</p>
+        <p className="setting-hint">{job.described_by === "remote-node" ? "下面是内置参考命令，实际命令由目标设备的插件配置决定。" : "将在目标设备上执行以下命令。"}</p>
         <pre className="cli-out">{job.argv.join(" ")}</pre>
         <p className="setting-hint">描述来自：{describedBy(job.described_by)}</p>
         <div className="row" style={{ justifyContent: "flex-end" }}>
@@ -827,7 +812,7 @@ function InstallProgress({ job }: { job: Progress }) {
     <div className="cli-job">
       <div className="cli-job-head">
         <span className="chip small">
-          {running ? (job.action === "install" ? "安装中" : "升级中") : job.done?.ok ? "完成" : "失败"}
+          {running ? (job.action === "install" ? "安装中" : "升级中") : job.done?.ok === null ? "结果待确认" : job.done?.ok ? "完成" : "失败"}
         </span>
         {job.dropped > 0 && <span className="muted small">{job.dropped} 行未显示</span>}
         {job.lines.length > 6 && (
@@ -837,7 +822,8 @@ function InstallProgress({ job }: { job: Progress }) {
         )}
       </div>
       <pre className="cli-out">{shown.join("\n") || "…"}</pre>
-      {job.done && !job.done.ok && <div className="cli-done bad">{job.done.reason ?? "失败"}</div>}
+      {job.done?.ok === null && <div className="cli-done">暂未确认结果，请稍后重新检测。</div>}
+      {job.done?.ok === false && <div className="cli-done bad">{job.done.reason ?? "失败"}</div>}
     </div>
   );
 }

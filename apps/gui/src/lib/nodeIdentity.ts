@@ -252,3 +252,14 @@ export function groupAccountsByDevice(
     return a.name.localeCompare(b.name, "zh-CN");
   });
 }
+
+/** Only an unset selection can default to this computer's online execution node. */
+export function homeRemoteNode(
+  nodes: readonly RemoteNodeInfo[],
+  selected: string | null,
+  conn?: ConnectionState | null,
+): RemoteNodeInfo | undefined {
+  if (selected === "") return undefined;
+  if (selected !== null) return nodes.find((n) => !n.local && (n.id === selected || n.name === selected));
+  return nodes.find((n) => !n.local && n.online && isThisMachineNode(n, conn));
+}

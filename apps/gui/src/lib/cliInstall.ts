@@ -185,3 +185,17 @@ export function resolveCliActions(
     remoteFallback: true,
   };
 }
+
+/** A node accepts jobs asynchronously. A timeout cannot prove success or failure. */
+export function remoteCliResult(
+  job: { action: string; beforeVersion?: string | null; deadline?: number },
+  cli: CliInfo | undefined,
+  now: number,
+): { ok: true | null } | undefined {
+  if (cli?.installed && (job.action === "install" ||
+      (job.action === "upgrade" && job.beforeVersion && cli.version && cli.version !== job.beforeVersion))) {
+    return { ok: true };
+  }
+  if (job.deadline !== undefined && now >= job.deadline) return { ok: null };
+  return undefined;
+}

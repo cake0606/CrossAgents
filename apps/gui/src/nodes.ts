@@ -177,28 +177,17 @@ export function useSettingsNode(
 
 const NODE_STORAGE = "crossagents.node";
 const nodeListeners = new Set<() => void>();
-let selectedNodeExplicit = (() => {
-  try {
-    return localStorage.getItem(NODE_STORAGE) !== null;
-  } catch {
-    return false;
-  }
-})();
+// null means automatic selection. An explicit empty string selects the centre.
 let selectedNode = (() => {
   try {
-    return localStorage.getItem(NODE_STORAGE) ?? "";
+    return localStorage.getItem(NODE_STORAGE);
   } catch {
-    return "";
+    return null;
   }
 })();
-
-export function hasExplicitSelectedNode(): boolean {
-  return selectedNodeExplicit;
-}
 
 export function selectNode(nodeId: string) {
   const next = isRemoteNodeId(nodeId) ? nodeId.trim() : "";
-  selectedNodeExplicit = true;
   if (selectedNode === next) return;
   selectedNode = next;
   try {
@@ -209,7 +198,7 @@ export function selectNode(nodeId: string) {
   nodeListeners.forEach((l) => l());
 }
 
-export function useSelectedNode(): string {
+export function useSelectedNode(): string | null {
   return useSyncExternalStore(
     (l) => {
       nodeListeners.add(l);
