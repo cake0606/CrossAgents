@@ -26,6 +26,7 @@ mod routes;
 mod startup;
 mod terminal;
 mod transfer;
+mod ui;
 mod updates;
 
 struct Hub {
@@ -110,10 +111,25 @@ async fn hub_request(
     let method = Method::from_bytes(method.as_bytes()).map_err(|_| "Invalid HTTP method")?;
     let hub = remote.hub().await?;
     let url = hub.endpoint(&method, &path)?;
+    let remote_read = hub.remote_generation.is_some();
+    let history = routes::remote_transcript(&method, url.path(), remote_read);
+    let request_error = |err: reqwest::Error| {
+        if history && err.is_timeout() {
+            return "从中心读取对话记录超时，请检查连接后重试。".to_owned();
+        }
+        if history && (err.is_body() || err.is_decode()) {
+            return "对话记录传输中断，请重新打开这条对话。".to_owned();
+        }
+        err.without_url().to_string()
+    };
     let mut request = client
         .request(method.clone(), url.clone())
         .bearer_auth(&hub.token)
-        .timeout(routes::timeout(&method, url.path()));
+        .timeout(routes::timeout(&method, url.path(), remote_read));
+    // Request compressed history over the tunnel. Leave local requests unchanged.
+    if !remote_read {
+        request = request.header("accept-encoding", "identity");
+    }
     if let Some(body) = body {
         request = request
             .header("content-type", "application/json")
@@ -122,15 +138,12 @@ async fn hub_request(
     let response = remote::client_headers(request, &hub)
         .send()
         .await
-        .map_err(|err| err.without_url().to_string())?;
+        .map_err(request_error)?;
     let status = response.status().as_u16();
     if status == 401 {
         remote.unauthorized(&hub);
     }
-    let body = response
-        .text()
-        .await
-        .map_err(|err| err.without_url().to_string())?;
+    let body = response.text().await.map_err(request_error)?;
     Ok(HubResponse { status, body })
 }
 
@@ -190,10 +203,7 @@ async fn hub_events(
     }
     #[cfg(feature = "bundled-hub")]
     if !remote.is_remote() {
-        relay
-            .startup
-            .ensure_running(&client)
-            .await?;
+        relay.startup.ensure_running(&client).await?;
     }
     let _ = app;
     Abortable::new(
@@ -218,7 +228,8 @@ async fn stream_hub_events(
     let mut request = client
         .get(url)
         .bearer_auth(&hub.token)
-        .header("accept", "text/event-stream");
+        .header("accept", "text/event-stream")
+        .header("accept-encoding", "identity");
     if let Some(id) = last_id {
         request = request.header("last-event-id", id);
     }
@@ -256,12 +267,16 @@ async fn stream_hub_events(
 fn main() {
     // The updater enables TLS on the shared reqwest build without selecting a process-wide provider.
     let _ = rustls::crypto::ring::default_provider().install_default();
+    if remote::node_service::run_if_requested() {
+        return;
+    }
     let client = Client::builder()
         .no_proxy()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .build()
         .expect("build local Hub client");
+    let ui_state = ui::Ui::default();
     let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         hub_request,
         hub_events,
@@ -316,6 +331,10 @@ fn main() {
         chrome::chrome_open_extension,
         chrome::chrome_activate,
         chrome::chrome_action,
+        ui::ui_check,
+        ui::ui_apply,
+        ui::ui_cancel,
+        ui::ui_ready,
         updates::updates_get,
         updates::updates_check,
         updates::updates_install,
@@ -340,6 +359,8 @@ fn main() {
         .manage(desktop::WindowModeState::default())
         .manage(desktop::OpenCopies::default())
         .manage(desktop::NoticeListener::default())
+        .manage(ui_state.clone())
+        .manage(browser::Tabs::default())
         .manage(updates::Updates::default())
         .register_asynchronous_uri_scheme_protocol(
             "crossagents-preview",
@@ -387,6 +408,7 @@ fn main() {
         })
         .setup(|app| {
             let app_handle = app.handle().clone();
+            ui::restore(&app_handle);
             app.manage(extensions::Extensions::new(&app_handle)?);
             app.manage(remote::Remote::new(&app_handle)?);
             app.manage(file_preview::Previews::new(&app_handle)?);
@@ -407,7 +429,12 @@ fn main() {
             builder
                 .on_page_load(|window, event| {
                     if event.event() == tauri::webview::PageLoadEvent::Started {
-                        browser::close_all(window.app_handle());
+                        let handle = window.app_handle();
+                        if ui::preserve_tabs(handle) {
+                            browser::hide_all(handle);
+                        } else {
+                            browser::close_all(handle);
+                        }
                     }
                 })
                 .on_navigation(|url| {
@@ -461,7 +488,7 @@ fn main() {
                 let _ = window.hide();
             }
         })
-        .build(tauri::generate_context!())
+        .build(ui::context(tauri::generate_context!(), ui_state))
         .expect("build CrossAgents Tauri")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {

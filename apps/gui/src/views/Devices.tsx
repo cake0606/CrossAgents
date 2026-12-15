@@ -50,6 +50,11 @@ export function DevicesPage() {
       }
     });
   }, [thisDevice]);
+  // Presence is time-based. Refresh even if no device metadata changed.
+  useEffect(() => {
+    const timer = setInterval(() => { if (!document.hidden) devices.reload(); }, 60_000);
+    return () => clearInterval(timer);
+  }, [devices.reload]);
   const now = Date.now();
 
   async function setDeviceLevel(device: Device, level: DeviceLevel) {
@@ -77,7 +82,7 @@ export function DevicesPage() {
   return (
     <>
       <p className="settings-lead">
-        这些是 hub 签发过的凭据。客户端按设备的级别访问 API：出差时如需在另一台自己的主力电脑上管理中心账号、开终端或审批扩展，可在中心把该设备升级为<strong>管理（admin）</strong>。
+        执行节点在线时，中心可以在该电脑上运行任务。节点离线时，已连接的客户端仍能查看中心保存的对话。
       </p>
       <div className="setting-card">
         <div className="setting-line device-row hub-row" data-role="hub">
@@ -107,6 +112,7 @@ export function DevicesPage() {
           </div>
         )}
       </div>
+      <p className="settings-lead">设备凭据与权限 · 下方记录访问时间，左侧栏显示执行节点的实时连接状态。</p>
       <ErrorBox error={devices.error ?? error} />
       {refused && (
         <div className="notice">
@@ -152,7 +158,7 @@ function RemoteNodeRow({ node }: { node: RemoteNodeInfo }) {
         <div className="setting-label">
           <OsIcon os={os} size={15} />
           {node.name}
-          <span className={`chip small ${node.online ? "ok" : ""}`}>{node.online ? "在线节点" : "离线节点"}</span>
+          <span className={`chip small ${node.online ? "ok" : ""}`}>{node.online ? "执行节点在线" : "执行节点离线"}</span>
           {node.os && node.os !== "unknown" && (
             <span className="chip small">{node.arch ? `${node.os}/${node.arch}` : node.os}</span>
           )}
@@ -167,7 +173,7 @@ function RemoteNodeRow({ node }: { node: RemoteNodeInfo }) {
         <div className="device-times">
           <span className="setting-hint">主机 {node.hostname}</span>
           {node.default_cwd && <span className="setting-hint">目录 {node.default_cwd}</span>}
-          {node.version && <span className="setting-hint">v{node.version}</span>}
+          {node.version && <span className="setting-hint">{node.online ? "节点版本" : "上次节点版本"} v{node.version}</span>}
           <span className="setting-hint" title={`${node.online ? "连接于" : "最后在线"} ${full(node.connected_at)}`}>
             {node.online ? "连接" : "最后在线"} {when(node.connected_at)}
           </span>
@@ -222,14 +228,14 @@ function DeviceRow({
           {!revoked && (
             <span className="setting-hint device-presence" data-online={isOnline(device, now)}>
               <span className={`dot ${isOnline(device, now) ? "ok" : ""}`} />
-              {isOnline(device, now) ? "在线" : device.last_seen_at ? `离线 · ${when(device.last_seen_at)}` : "离线 · 从未连接"}
+              {isOnline(device, now) ? "近 5 分钟活跃" : device.last_seen_at ? "近期无请求" : "从未连接"}
             </span>
           )}
           <span className="setting-hint" title={`创建于 ${full(device.created_at)}`}>
             创建 {when(device.created_at)}
           </span>
-          <span className="setting-hint" title={device.last_seen_at ? `最后在线 ${full(device.last_seen_at)}` : "还没有连接过"}>
-            最后在线 {device.last_seen_at ? when(device.last_seen_at) : "从未连接"}
+          <span className="setting-hint" title={device.last_seen_at ? `最后访问 ${full(device.last_seen_at)}` : "还没有连接过"}>
+            最后访问 {device.last_seen_at ? when(device.last_seen_at) : "从未连接"}
           </span>
           {revoked && device.revoked_at && (
             <span className="setting-hint" title={`吊销于 ${full(device.revoked_at)}`}>

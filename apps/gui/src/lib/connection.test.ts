@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ConnectionState, TunnelState } from "../bridge";
-import { connectionWords, markWords, PAIR_STEPS, pairFailure, stepWords, targetWords, tunnelWords } from "./connection.ts";
+import { nodeFailureHint, connectionWords, markWords, PAIR_STEPS, pairFailure, stepWords, targetWords, tunnelWords } from "./connection.ts";
 
 const target = { host: "centre.example", user: "me" };
 
@@ -150,4 +150,10 @@ test("network and missing-ssh failures say what to check, and anything else keep
   const other = pairFailure("device add 的输出不是 JSON");
   assert.equal(other.kind, "other");
   assert.match(other.next, /ssh user@host/);
+});
+
+test("node errors name the failing component without echoing raw process output", () => {
+  assert.equal(nodeFailureHint("connected"), undefined);
+  assert.match(nodeFailureHint("error: database-migration (0x00000001)")!, /迁移校验失败.*0x00000001/);
+  assert.equal(nodeFailureHint("error: secret password"), "执行节点启动失败。");
 });

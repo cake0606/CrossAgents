@@ -11,7 +11,7 @@ import type { LinkStatus } from "@bindings/LinkStatus";
 import type { ConnectionState, CrossAgentsBridge, PairStep, RemoteTarget } from "../bridge";
 import { ApiError, api, errorText } from "../api";
 import { CopyButton, ErrorBox, Field } from "../components";
-import { PAIR_STEPS, connectionWords, pairFailure, stepIndex, stepWords, targetWords, type PairFailure } from "../lib/connection";
+import { nodeFailureHint, PAIR_STEPS, connectionWords, pairFailure, stepIndex, stepWords, targetWords, type PairFailure } from "../lib/connection";
 import { CODE_STEPS, codeFailure, codeStepIndex, countdown, entranceWords, linkDetails, pathWords, previewCode, type CodeFailure } from "../lib/link";
 import { useConnectionState } from "../lib/useConnection";
 import { useFeatureSupport } from "../lib/features";
@@ -135,7 +135,10 @@ function ConnectionForm({ bridge, state }: { bridge: Bridge; state: ConnectionSt
                 <div>
                   <div className="setting-label">把这台电脑作为执行节点</div>
                   <div className="setting-hint">
-                    开启后，连上中心时会自动识别并接入本机已安装的 codex / claude 等 CLI，无需手动开终端运行节点。
+                    执行节点允许中心在这台电脑上运行任务。托盘中选择“退出界面”会保留节点，选择“完全退出”会停止节点并保留共享设置。
+                    {state.mode === "remote" && state.nodeStatus?.startsWith("error") && (
+                      <strong role="alert"> {nodeFailureHint(state.nodeStatus)}</strong>
+                    )}
                     {state.mode === "remote" && state.nodeStatus === "unsupported" && (
                       <> <strong>中心版本偏旧，请先将中心更新到最新版。</strong></>
                     )}
@@ -157,7 +160,7 @@ function ConnectionForm({ bridge, state }: { bridge: Bridge; state: ConnectionSt
                               ? "需更新中心"
                               : state.nodeStatus === "missing"
                                 ? "缺少组件"
-                                : "离线"}
+                                : state.nodeStatus.startsWith("error") ? "启动失败" : "离线"}
                     </span>
                   )}
                   <button

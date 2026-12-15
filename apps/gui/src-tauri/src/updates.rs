@@ -41,7 +41,7 @@ fn normalize_proxy(raw: &str) -> Option<Url> {
     Url::parse(&with_scheme).ok()
 }
 
-fn system_proxy_url() -> Option<Url> {
+pub(crate) fn system_proxy_url() -> Option<Url> {
     for key in [
         "HTTPS_PROXY",
         "https_proxy",
@@ -137,7 +137,15 @@ pub struct Updates {
     operation: tokio::sync::Mutex<()>,
 }
 
+// Stable NSIS packages replace the custom preview shell and its independent node support.
+fn preview_shell(version: &semver::Version) -> bool {
+    version.pre.as_str().split('.').next() == Some("preview")
+}
+
 fn configured(app: &AppHandle) -> bool {
+    if preview_shell(&app.package_info().version) {
+        return false;
+    }
     app.config().plugins.0.get("updater").is_some_and(|config| {
         config["pubkey"].as_str().is_some_and(|key| !key.is_empty())
             && config["endpoints"]
@@ -155,7 +163,14 @@ fn now() -> String {
 fn state(app: &AppHandle, updates: &Updates) -> Value {
     let version = app.package_info().version.to_string();
     if !configured(app) {
-        return json!({ "state": "manual", "current": version, "reason": "此预览版使用手动更新" });
+        let reason = if preview_shell(&app.package_info().version)
+            && option_env!("CROSSAGENTS_UI_PUBKEY").is_some()
+        {
+            "预览版会在空闲时应用签名界面更新。桌面程序需手动升级，不会自动安装正式版。"
+        } else {
+            "此版本使用手动更新"
+        };
+        return json!({ "state": "manual", "current": version, "reason": reason });
     }
     let saved = updates.current.lock().expect("update state");
     if saved.is_null() {
@@ -265,6 +280,22 @@ async fn run_install(
         .operation
         .try_lock()
         .map_err(|_| "正在处理另一个更新")?;
+    if !configured(app) || updates.ready.lock().expect("downloaded update").is_none() {
+        return Err("还没有下载可安装的更新".into());
+    }
+    #[cfg(windows)]
+    let remote = app.state::<crate::remote::Remote>();
+    #[cfg(windows)]
+    let _guard = match remote.prepare_install().await {
+        Ok(guard) => guard,
+        Err(message) => {
+            crate::remote::Remote::start(app);
+            let mut ready = state(app, updates);
+            ready["message"] = json!(&message);
+            publish(app, updates, events, ready);
+            return Err(message);
+        }
+    };
     let (update, bytes) = updates
         .ready
         .lock()
@@ -273,8 +304,11 @@ async fn run_install(
         .ok_or("还没有下载可安装的更新")?;
     let result = tauri::async_runtime::spawn_blocking(move || update.install(bytes))
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| err.to_string())
+        .and_then(|installed| installed.map_err(|err| err.to_string()));
     if let Err(error) = result {
+        #[cfg(windows)]
+        crate::remote::Remote::start(app);
         publish(
             app,
             updates,
@@ -318,4 +352,20 @@ pub fn install_from_tray(app: AppHandle) {
         let updates = app.state::<Updates>();
         let _ = run_install(&app, &updates, None).await;
     });
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+    #[test]
+    fn stable_installer_does_not_replace_preview() {
+        for (v, preview) in [
+            ("0.3.41-preview.4", true),
+            ("0.3.41-preview", true),
+            ("0.3.41", false),
+            ("0.3.42+local", false),
+        ] {
+            assert_eq!(preview_shell(&v.parse().unwrap()), preview);
+        }
+    }
 }

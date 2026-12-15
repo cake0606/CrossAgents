@@ -159,3 +159,21 @@ export function pairFailure(reason: string, target?: RemoteTarget): PairFailure 
     next: `按上面的原因检查；也可以先在终端里运行一次 ${login}，看 ssh 自己怎么说。`,
   };
 }
+
+/** Only show known categories and OS codes, never arbitrary child stderr or paths. */
+export function nodeFailureHint(status?: string): string | undefined {
+  if (!status?.startsWith("error")) return undefined;
+  const messages: Record<string, string> = {
+    "database-newer": "本机节点数据库由更高版本创建，请更新客户端。",
+    "database-migration": "本机节点数据库迁移校验失败，请检查数据目录和客户端版本。请保留原数据库。",
+    "database-locked": "本机节点数据库正忙，正在重试。",
+    "database-open": "无法打开本机节点数据库，请检查目录权限和磁盘空间。",
+    "node-home": "找不到本机节点的数据目录。",
+    "node-spawn": "无法启动节点程序，请检查应用目录中的组件是否齐全。",
+    "node-exit": "节点程序已退出，正在重试。",
+    "node-panic": "节点程序发生异常，正在重试。",
+  };
+  const parts = /^error: ([a-z-]+)(?: \((0x[0-9A-F]{8})\))?$/.exec(status);
+  const message = (parts && messages[parts[1]]) || "执行节点启动失败。";
+  return parts?.[2] ? message + " " + parts[2] : message;
+}

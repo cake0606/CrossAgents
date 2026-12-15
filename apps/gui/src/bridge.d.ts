@@ -13,7 +13,7 @@ export type UpdateState =
   | { state: "checking"; current: string }
   | { state: "latest"; current: string; checked_at: string }
   | { state: "downloading"; current: string; version: string; percent: number }
-  | { state: "ready"; current: string; version: string }
+  | { state: "ready"; current: string; version: string; message?: string }
   | { state: "error"; current: string; message: string; checked_at: string };
 
 /**

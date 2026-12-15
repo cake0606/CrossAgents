@@ -4,6 +4,7 @@
 // order for devices still in use and puts the revoked ones after, faded: a revoked credential
 // is history, not something to act on.
 
+import type { ConnectionState } from "../bridge";
 import type { Device } from "@bindings/Device";
 import type { DeviceKind } from "@bindings/DeviceKind";
 import type { DeviceLevel } from "@bindings/DeviceLevel";
@@ -38,3 +39,23 @@ export const OS_UNKNOWN_HINT = "系统未知，下次连上会补";
 
 /** Whether `device` is the one this window connected as (remote mode only). */
 export const isThisWindow = (device: Pick<Device, "id">, remoteDeviceId?: string): boolean => !!remoteDeviceId && device.id === remoteDeviceId;
+
+/** In remote mode the hub hostname belongs to the server, never to this window. */
+export function footerIdentity(
+  state: ConnectionState | undefined,
+  devices: readonly Device[] | undefined,
+  host: string | undefined,
+  nickname: string,
+  desktop = false,
+): { name: string; level?: DeviceLevel } {
+  if (desktop && !state) return { name: "本机" };
+  if (state?.mode !== "remote") {
+    return { name: nickname.trim() || host || state?.defaultDeviceName || "本机" };
+  }
+  const paired = state.remote;
+  const current = devices?.find((d) => isThisWindow(d, paired?.deviceId) && !isRevoked(d));
+  return {
+    name: current?.name.trim() || paired?.deviceName.trim() || state.defaultDeviceName.trim() || "本机",
+    level: current?.level,
+  };
+}

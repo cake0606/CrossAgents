@@ -1,4 +1,5 @@
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::file_preview::{Previews, is_preview, same_preview};
@@ -19,6 +20,37 @@ pub enum Event {
     Finished { url: String },
     Title { title: String },
     Open { url: String },
+}
+
+// A Channel belongs to a single JS document. Keep callbacks on the native view
+// and bind a fresh channel when the new document takes over its saved tab.
+#[derive(Default)]
+pub struct Tabs(Mutex<HashMap<u32, Arc<Mutex<TabEvents>>>>);
+struct TabEvents {
+    target: Channel<Event>,
+    title: Option<String>,
+    last_load: Option<Event>,
+}
+impl TabEvents {
+    fn send(&mut self, event: Event) {
+        match &event {
+            Event::Title { title } => self.title = Some(title.clone()),
+            Event::Started { .. } | Event::Finished { .. } => self.last_load = Some(event.clone()),
+            Event::Open { .. } => {}
+        }
+        let _ = self.target.send(event);
+    }
+    fn rebind(&mut self, target: Channel<Event>) {
+        self.target = target;
+        if let Some(event) = &self.last_load {
+            let _ = self.target.send(event.clone());
+        }
+        if let Some(title) = &self.title {
+            let _ = self.target.send(Event::Title {
+                title: title.clone(),
+            });
+        }
+    }
 }
 
 fn label(id: u32) -> String {
@@ -60,14 +92,29 @@ pub async fn browser_create(
     id: u32,
     url: String,
     events: Channel<Event>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let url = parse(&url)?;
     if window.label() != "main" {
         return Err("浏览器只能从 CrossAgents 主窗口打开".into());
     }
-    if let Some(existing) = app.get_webview(&label(id)) {
-        existing.close().map_err(|err| err.to_string())?;
+    let tabs = app.state::<Tabs>();
+    if app.get_webview(&label(id)).is_some() {
+        let previous = tabs
+            .0
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .ok_or("浏览器标签尚未就绪")?;
+        previous.lock().unwrap().rebind(events);
+        return Ok(true);
     }
+    let events = Arc::new(Mutex::new(TabEvents {
+        target: events,
+        title: None,
+        last_load: None,
+    }));
+    let sink = events.clone();
     let states = events.clone();
     let titles = events.clone();
     let view_label = label(id);
@@ -89,19 +136,19 @@ pub async fn browser_create(
         })
         .on_new_window(move |url, _| {
             if allowed(&url) {
-                let _ = events.send(Event::Open { url: url.into() });
+                events.lock().unwrap().send(Event::Open { url: url.into() });
             }
             NewWindowResponse::Deny
         })
         .on_page_load(move |_, event| {
             let url = event.url().as_str().to_owned();
-            let _ = states.send(match event.event() {
+            states.lock().unwrap().send(match event.event() {
                 PageLoadEvent::Started => Event::Started { url },
                 PageLoadEvent::Finished => Event::Finished { url },
             });
         })
         .on_document_title_changed(move |_, title| {
-            let _ = titles.send(Event::Title { title });
+            titles.lock().unwrap().send(Event::Title { title });
         });
     #[cfg(windows)]
     let builder = builder.data_directory(
@@ -119,7 +166,9 @@ pub async fn browser_create(
             LogicalSize::new(1024.0, 768.0),
         )
         .map_err(|err| err.to_string())?;
-    webview.hide().map_err(|err| err.to_string())
+    tabs.0.lock().unwrap().insert(id, sink);
+    webview.hide().map_err(|err| err.to_string())?;
+    Ok(true)
 }
 
 #[derive(Deserialize)]
@@ -193,6 +242,7 @@ pub fn browser_open_external(app: AppHandle, url: String) -> Result<Value, Strin
 
 #[tauri::command]
 pub fn browser_close(app: AppHandle, id: u32) -> Result<(), String> {
+    app.state::<Tabs>().0.lock().unwrap().remove(&id);
     app.state::<Previews>().unbind(&label(id));
     if let Some(tab) = app.get_webview(&label(id)) {
         tab.close().map_err(|err| err.to_string())?;
@@ -201,6 +251,7 @@ pub fn browser_close(app: AppHandle, id: u32) -> Result<(), String> {
 }
 
 pub fn close_all(app: &AppHandle) {
+    app.state::<Tabs>().0.lock().unwrap().clear();
     for (label, view) in app.webviews() {
         if label.starts_with("browser-") {
             app.state::<Previews>().unbind(&label);
@@ -485,9 +536,7 @@ pub async fn browser_cookies(app: AppHandle, query: CookiesQuery) -> Result<Valu
             return Err("当前标签页不是普通 HTTP/HTTPS 网页，无法读取 Cookie".into());
         }
         let host = url.host_str().unwrap_or("").to_owned();
-        let list = view
-            .cookies_for_url(url)
-            .map_err(|err| err.to_string())?;
+        let list = view.cookies_for_url(url).map_err(|err| err.to_string())?;
         (host, list)
     };
 

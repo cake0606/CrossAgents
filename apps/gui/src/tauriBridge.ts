@@ -1,3 +1,5 @@
+import { browserBusy, browserTabs } from "./browser";
+import { startUiUpdates } from "./lib/quietUpdate";
 import type { ConnectionState, CrossAgentsBridge, DockEdge, HubResponse, NativeBrowserEvent, PairStep, UpdateState, WindowMode, WindowModeSnapshot } from "./bridge";
 
 type StreamFrame =
@@ -19,6 +21,8 @@ export function installTauriBridge() {
   const statuses = new Set<(status: string) => void>();
   const terminals = new Set<(id: string, data: string) => void>();
   const terminalStarts = new Map<string, Promise<void>>();
+  // Older shells close child views on reload. Block until each view confirms retention.
+  const unsafeViews = new Set<number>();
   const noticeListeners = new Set<(agent: string) => void>();
   const windowModeListeners = new Set<(state: WindowModeSnapshot) => void>();
   let windowModeRegistered = false;
@@ -88,17 +92,25 @@ export function installTauriBridge() {
     devHub: () => invoke("dev_hub", {}),
     useShippedHub: () => invoke("use_shipped_hub", {}),
     nativeBrowser: {
-      create: (id, url, onEvent) => invoke("browser_create", {
-        id, url, events: new Channel<NativeBrowserEvent>((event) => {
-          if (event.kind === "open") browserLinks.forEach((listener) => listener(event.url));
-          else onEvent(event);
-        }),
-      }),
+      create: async (id, url, onEvent) => {
+        unsafeViews.add(id);
+        const preservesTabs = await invoke<boolean>("browser_create", {
+          id, url, events: new Channel<NativeBrowserEvent>((event) => {
+            if (event.kind === "open") browserLinks.forEach((listener) => listener(event.url));
+            else onEvent(event);
+          }),
+        });
+        if (preservesTabs === true) unsafeViews.delete(id);
+      },
       bounds: (id, bounds) => invoke("browser_bounds", { id, bounds }),
       navigate: (id, url) => invoke("browser_navigate", { id, url }),
       step: (id, action) => invoke("browser_step", { id, action }),
       style: (id, css) => invoke("browser_style", { id, css }),
-      close: (id) => invoke("browser_close", { id }),
+      close: async (id) => {
+        unsafeViews.add(id);
+        await invoke("browser_close", { id });
+        unsafeViews.delete(id);
+      },
     },
     browser: {
       snapshot: (id, opts) => browserAction(id, {
@@ -261,6 +273,7 @@ export function installTauriBridge() {
     },
   };
   window.crossagents = bridge;
+  startUiUpdates(invoke, () => terminalStarts.size > 0 || unsafeViews.size > 0 || browserBusy(), browserTabs);
   void getUpdate().then((state) => {
     if (state.state !== "manual") {
       setTimeout(() => void checkUpdate().catch(console.warn), 20_000);

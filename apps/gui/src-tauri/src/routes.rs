@@ -29,11 +29,20 @@ pub fn allowed(method: &Method, path: &str) -> bool {
         .any(|(verb, pattern)| verb == method.as_str() && pattern.is_match(path))
 }
 
-pub fn timeout(method: &Method, path: &str) -> Duration {
+pub fn remote_transcript(method: &Method, path: &str, remote: bool) -> bool {
+    static TRANSCRIPT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new("^/v1/agents/[^/]+/transcript$").expect("valid transcript route")
+    });
+    remote && method == Method::GET && TRANSCRIPT.is_match(path)
+}
+
+pub fn timeout(method: &Method, path: &str, remote: bool) -> Duration {
     static COMPACT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new("^/v1/agents/[^/]+/compact$").expect("valid compact route"));
     Duration::from_secs(if method == Method::POST && COMPACT.is_match(path) {
         15 * 60
+    } else if remote_transcript(method, path, remote) {
+        90
     } else {
         30
     })
@@ -42,6 +51,19 @@ pub fn timeout(method: &Method, path: &str) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn longer_timeout_only_for_remote_history() {
+        let path = "/v1/agents/one/transcript";
+        assert_eq!(timeout(&Method::GET, path, true).as_secs(), 90);
+        assert_eq!(timeout(&Method::GET, path, false).as_secs(), 30);
+        assert_eq!(timeout(&Method::POST, path, true).as_secs(), 30);
+        assert_eq!(timeout(&Method::GET, "/v1/agents", true).as_secs(), 30);
+        assert_eq!(
+            timeout(&Method::POST, "/v1/agents/one/compact", true).as_secs(),
+            900
+        );
+    }
 
     #[test]
     fn desktop_functions_keep_the_existing_permissions() {

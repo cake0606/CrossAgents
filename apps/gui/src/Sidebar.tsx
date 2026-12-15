@@ -13,7 +13,8 @@ import { deliveryOf, lastError, markAllSeen, useActivity, useDelivery, useUnread
 import { agentHasRunningJobs, useAgentRunningJobs, useRunningJobs } from "./jobs";
 import { api, errorText } from "./api";
 import type { DevHub } from "./bridge";
-import { buildTag, compareBuilds } from "./lib/build";
+import { buildTag } from "./lib/build";
+import { footerIdentity } from "./lib/devices";
 import { sessionNumber } from "./lib/agentName";
 import { useUpdateState } from "./lib/updates";
 import { Avatar, BrandMark, Icon, ModelMark, VendorMark, ago, displayName, isAgent, relationText, sessionHref } from "./components";
@@ -1861,10 +1862,15 @@ function SidebarFooter({ route }: { route: string[] }) {
   const profile = useChatProfile();
   const status = useConnectionStatus();
   const conn = useConnectionState();
-  const [info, setInfo] = useState<HubInfo>();
-  useEffect(() => {
-    if (status === "connected") api.info().then(setInfo, () => {});
-  }, [status, conn?.mode]);
+  const deviceId = conn?.mode === "remote" ? conn.remote?.deviceId : undefined;
+  const { data: info } = useHubData(api.info, [conn?.mode, deviceId], () => false);
+  const { data: devices } = useHubData(
+    () => api.listDevices().then((r) => r.devices),
+    [deviceId],
+    (e) => e.type === "device.updated" || e.type === "device.revoked",
+    () => !!deviceId,
+  );
+  const features = useHubFeatures();
 
   const statusTone = status === "connected" ? "ok" : status === "connecting" ? "warn" : "danger";
   const statusText =
@@ -1875,19 +1881,17 @@ function SidebarFooter({ route }: { route: string[] }) {
         : t("hub.offline", { reason: status.replace(/^offline: /, "") });
 
   const host = info?.machine?.hostname;
-  const remote = conn?.mode === "remote";
-  const customName = profile.name.trim();
-  const displayTitle = customName || host || "本机";
-  const where = remote ? "远程" : customName ? host || "本机" : undefined;
-
+  const { name: displayTitle, level } = footerIdentity(conn, devices, host, profile.name, !!window.crossagents?.connection);
   const cardTitle = [
-    displayTitle,
+    t("sidebar.device", { name: displayTitle }),
+    level && t("sidebar.permission", { level: level[0].toUpperCase() + level.slice(1) }),
     statusText,
-    info?.version ? `v${info.version}` : undefined,
+    host && t("sidebar.center", { host }),
+    t("build.page", { tag: buildTag(__BUILD__), dev: __BUILD__.dev ? t("build.dev") : "" }),
+    info && t("build.hub", { tag: buildTag(info), dev: info.debug ? t("build.dev") : "" }),
+    missingText(features),
     info?.home,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  ].filter(Boolean).join("\n");
 
   return (
     <div className="foot-user-wrap">
@@ -1899,7 +1903,6 @@ function SidebarFooter({ route }: { route: string[] }) {
               className={`foot-status-dot ${statusTone} ${status === "connecting" ? "pulse" : ""}`}
               role="img"
               aria-label={statusText}
-              title={statusText}
             />
           </span>
           <span className="foot-identity">
@@ -1909,8 +1912,8 @@ function SidebarFooter({ route }: { route: string[] }) {
                 <span className={`foot-meta-state ${statusTone}`}>{statusText}</span>
               ) : (
                 <>
-                  {where && <span className="foot-meta-where">{where}</span>}
-                  {info && <Versions hub={info} />}
+                  <span className="foot-meta-where">{statusText}</span>
+                  <span className="ver">v{__BUILD__.version}{__BUILD__.dev && <span className="dev">dev</span>}</span>
                 </>
               )}
             </span>
@@ -2151,7 +2154,7 @@ function Machine({
     const installed = (node?.plugins ?? []).filter((p) => p.installed).map((p) => vendorLabel(p.name));
     const title = [
       node?.hostname && node.hostname !== name ? `${name} (${node.hostname})` : name,
-      online ? "在线节点" : "离线节点",
+      online ? "执行节点在线" : "执行节点离线，客户端仍可查看中心的对话",
       node?.os && node.os !== "unknown" ? (node.arch ? `${node.os}/${node.arch}` : node.os) : undefined,
       // `installed` is only that the CLI was found; the account may still be signed out.
       installed.length ? `已发现 CLI: ${installed.join(", ")}` : undefined,
@@ -2174,7 +2177,7 @@ function Machine({
           <a className={`machine-name conn-where ${online ? "ok" : "muted"}`} href="#/settings/devices" title={title}>
             <OsIcon os={os} size={14} />
             <span className="text">{name}</span>
-            {!online && <span className="machine-via">离线</span>}
+            {!online && <span className="machine-via">节点离线</span>}
             <span className={`dot ${online ? "ok" : "off"}`} />
           </a>
           {online && (
@@ -2239,36 +2242,6 @@ function Machine({
       </div>
       {!closed && <div className="machine-body">{children}</div>}
     </section>
-  );
-}
-
-/**
- * One version when page and hub come from the same build; both, in warning colour, when not
- * (an installed page on a hub built from another commit). The tooltip has the details.
- */
-function Versions({ hub }: { hub: HubInfo }) {
-  const page = __BUILD__;
-  const cmp = compareBuilds(page, hub);
-  const dev = page.dev || hub.debug;
-  const features = useHubFeatures();
-  const why = missingText(features);
-  const title = [
-    t("build.page", {
-      tag: buildTag(page),
-      dev: page.dev ? t("build.dev") : "",
-    }),
-    t("build.hub", {
-      tag: buildTag(hub),
-      dev: hub.debug ? t("build.dev") : "",
-    }),
-    ...(why ? [why] : []),
-    hub.home,
-  ].join("\n");
-  return (
-    <span className={`ver ${cmp.same ? "" : "differs"}`} title={title}>
-      {cmp.same ? `v${hub.version}` : t("build.differs", { page: cmp.page, hub: cmp.hub })}
-      {dev && <span className="dev">dev</span>}
-    </span>
   );
 }
 

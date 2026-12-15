@@ -265,7 +265,7 @@ export function Composer({
   }
 
   return (
-    <div className="composer-wrap">
+    <div className="composer-wrap" data-ui-busy={busy || !!sessionRefs.held.length || !!keepNote}>
       {error && <ErrorBox error={error} />}
       {compact.error && <ErrorBox error={compact.error} />}
       {plans.length > 0 && (

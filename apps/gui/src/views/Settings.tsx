@@ -479,6 +479,7 @@ function HubUpdateCard({ hub, onReconnected }: { hub?: HubInfo; onReconnected: (
 function UpdateCard() {
   const bridge = window.crossagents?.updates;
   const [state, setState] = useUpdateState();
+  const revision = document.querySelector<HTMLMetaElement>('meta[name="ui-revision"]')?.content;
   if (state === undefined) return null;
   const at = (iso: string) => new Date(iso).toLocaleString("zh-CN", { hour12: false });
   let text: string;
@@ -506,7 +507,7 @@ function UpdateCard() {
       text = `发现 ${state.version}，正在后台下载（${state.percent}%）…`;
       break;
     case "ready":
-      text = `${state.version} 已下载，退出时自动安装。也可以现在重启安装：后台的 hub 和 agent 不会中断，重新打开后自动换成新版本。`;
+      text = state.message ?? `${state.version} 已下载。重启界面后安装，独立执行节点会继续运行。`;
       action = { label: "重启并安装", run: () => bridge?.install() };
       break;
     case "error":
@@ -520,6 +521,7 @@ function UpdateCard() {
         <div>
           <div className="setting-label">桌面客户端更新</div>
           <div className="setting-hint">{text}</div>
+          {revision && <div className="setting-hint">已应用签名界面更新 · {revision}</div>}
           {state && state.state !== "manual" && <div className="setting-hint">每 4 小时自动检查一次；托盘菜单里也可以检查。</div>}
         </div>
         {action && (

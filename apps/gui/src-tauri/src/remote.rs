@@ -122,6 +122,7 @@ struct Runtime {
     token: Option<String>,
     generation: u64,
     worker: Option<tauri::async_runtime::JoinHandle<()>>,
+    exit_guard: Option<fs::File>,
 }
 
 pub struct Remote {
@@ -150,6 +151,9 @@ impl Remote {
     pub fn start(app: &AppHandle) {
         let remote = app.state::<Self>();
         let mut state = remote.state.lock().expect("remote state");
+        if state.exit_guard.is_some() {
+            return;
+        }
         state.generation += 1;
         if let Some(worker) = state.worker.take() {
             worker.abort();
@@ -177,15 +181,74 @@ impl Remote {
         }
     }
 
-    pub fn stop(&self) {
+    fn cancel_worker(&self) -> Option<tauri::async_runtime::JoinHandle<()>> {
         let mut state = self.state.lock().expect("remote state");
         state.generation += 1;
-        if let Some(worker) = state.worker.take() {
-            worker.abort();
+        let worker = state.worker.take();
+        if let Some(handle) = &worker {
+            handle.abort();
         }
         state.token = None;
         state.tunnel = None;
         state.node_status = None;
+        worker
+    }
+
+    pub fn stop(&self) {
+        if let Some(worker) = self.cancel_worker() {
+            tauri::async_runtime::block_on(async {
+                let _ = worker.await;
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    pub async fn prepare_install(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        let guard = self.actions.lock().await;
+        if let Some(worker) = self.cancel_worker() {
+            let _ = worker.await;
+        }
+        // kill_on_drop initiates termination. Windows may still hold the image briefly.
+        let link = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("crossagents-link.exe");
+        for _ in 0..50 {
+            if !link.try_exists().map_err(|e| e.to_string())?
+                || fs::OpenOptions::new().write(true).open(&link).is_ok()
+            {
+                return Ok(guard);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err("连接程序仍在使用或没有写入权限，已暂停安装，请稍后重试。".into())
+    }
+
+    pub async fn quit_all(&self, app: &AppHandle, remote_mode: bool) -> Result<(), String> {
+        let _lock = self.actions.lock().await;
+        if self.is_remote() != remote_mode {
+            return Err("连接模式已改变，请重新选择完全退出。".into());
+        }
+        if let Some(worker) = self.cancel_worker() {
+            let _ = worker.await;
+        }
+        let result = async {
+            let config = self.file.clone();
+            let guard = tauri::async_runtime::spawn_blocking(move || node_shutdown::stop(&config))
+                .await
+                .map_err(|err| err.to_string())??;
+            // Never send a shutdown request through the remote desktop tunnel.
+            #[cfg(feature = "bundled-hub")]
+            if !remote_mode {
+                app.state::<crate::HubRelay>().startup.stop_all().await?;
+            }
+            self.state.lock().expect("remote state").exit_guard = Some(guard);
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            Self::start(app);
+        }
+        result
     }
 
     pub fn is_remote(&self) -> bool {
@@ -516,6 +579,10 @@ pub async fn tailscale_status() -> serde_json::Value {
     json!({"state":"missing","peers":[]})
 }
 
+#[cfg(windows)]
+#[path = "link_job.rs"]
+mod link_job;
+
 fn link_program() -> Result<PathBuf, String> {
     let name = if cfg!(windows) {
         "crossagents-link.exe"
@@ -814,6 +881,8 @@ async fn connect(pairing: &Pairing, token: &str) -> Result<(Child, u16, Option<u
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|err| err.to_string())?;
+            #[cfg(windows)]
+            link_job::attach(&child);
             feed(&mut child, token).await?;
             let stdout = child
                 .stdout
@@ -905,79 +974,11 @@ impl Drop for AbortOnDrop {
     }
 }
 
-async fn supervise_local_node(app: AppHandle, generation: u64, port: u16, token: String) {
-    let program = match crossagents_program() {
-        Ok(path) => path,
-        Err(_) => {
-            update_node_status(&app, generation, Some("missing".into()));
-            return;
-        }
-    };
-    let cwd = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    let enriched_path = unix_enriched_path().await;
-    let hub_url = format!("http://127.0.0.1:{port}");
-    let mut delay = 3u64;
-    loop {
-        if !update_node_status(&app, generation, Some("connecting".into())) {
-            return;
-        }
-        let mut command = hidden(&program);
-        command
-            .args(["node", "run", "--hub", &hub_url, "--cwd"])
-            .arg(&cwd)
-            .env("CROSSAGENTS_NODE_TOKEN", &token)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        if let Some(path) = &enriched_path {
-            command.env("PATH", path);
-        }
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                update_node_status(&app, generation, Some(format!("error: {err}")));
-                return;
-            }
-        };
-        let mut rejected = false;
-        let mut last_err = String::new();
-        if let Some(stderr) = child.stderr.take() {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if line.contains("node connected to ") {
-                    delay = 3;
-                    if !update_node_status(&app, generation, Some("connected".into())) {
-                        return;
-                    }
-                } else if line.contains("disconnected from hub") {
-                    if !update_node_status(&app, generation, Some("connecting".into())) {
-                        return;
-                    }
-                } else if line.contains("hub rejected node token") {
-                    rejected = true;
-                    last_err = line;
-                } else if !line.trim().is_empty() {
-                    last_err = line;
-                }
-            }
-        }
-        let _ = child.wait().await;
-        if rejected {
-            let status = if last_err.contains("403") {
-                "unsupported".to_owned()
-            } else {
-                "revoked".to_owned()
-            };
-            update_node_status(&app, generation, Some(status));
-            return;
-        }
-        if !update_node_status(&app, generation, Some("connecting".into())) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_secs(delay)).await;
-        delay = (delay * 2).min(30);
-    }
-}
+#[path = "node_shutdown.rs"]
+mod node_shutdown;
+
+#[path = "node_service.rs"]
+pub(crate) mod node_service;
 
 async fn supervise(app: AppHandle, pairing: Pairing, share_node: bool, generation: u64) {
     let token = tauri::async_runtime::spawn_blocking({
@@ -1000,21 +1001,20 @@ async fn supervise(app: AppHandle, pairing: Pairing, share_node: bool, generatio
         );
         return;
     };
+    let _node_guard = AbortOnDrop(share_node.then(|| {
+        tauri::async_runtime::spawn(node_service::monitor(
+            app.clone(),
+            generation,
+            pairing.clone(),
+            token.clone(),
+        ))
+    }));
     let client = app.state::<Client>().inner().clone();
     let mut delay = 1;
     loop {
         if !update(&app, generation, Tunnel::connecting(), None) {
             return;
         }
-        update_node_status(
-            &app,
-            generation,
-            if share_node {
-                Some("connecting".into())
-            } else {
-                Some("disabled".into())
-            },
-        );
         let result = async {
             let (mut child, port, upstream) = connect(&pairing, &token).await?;
             probe(&client, &mut child, port, &token).await?;
@@ -1033,14 +1033,6 @@ async fn supervise(app: AppHandle, pairing: Pairing, share_node: bool, generatio
             ) {
                 return Ok(());
             }
-            let _node_guard = AbortOnDrop(share_node.then(|| {
-                tauri::async_runtime::spawn(supervise_local_node(
-                    app.clone(),
-                    generation,
-                    port,
-                    token.clone(),
-                ))
-            }));
             let exit = child.wait().await.map_err(|err| err.to_string())?;
             if matches!(pairing.route, Route::Link { .. }) && exit.code() == Some(3) {
                 Err(Failure::Revoked)
@@ -1062,15 +1054,6 @@ async fn supervise(app: AppHandle, pairing: Pairing, share_node: bool, generatio
                 return;
             }
             Err(Failure::Offline(reason)) => {
-                update_node_status(
-                    &app,
-                    generation,
-                    if share_node {
-                        Some("offline".into())
-                    } else {
-                        Some("disabled".into())
-                    },
-                );
                 if !update(&app, generation, Tunnel::offline(reason, false), None) {
                     return;
                 }

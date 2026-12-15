@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Device } from "@bindings/Device";
-import { isRevoked, KIND_LABELS, LEVEL_LABELS, sortDevices } from "./devices.ts";
+import { footerIdentity, isRevoked, KIND_LABELS, LEVEL_LABELS, sortDevices } from "./devices.ts";
 
 const at = (minutes: number) => new Date(2026, 9, 22, 14, 30 - minutes).toISOString();
 
@@ -58,4 +58,21 @@ test("this window is the remote device id, only when remote", () => {
   assert.equal(isThisWindow({ id: "a" }, "a"), true);
   assert.equal(isThisWindow({ id: "a" }, "b"), false);
   assert.equal(isThisWindow({ id: "a" }, undefined), false);
+});
+
+test("remote footer uses this device, even offline or with a duplicate name", () => {
+  const host = "VM-0-10-ubuntu";
+  for (const name of ["Mac", "win"]) {
+    const remote = { deviceName: name, deviceId: "active", via: "link" as const, target: { host }, pairedAt: at(30) };
+    const state = { mode: "remote" as const, bundledHub: true, defaultDeviceName: "desktop", remote };
+    const active = device({ name, id: "active", level: "admin" });
+    const old = device({ name, id: "old", level: "read", revoked_at: at(20) });
+    assert.deepEqual(footerIdentity(state, [old, active], host, "昵称"), { name, level: "admin" });
+    assert.deepEqual(footerIdentity(state, undefined, host, "昵称"), { name, level: undefined });
+    assert.equal(footerIdentity(state, [{ ...active, revoked_at: at(1) }], host, "").level, undefined);
+    assert.equal(footerIdentity({ ...state, remote: undefined }, [], host, "").name, "desktop");
+    assert.deepEqual(footerIdentity({ ...state, mode: "local" }, [active], host, ""), { name: host });
+  }
+  assert.equal(footerIdentity(undefined, [], host, "昵称").name, "昵称");
+  assert.equal(footerIdentity(undefined, [], host, "", true).name, "本机");
 });

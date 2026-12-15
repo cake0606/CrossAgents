@@ -1,3 +1,4 @@
+import { savedAnchor, clearAnchor } from "../lib/quietUpdate";
 import { usePreviewFollow } from "../previewSelection";
 import { Scale } from "lucide-react";
 import { CouncilModal } from "../CouncilModal";
@@ -1087,9 +1088,14 @@ function Conversation({
   children?: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
-  const [firstTurn, setFirstTurn] = useState<string>();
-  const pendingScroll = useRef<{ id: string; offset?: number }>(null);
+  const [anchor] = useState(() => {
+    const saved = savedAnchor(agent.id);
+    return saved && turns.some(t => t.message_id === saved.id) ? saved : undefined;
+  });
+  const stick = useRef(!anchor);
+  const [firstTurn, setFirstTurn] = useState<string | undefined>(anchor?.id);
+  const pendingScroll = useRef<{ id: string; offset?: number } | null>(anchor ?? null);
+  useEffect(() => clearAnchor(agent.id), [agent.id]);
   const remembered = firstTurn ? turns.findIndex((turn) => turn.message_id === firstTurn) : -1;
   const first = remembered >= 0 ? remembered : Math.max(0, turns.length - HISTORY_PAGE);
   const visible = first ? turns.slice(first) : turns;
@@ -1165,6 +1171,7 @@ function Conversation({
     <div className="convo-wrap">
       <div
         className="convo"
+        data-agent={agent.id}
         ref={ref}
         onScroll={(e) => {
           const el = e.currentTarget;

@@ -104,6 +104,7 @@ export default defineConfig(({ command, mode }) => {
       ...(mode === "tauri" ? [{
         name: "crossagents-tauri-csp",
         transformIndexHtml: (html: string) => html
+          .replace("<head>", `<head><meta name="ui-revision" content="${Number(process.env.CROSSAGENTS_UI_REVISION || 0)}">`)
           .replaceAll("crossagents-ext:", "crossagents-ext: http://crossagents-ext.localhost")
           .replace("connect-src 'self'", "connect-src 'self' ipc: http://ipc.localhost"),
       }] : []),

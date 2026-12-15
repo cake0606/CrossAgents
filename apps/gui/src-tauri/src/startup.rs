@@ -91,7 +91,7 @@ impl BundledHub {
         .await
         .map_err(|err| err.to_string())?;
         // Keep relays from restarting a Hub while the desktop process exits.
-        *last_attempt = Some((Instant::now(), Err("正在退出 CrossAgents".into())));
+        *last_attempt = result.is_ok().then(|| (Instant::now(), Err("正在退出 CrossAgents".into())));
         result
     }
 }

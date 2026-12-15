@@ -7,6 +7,7 @@
 // tool against the tab and posts the result. The person can take a tab over meanwhile; while it
 // is theirs, a request for it is answered `human_control` until they hand it back.
 
+import { restoredTabs, tabsSaved, type BrowserTabs, type TabState } from "./lib/quietUpdate";
 import { writeClipboard } from "./lib/clipboard";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api, errorText, getBridge, scopeKey, scopePath, type FileScope } from "./api";
@@ -90,6 +91,18 @@ const nativeViews = new WeakMap<HTMLElement, { dispose(): void; attach(host: HTM
 const listeners = new Set<() => void>();
 let view: Page[] = [];
 let created = 0;
+let nextView = Math.max(0, ...Object.values(restoredTabs).map(t => t.id));
+const tabState = new Map<string, TabState>();
+let requests = 0;
+
+export function browserTabs(): BrowserTabs { return Object.fromEntries(tabState); }
+export function browserBusy() {
+  if (requests) return true;
+  for (const page of pages.values()) {
+    if (page.controller || !tabState.has(page.tab)) return true;
+  }
+  return tabState.size > 0 && !tabsSaved(browserTabs(), localStorage.getItem("crossagents.panes"));
+}
 
 function publish() {
   view = [...pages.values()].sort((a, b) => a.created - b.created);
@@ -228,13 +241,23 @@ async function whenAttached(page: Page): Promise<number> {
 /** A tab's native child webview adapter, wired to Tauri's browser events. */
 function makeNativeWebview(page: Page, url: string): NativeWebviewElement {
   const native = getBridge()!.nativeBrowser!;
-  const id = page.created;
+  // Match by saved tab key, never by dock position (tabs can move or close).
+  const saved = restoredTabs[page.tab];
+  const id = saved?.id ?? ++nextView;
   const el = document.createElement("div") as unknown as NativeWebviewElement;
   el.className = "native-webview";
   let disposed = false;
-  let index = -1;
+  let index = saved?.index ?? -1;
   let direction = 0;
-  const history: string[] = [];
+  // Only the counts cross the reload. Navigation and form state stay in the child.
+  const history: string[] = Array(saved?.length ?? 0).fill("");
+  if (saved && index >= 0) history[index] = url;
+  // WebView2 can create about:blank without a navigation completion. Retention
+  // depends on the native view, not the load event of its current document.
+  if (index < 0 && url === "about:blank") {
+    history.push(url);
+    index = 0;
+  }
   const dispatch = (name: string, values: Partial<NavEvent> = {}) => el.dispatchEvent(Object.assign(new Event(name), values));
   const failed = (err: unknown) => dispatch("did-fail-load", { errorDescription: errorText(err), isMainFrame: true });
   const ready = native.create(id, url, (event) => {
@@ -247,12 +270,20 @@ function makeNativeWebview(page: Page, url: string): NativeWebviewElement {
         index = history.length - 1;
       }
       direction = 0;
+      tabState.set(page.tab, { id, index, length: history.length });
       dispatch("did-navigate", { url: event.url });
       dispatch("dom-ready");
       dispatch("did-stop-loading");
     }
   });
-  void ready.catch(failed);
+  void ready.then(() => {
+    if (disposed || tabState.has(page.tab)) return;
+    tabState.set(page.tab, { id, index, length: history.length });
+    if (url === "about:blank") {
+      dispatch("dom-ready");
+      dispatch("did-stop-loading");
+    }
+  }).catch(failed);
   const step = (action: "back" | "forward" | "reload" | "stop") => {
     direction = action === "back" ? -1 : action === "forward" ? 1 : 0;
     if (history.length > 0 && direction !== 0) {
@@ -278,6 +309,7 @@ function makeNativeWebview(page: Page, url: string): NativeWebviewElement {
   nativeViews.set(el, {
     dispose() {
       disposed = true;
+      tabState.delete(page.tab);
       void ready.then(() => native.close(id)).catch(() => {});
     },
     attach(host) {
@@ -944,7 +976,10 @@ export function BrowserHost() {
     if (!browserAvailable()) return;
     const offRequest = onHubEvent((event) => {
       const request = requestOf(event);
-      if (request) void serve(request);
+      if (request) {
+        requests++;
+        void serve(request).finally(() => { requests--; });
+      }
     });
     const offOpen = getBridge()!.browser!.onOpenTab((url) => {
       openBrowserUrl(url);

@@ -191,11 +191,11 @@ fn build_tray_menu(
 
     let remote_summary = app.state::<Remote>().remote_summary();
     let status_label = match &remote_summary {
+        _ if stopping => "正在停止本机后台…".into(),
         Some((target, connected)) => format!(
             "远程：{target}（{}）",
             if *connected { "已连接" } else { "未连接" }
         ),
-        None if stopping => "正在停止后台…".into(),
         None => {
             let running = crate::hub_home()
                 .map(|home| home.join("hub.json").exists())
@@ -268,43 +268,23 @@ fn build_tray_menu(
     menu.append(&safe_mode)?;
     menu.append(&sep2)?;
 
-    if remote_summary.is_some() {
-        let quit = MenuItem::with_id(app, "quit", "退出界面", true, None::<&str>)?;
-        menu.append(&quit)?;
-    } else {
-        let quit = MenuItem::with_id(
-            app,
-            "quit",
-            "退出界面（后台继续运行）",
-            !stopping,
-            None::<&str>,
-        )?;
-        menu.append(&quit)?;
-        #[cfg(feature = "bundled-hub")]
-        {
-            let stop = MenuItem::with_id(
-                app,
-                "stop-background",
-                "停止后台并退出",
-                !stopping,
-                None::<&str>,
-            )?;
-            menu.append(&stop)?;
-        }
-    }
+    let quit = MenuItem::with_id(app, "quit", "退出界面（保留后台）", !stopping, None::<&str>)?;
+    menu.append(&quit)?;
+    let stop = MenuItem::with_id(app, "quit-all", "完全退出", !stopping, None::<&str>)?;
+    menu.append(&stop)?;
     Ok(menu)
 }
 
 pub fn refresh_tray(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id("main") {
-        if let Ok(menu) = build_tray_menu(app, false) {
+        if let Ok(menu) = build_tray_menu(app, QUITTING.load(std::sync::atomic::Ordering::Acquire)) {
             let _ = tray.set_menu(Some(menu));
         }
         let update_state = crate::updates::current_state(app);
         if update_state["state"].as_str() == Some("ready")
             && let Some(version) = update_state["version"].as_str()
         {
-            let _ = tray.set_tooltip(Some(&format!("CrossAgents：{version} 已下载，退出时安装")));
+            let _ = tray.set_tooltip(Some(&format!("CrossAgents：{version} 已下载，可重启安装")));
         }
     }
 }
@@ -342,8 +322,7 @@ pub fn install_tray(app: &AppHandle) -> tauri::Result<()> {
             "update-install" => crate::updates::install_from_tray(app.clone()),
             "safe-mode" => restart_safe_mode(app),
             "quit" => app.exit(0),
-            #[cfg(feature = "bundled-hub")]
-            "stop-background" => stop_background(app),
+            "quit-all" => quit_all(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -367,34 +346,45 @@ pub fn install_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "bundled-hub")]
-fn stop_background(app: &AppHandle) {
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn quit_all(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
     use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
-    if app.state::<Remote>().is_remote() {
+    if QUITTING.swap(true, Ordering::AcqRel) {
         return;
     }
-    let app = app.clone();
-    app.clone()
-        .dialog()
-        .message("停止本机 Hub 和所有正在运行的智能体，并退出 CrossAgents？")
-        .title("停止后台")
+    let remote_mode = app.state::<Remote>().is_remote();
+    let message = if remote_mode {
+        "将关闭本机界面、执行节点及其连接。本机正在执行的任务可能中断。远程中心会继续运行，下次打开时沿用当前共享设置。"
+    } else if cfg!(feature = "bundled-hub") {
+        "将关闭本机界面、执行节点和本机中心，并停止本机中心正在运行的智能体。"
+    } else {
+        "将关闭本机界面和执行节点。独立启动的中心会继续运行。"
+    };
+    let handle = app.clone();
+    app.dialog()
+        .message(message)
+        .title("完全退出 CrossAgents？")
         .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancel)
+        .buttons(MessageDialogButtons::OkCancelCustom("完全退出".into(), "取消".into()))
         .show(move |confirmed| {
+            let app = handle;
             if !confirmed {
+                QUITTING.store(false, Ordering::Release);
+                refresh_tray(&app);
                 return;
             }
+            refresh_tray(&app);
             tauri::async_runtime::spawn(async move {
-                if app.state::<Remote>().is_remote() {
-                    return;
-                }
-                match app.state::<crate::HubRelay>().startup.stop_all().await {
+                let result = app.state::<Remote>().quit_all(&app, remote_mode).await;
+                match result {
                     Ok(()) => app.exit(0),
-                    Err(error) => app
-                        .dialog()
-                        .message(error)
-                        .title("停止后台失败")
-                        .show(|_| {}),
+                    Err(error) => {
+                        QUITTING.store(false, Ordering::Release);
+                        refresh_tray(&app);
+                        app.dialog().message(error).title("无法完全退出").show(|_| {});
+                    }
                 }
             });
         });
