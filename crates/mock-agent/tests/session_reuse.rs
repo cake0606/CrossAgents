@@ -117,6 +117,8 @@ async fn run_b_is_led_by_run_as_lead_itself() {
         .to_owned();
     let before = agent_count(&t).await;
 
+    // Use a fresh watcher so retained_lead cannot match Run A's completed turn.
+    let mut w = t.watch().await;
     let b = start_run(&t, "Pia", &format!("Run B. [session] [cwd] {}", finish())).await;
     // Pia herself, with run A's conversation: the same session resumed in run B's checkout.
     assert_eq!(b["planner"], json!(pia.id), "{b}");
@@ -127,7 +129,9 @@ async fn run_b_is_led_by_run_as_lead_itself() {
         b["lead_note"]
     );
     run_ends(&mut w, &b).await;
-    let second = w.output()[first.len()..].to_owned();
+    // run_finish may complete the run before the driver's final output arrives.
+    retained_lead(&t, &mut w, pia.id, repo.path()).await;
+    let second = w.output();
     assert!(
         second.contains(&format!("session={session} (resumed)")),
         "{second}"
@@ -141,7 +145,6 @@ async fn run_b_is_led_by_run_as_lead_itself() {
         cwd.contains(&short(b["id"].as_str().unwrap())) && cwd.contains("integration"),
         "{cwd}"
     );
-    retained_lead(&t, &mut w, pia.id, repo.path()).await;
     let claims = t.hub.bus.store().list_claims(None).await.unwrap();
     assert!(claims.is_empty(), "{claims:?}");
 }
