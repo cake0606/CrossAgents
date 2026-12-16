@@ -84,5 +84,8 @@ pub use policy::{
     LandPolicy, LeadPhase, LeadPhaseModels, PlanApproval, RunPolicy, TaskBudget,
 };
 pub use state::TaskStatus;
-pub use store::{AgentKey, ClientDeliveryRecord, SessionSearchHit, SessionSearchQuery, Store};
+pub use store::{
+    AgentKey, ClientDeliveryRecord, ClientDeliveryStatus, SessionSearchHit, SessionSearchQuery,
+    Store,
+};
 pub use tool::ToolInfo;

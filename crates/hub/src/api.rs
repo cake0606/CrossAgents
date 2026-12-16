@@ -2802,6 +2802,7 @@ async fn refresh_plugins(
                     &node_id,
                     crossagents_api_types::NodeRpcOp::PluginRefresh {
                         plugin: plugin_filter.clone(),
+                        versioned: true,
                     },
                     Duration::from_secs(45),
                 )

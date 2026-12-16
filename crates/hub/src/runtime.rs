@@ -11,10 +11,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use crossagents_core::{
     Agent, AgentId, AgentKey, AgentStatus, AttachmentSupport, Capabilities, CarriedNotice,
-    ClientDeliveryRecord, CoreError, DeliveryState, DeliveryStatus, DiffSource, DriverSession,
-    EXTERNAL_PLUGIN, Envelope, EventBus, EventKind, McpServerSpec, MessageId, MessageSource,
-    NameSource, NoticeClass, OutputStream, PendingNotice, PermissionPolicy, Prompt, QueuedReason,
-    SessionEvent, SessionEventKind, SessionSpec, StopReason, Store, validate_agent_name,
+    ClientDeliveryRecord, ClientDeliveryStatus, CoreError, DeliveryState, DeliveryStatus,
+    DiffSource, DriverSession, EXTERNAL_PLUGIN, Envelope, EventBus, EventKind, McpServerSpec,
+    MessageId, MessageSource, NameSource, NoticeClass, OutputStream, PendingNotice,
+    PermissionPolicy, Prompt, QueuedReason, SessionEvent, SessionEventKind, SessionSpec,
+    StopReason, Store, validate_agent_name,
 };
 use crossagents_plugins::PluginRegistry;
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -215,10 +216,25 @@ impl ClientLog {
         }
     }
 
-    /// Forgets everything kept for an agent that stopped or was archived: a repeat to a
-    /// session that is gone is a new turn, not the old delivery.
+    /// Forgets everything kept for an agent (used in tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn forget(&mut self, agent: AgentId) {
         self.agents.remove(&agent);
+    }
+
+    /// Evicts settled in-memory entries when an agent stops while keeping any in-flight
+    /// `Pending` claim intact so a concurrent retry with the same id still waits on it
+    /// instead of starting a second claim.
+    fn forget_settled(&mut self, agent: AgentId) {
+        if let Some(entries) = self.agents.get_mut(&agent) {
+            entries
+                .entries
+                .retain(|_, entry| matches!(entry, ClientEntry::Pending(_)));
+            entries.order.clear();
+            if entries.entries.is_empty() {
+                self.agents.remove(&agent);
+            }
+        }
     }
 }
 
@@ -1870,7 +1886,9 @@ impl Runtime {
     ) -> Result<Delivery, SteerFailure> {
         self.note_send(key, &envelope).await;
         let stored = self.store().get_agent(key).await?;
-        let claim = self.claim_client(stored.id, client_message_id).await?;
+        let claim = self
+            .claim_client(stored.id, client_message_id, envelope.id)
+            .await?;
         let claimed = match claim {
             ClientClaim::Repeat(delivery) => return Ok(delivery),
             ClientClaim::RepeatUnknown(message_id) => {
@@ -2056,12 +2074,14 @@ impl Runtime {
     }
 
     /// The delivery a repeat of `client` already got, or the first claim on that id.
-    /// Falls back to persisted `client_deliveries` so retries after agent `stop()` or hub
-    /// restart never re-deliver a message that was already accepted.
+    /// Persists a `Pending` claim atomically BEFORE irreversible delivery so that even a hub
+    /// crash or DB failure after delivery causes subsequent retries to receive `OutcomeUnknown`
+    /// instead of re-delivering.
     async fn claim_client(
         &self,
         agent: AgentId,
         client: Option<MessageId>,
+        message_id: MessageId,
     ) -> Result<ClientClaim, CoreError> {
         let Some(client) = client else {
             return Ok(ClientClaim::First(None));
@@ -2086,26 +2106,40 @@ impl Runtime {
                     let wait = Arc::new(Notify::new());
                     clients.pending(agent, client, wait.clone());
                     drop(clients);
-                    match self.store().client_delivery(agent, client).await {
+                    match self
+                        .store()
+                        .try_claim_client_delivery(agent, client, message_id)
+                        .await
+                    {
                         Ok(Some(rec)) => {
-                            if rec.unknown {
-                                let mut clients = self.clients.lock().await;
-                                clients.settle(agent, client, Settled::Unknown(rec.message_id));
-                                drop(clients);
-                                wait.notify_waiters();
-                                return Ok(ClientClaim::RepeatUnknown(rec.message_id));
+                            match rec.status {
+                                ClientDeliveryStatus::Done => {
+                                    let delivery = Delivery {
+                                        message_id: rec.message_id,
+                                        queued: rec.queued,
+                                        queued_reason: rec.queued_reason,
+                                        steered: rec.steered,
+                                    };
+                                    let mut clients = self.clients.lock().await;
+                                    clients.settle(agent, client, Settled::Delivery(&delivery));
+                                    drop(clients);
+                                    wait.notify_waiters();
+                                    return Ok(ClientClaim::Repeat(delivery));
+                                }
+                                ClientDeliveryStatus::Pending | ClientDeliveryStatus::Unknown => {
+                                    // Either timed out ambiguously earlier or was left `Pending`
+                                    // by a prior crashed hub process: never deliver again.
+                                    let mut clients = self.clients.lock().await;
+                                    clients.settle(
+                                        agent,
+                                        client,
+                                        Settled::Unknown(rec.message_id),
+                                    );
+                                    drop(clients);
+                                    wait.notify_waiters();
+                                    return Ok(ClientClaim::RepeatUnknown(rec.message_id));
+                                }
                             }
-                            let delivery = Delivery {
-                                message_id: rec.message_id,
-                                queued: rec.queued,
-                                queued_reason: rec.queued_reason,
-                                steered: rec.steered,
-                            };
-                            let mut clients = self.clients.lock().await;
-                            clients.settle(agent, client, Settled::Delivery(&delivery));
-                            drop(clients);
-                            wait.notify_waiters();
-                            return Ok(ClientClaim::Repeat(delivery));
                         }
                         Ok(None) => return Ok(ClientClaim::First(Some((client, wait)))),
                         Err(err) => {
@@ -2132,27 +2166,44 @@ impl Runtime {
         let Some((client, wait)) = claimed else {
             return;
         };
-        let persisted = match settled {
-            Settled::Delivery(d) => Some(ClientDeliveryRecord {
-                message_id: d.message_id,
-                unknown: false,
-                queued: d.queued,
-                queued_reason: d.queued_reason,
-                steered: d.steered,
-            }),
-            Settled::Unknown(message_id) => Some(ClientDeliveryRecord {
-                message_id,
-                unknown: true,
-                queued: false,
-                queued_reason: None,
-                steered: false,
-            }),
-            Settled::Nothing => None,
-        };
-        if let Some(rec) = persisted
-            && let Err(err) = self.store().record_client_delivery(agent, client, &rec).await
-        {
-            tracing::warn!(%agent, %client, error = %err, "cannot persist client delivery record");
+        match settled {
+            Settled::Delivery(d) => {
+                let rec = ClientDeliveryRecord {
+                    message_id: d.message_id,
+                    status: ClientDeliveryStatus::Done,
+                    queued: d.queued,
+                    queued_reason: d.queued_reason,
+                    steered: d.steered,
+                };
+                if let Err(err) = self
+                    .store()
+                    .settle_client_delivery(agent, client, &rec)
+                    .await
+                {
+                    tracing::warn!(%agent, %client, error = %err, "cannot settle client delivery record (pending claim remains protective)");
+                }
+            }
+            Settled::Unknown(message_id) => {
+                let rec = ClientDeliveryRecord {
+                    message_id,
+                    status: ClientDeliveryStatus::Unknown,
+                    queued: false,
+                    queued_reason: None,
+                    steered: false,
+                };
+                if let Err(err) = self
+                    .store()
+                    .settle_client_delivery(agent, client, &rec)
+                    .await
+                {
+                    tracing::warn!(%agent, %client, error = %err, "cannot persist unknown client delivery record (pending claim remains protective)");
+                }
+            }
+            Settled::Nothing => {
+                if let Err(err) = self.store().release_client_delivery(agent, client).await {
+                    tracing::warn!(%agent, %client, error = %err, "cannot release pending client delivery record");
+                }
+            }
         }
         let mut clients = self.clients.lock().await;
         clients.settle(agent, client, settled);
@@ -2264,7 +2315,10 @@ impl Runtime {
         queued_reason: Option<QueuedReason>,
     ) -> Result<Delivery, CoreError> {
         let stored = self.store().get_agent(key).await?;
-        let claimed = match self.claim_client(stored.id, client_message_id).await? {
+        let claimed = match self
+            .claim_client(stored.id, client_message_id, envelope.id)
+            .await?
+        {
             ClientClaim::Repeat(delivery) => return Ok(delivery),
             ClientClaim::RepeatUnknown(_) => {
                 return Err(CoreError::OutcomeUnknown(UNKNOWN_REPEAT.into()));
@@ -3230,13 +3284,22 @@ impl Runtime {
             i += 1;
         }
         let at = archived.then(chrono::Utc::now);
+        if archived {
+            for &id in &ids {
+                match self.stop(&AgentKey::Id(id)).await {
+                    Ok(()) => {}
+                    // Skip a recruit that was concurrently deleted; root missing still fails below.
+                    Err(CoreError::NotFound { .. }) if id != root.id => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        self.store().set_agents_archived(&ids, at).await?;
         let mut result = root;
         for id in ids {
-            if archived {
-                self.stop(&AgentKey::Id(id)).await?;
-            }
-            self.store().set_agent_archived(id, at).await?;
-            let agent = self.store().get_agent(&AgentKey::Id(id)).await?;
+            let Ok(agent) = self.store().get_agent(&AgentKey::Id(id)).await else {
+                continue;
+            };
             publish(
                 &self.bus,
                 EventKind::AgentUpdated {
@@ -3488,8 +3551,10 @@ impl Runtime {
         let agent = self.store().get_agent(key).await?;
         let lock = self.agent_lock(agent.id).await;
         let _guard = lock.lock().await;
-        // Nothing can repeat a send to a session that is gone.
-        self.clients.lock().await.forget(agent.id);
+        // Evict settled in-memory entries on stop while preserving any in-flight `Pending`
+        // claim (and persisted SQLite `client_deliveries` rows) so concurrent or post-stop
+        // retries of the same `client_message_id` cannot start a duplicate delivery.
+        self.clients.lock().await.forget_settled(agent.id);
         // A renewed session that never opened goes with it, its waiting messages withdrawn.
         self.withdraw_carried(agent.id).await;
         let Some(live) = self.live.lock().await.remove(&agent.id) else {
@@ -4727,6 +4792,15 @@ mod tests {
         log.forget(agent);
         assert!(log.get(agent, pending).is_none());
         assert!(log.get(other, ids[0]).is_some());
+
+        // `forget_settled` (used on stop) keeps in-flight Pending claims while clearing settled ones.
+        let in_flight = MessageId::new();
+        let settled_id = MessageId::new();
+        log.pending(agent, in_flight, Arc::new(Notify::new()));
+        log.settle(agent, settled_id, Settled::Delivery(&delivery(settled_id)));
+        log.forget_settled(agent);
+        assert!(matches!(log.get(agent, in_flight), Some(ClientEntry::Pending(_))));
+        assert!(log.get(agent, settled_id).is_none());
     }
 
     /// A send whose write timed out is remembered as "may have arrived": a repeat must answer

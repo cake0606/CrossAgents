@@ -3535,6 +3535,28 @@ async fn client_message_id_dedup_survives_stop_and_hub_restart() {
         .unwrap();
     assert_eq!(after_restart.message_id, first_msg_id);
 
+    // Simulate a hub crash right after durable pre-delivery `Pending` claim and before settle:
+    // retrying that client_message_id (even with `now: true`) must return 504 outcome_unknown
+    // and never deliver a duplicate turn.
+    let crashed_client_id = MessageId::new();
+    hub.bus
+        .store()
+        .try_claim_client_delivery(agent_id, crashed_client_id, MessageId::new())
+        .await
+        .unwrap();
+    let crashed_retry = http
+        .post(format!("{base}/v1/agents/{agent_id}/messages"))
+        .bearer_auth(&hub.token)
+        .json(&json!({
+            "text": "must not duplicate",
+            "client_message_id": crashed_client_id,
+            "now": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(crashed_retry.status(), StatusCode::GATEWAY_TIMEOUT);
+
     let transcript: Transcript = http
         .get(format!("{base}/v1/agents/{agent_id}/transcript"))
         .bearer_auth(&hub.token)

@@ -272,7 +272,15 @@ async fn handoff(
                 && fallback.is_file()
                 && !same_dir(fallback, &current_exe)
             {
-                let _ = start_exe(&ctx.paths, fallback).await;
+                if let Err(rollback_err) = start_exe(&ctx.paths, fallback).await {
+                    let combined = format!("{reason}; fallback start also failed: {rollback_err:#}");
+                    crossagents_hub::hub_update::write_rollback_marker(
+                        &ctx.paths.home,
+                        version_label,
+                        &combined,
+                    );
+                    return Err(err.context(format!("rollback to previous hub failed: {rollback_err:#}")));
+                }
             }
             Err(err)
         }

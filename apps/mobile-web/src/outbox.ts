@@ -37,12 +37,19 @@ export function resume(transport: HubTransport | null) {
   if (link) for (const agent of new Set(queue().map(e => e.agent))) void drain(agent);
 }
 
+export class OutboxStorageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OutboxStorageError";
+  }
+}
+
 let lastCreated = 0;
 export async function enqueue(agent: string, body: Payload) {
   const created = lastCreated = Math.max(Date.now(), lastCreated + 1, (queue(agent).at(-1)?.created ?? 0) + 1);
   const entry: Entry = { agent, body, created, state: "waiting" };
   if (!await write({ [key(entry)]: entry, ["draft:" + agent]: undefined, ["files:" + agent]: undefined }, true))
-    throw new Error("无法保存待发消息，请检查浏览器存储空间。草稿已保留");
+    throw new OutboxStorageError("无法保存待发消息，请检查浏览器存储空间。草稿已保留");
   notify();
   void drain(agent);
 }
@@ -145,6 +152,12 @@ async function postWithProgressTimeout(
           if (sent > lastSent) {
             lastSent = sent;
             armStall();
+          }
+          // Once the upload body is fully sent, stop the overall upload cap so the
+          // post-upload Hub ACK always gets its full `ackMs` budget.
+          if (total > 0 && sent >= total && capTimer !== undefined) {
+            clearTimeout(capTimer);
+            capTimer = undefined;
           }
           onProgress?.(sent, total);
         },

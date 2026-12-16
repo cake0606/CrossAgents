@@ -11,11 +11,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use crossagents_core::{
     Account, Agent, AgentClaim, AgentId, AgentKey, AgentProfile, AgentStatus, Candidate,
-    CandidateStatus, ClientDeliveryRecord, CoreError, CouncilRecord, EVENT_SCHEMA_VERSION, Event,
-    EventKind, ExpertiseEntry, HumanItem, IssueRef, Lesson, LessonStatus, MessageId, NameSource,
-    Note, NoteScope, NoticeClass, OutputStream, OwnerKind, PendingNotice, Project, QueuedReason,
-    Reminder, Run, RunId, SessionSearchHit, SessionSearchQuery, Store, Task, TaskId, Triage,
-    TriageRecord, TriageStep, UsageOutcome, UsageRecord, Watch,
+    CandidateStatus, ClientDeliveryRecord, ClientDeliveryStatus, CoreError, CouncilRecord,
+    EVENT_SCHEMA_VERSION, Event, EventKind, ExpertiseEntry, HumanItem, IssueRef, Lesson,
+    LessonStatus, MessageId, NameSource, Note, NoteScope, NoticeClass, OutputStream, OwnerKind,
+    PendingNotice, Project, QueuedReason, Reminder, Run, RunId, SessionSearchHit,
+    SessionSearchQuery, Store, Task, TaskId, Triage, TriageRecord, TriageStep, UsageOutcome,
+    UsageRecord, Watch,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -85,6 +86,7 @@ impl SqliteStore {
     async fn migrate(pool: SqlitePool) -> Result<Self, CoreError> {
         MIGRATOR.run(&pool).await.map_err(migration_failed)?;
         apply_data_migrations(&pool).await?;
+        ensure_client_deliveries_table(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -95,6 +97,35 @@ impl SqliteStore {
     pub async fn close(&self) {
         self.pool.close().await;
     }
+}
+
+/// Creates the additive `client_deliveries` table outside `_sqlx_migrations` so that an automatic
+/// Hub update rollback to a `0023`-era binary never fails with `MigrateError::VersionMissing`.
+async fn ensure_client_deliveries_table(pool: &SqlitePool) -> Result<(), CoreError> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS client_deliveries (
+            agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+            client_message_id TEXT NOT NULL,
+            message_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            queued INTEGER NOT NULL DEFAULT 0,
+            queued_reason TEXT,
+            steered INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (agent_id, client_message_id)
+        )",
+    )
+    .execute(pool)
+    .await
+    .map_err(storage)?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS client_deliveries_agent_created
+         ON client_deliveries(agent_id, created_at)",
+    )
+    .execute(pool)
+    .await
+    .map_err(storage)?;
+    Ok(())
 }
 
 /// A migration that failed because the database carries one this build does not know: the file
@@ -689,6 +720,37 @@ impl Store for SqliteStore {
             at.map(|t| t.to_rfc3339()),
         )
         .await
+    }
+
+    async fn set_agents_archived(
+        &self,
+        ids: &[AgentId],
+        at: Option<DateTime<Utc>>,
+    ) -> Result<(), CoreError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let value = at.map(|t| t.to_rfc3339());
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        for (idx, &id) in ids.iter().enumerate() {
+            let result = sqlx::query("UPDATE agents SET archived_at = ?1 WHERE id = ?2")
+                .bind(&value)
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+            // Require the root (index 0) to exist; recruits deleted concurrently are skipped.
+            if idx == 0 && result.rows_affected() == 0 {
+                tx.rollback().await.map_err(storage)?;
+                return Err(not_found(&AgentKey::Id(id)));
+            }
+        }
+        tx.commit().await.map_err(storage)?;
+        Ok(())
     }
 
     async fn update_agent_profile(
@@ -2684,23 +2746,54 @@ impl Store for SqliteStore {
             .collect()
     }
 
-    async fn client_delivery(
+    async fn try_claim_client_delivery(
         &self,
         agent: AgentId,
         client_message_id: MessageId,
+        message_id: MessageId,
     ) -> Result<Option<ClientDeliveryRecord>, CoreError> {
-        let row: Option<(String, i64, i64, Option<String>, i64)> = sqlx::query_as(
-            "SELECT message_id, unknown, queued, queued_reason, steered
+        let agent_s = agent.to_string();
+        let client_s = client_message_id.to_string();
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO client_deliveries
+             (agent_id, client_message_id, message_id, status, queued, queued_reason, steered, created_at)
+             VALUES (?1, ?2, ?3, 'pending', 0, NULL, 0, ?4)",
+        )
+        .bind(&agent_s)
+        .bind(&client_s)
+        .bind(message_id.to_string())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if inserted.rows_affected() == 1 {
+            tx.commit().await.map_err(storage)?;
+            return Ok(None);
+        }
+        let row: Option<(String, String, i64, Option<String>, i64)> = sqlx::query_as(
+            "SELECT message_id, status, queued, queued_reason, steered
              FROM client_deliveries
              WHERE agent_id = ?1 AND client_message_id = ?2",
         )
-        .bind(agent.to_string())
-        .bind(client_message_id.to_string())
-        .fetch_optional(&self.pool)
+        .bind(&agent_s)
+        .bind(&client_s)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(storage)?;
-        row.map(|(message_id, unknown, queued, queued_reason, steered)| {
+        tx.commit().await.map_err(storage)?;
+        row.map(|(message_id, status, queued, queued_reason, steered)| {
             let message_id: MessageId = message_id.parse().map_err(storage)?;
+            let status = match status.as_str() {
+                "done" => ClientDeliveryStatus::Done,
+                "unknown" => ClientDeliveryStatus::Unknown,
+                _ => ClientDeliveryStatus::Pending,
+            };
             let queued_reason: Option<QueuedReason> = queued_reason
                 .as_deref()
                 .map(serde_json::from_str)
@@ -2708,7 +2801,7 @@ impl Store for SqliteStore {
                 .map_err(storage)?;
             Ok(ClientDeliveryRecord {
                 message_id,
-                unknown: unknown != 0,
+                status,
                 queued: queued != 0,
                 queued_reason,
                 steered: steered != 0,
@@ -2717,13 +2810,18 @@ impl Store for SqliteStore {
         .transpose()
     }
 
-    async fn record_client_delivery(
+    async fn settle_client_delivery(
         &self,
         agent: AgentId,
         client_message_id: MessageId,
         record: &ClientDeliveryRecord,
     ) -> Result<(), CoreError> {
         const MAX_CLIENT_DELIVERIES_PER_AGENT: i64 = 2048;
+        let status = match record.status {
+            ClientDeliveryStatus::Pending => "pending",
+            ClientDeliveryStatus::Done => "done",
+            ClientDeliveryStatus::Unknown => "unknown",
+        };
         let reason_json = record
             .queued_reason
             .as_ref()
@@ -2733,14 +2831,20 @@ impl Store for SqliteStore {
         let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let agent_s = agent.to_string();
         sqlx::query(
-            "INSERT OR IGNORE INTO client_deliveries
-             (agent_id, client_message_id, message_id, unknown, queued, queued_reason, steered, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO client_deliveries
+             (agent_id, client_message_id, message_id, status, queued, queued_reason, steered, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(agent_id, client_message_id) DO UPDATE SET
+               message_id = excluded.message_id,
+               status = excluded.status,
+               queued = excluded.queued,
+               queued_reason = excluded.queued_reason,
+               steered = excluded.steered",
         )
         .bind(&agent_s)
         .bind(client_message_id.to_string())
         .bind(record.message_id.to_string())
-        .bind(i64::from(record.unknown))
+        .bind(status)
         .bind(i64::from(record.queued))
         .bind(reason_json)
         .bind(i64::from(record.steered))
@@ -2751,6 +2855,7 @@ impl Store for SqliteStore {
         sqlx::query(
             "DELETE FROM client_deliveries
              WHERE agent_id = ?1
+               AND status != 'pending'
                AND client_message_id NOT IN (
                    SELECT client_message_id FROM client_deliveries
                    WHERE agent_id = ?1
@@ -2760,6 +2865,23 @@ impl Store for SqliteStore {
         )
         .bind(&agent_s)
         .bind(MAX_CLIENT_DELIVERIES_PER_AGENT)
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    async fn release_client_delivery(
+        &self,
+        agent: AgentId,
+        client_message_id: MessageId,
+    ) -> Result<(), CoreError> {
+        sqlx::query(
+            "DELETE FROM client_deliveries
+             WHERE agent_id = ?1 AND client_message_id = ?2 AND status = 'pending'",
+        )
+        .bind(agent.to_string())
+        .bind(client_message_id.to_string())
         .execute(&self.pool)
         .await
         .map_err(storage)?;
@@ -4849,23 +4971,45 @@ mod tests {
     async fn client_delivery_persists_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("state.db");
+        let recruit = agent("DedupRecruit");
         let agent = agent("DedupBot");
         let client_ok = MessageId::new();
         let msg_ok = MessageId::new();
         let client_unk = MessageId::new();
         let msg_unk = MessageId::new();
+        let client_crashed = MessageId::new();
+        let msg_crashed = MessageId::new();
+        let client_released = MessageId::new();
+        let msg_released = MessageId::new();
 
         {
             let store = SqliteStore::open(&db).await.unwrap();
+            // Rollback safety: max _sqlx_migrations version remains 23 (no 0024 bump).
+            let max_mig: i64 =
+                sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(max_mig, 23);
+
             store.insert_agent(&agent).await.unwrap();
-            assert_eq!(store.client_delivery(agent.id, client_ok).await.unwrap(), None);
+            store.insert_agent(&recruit).await.unwrap();
+
+            // Atomic pre-delivery claim -> Done
+            assert_eq!(
+                store
+                    .try_claim_client_delivery(agent.id, client_ok, msg_ok)
+                    .await
+                    .unwrap(),
+                None
+            );
             store
-                .record_client_delivery(
+                .settle_client_delivery(
                     agent.id,
                     client_ok,
                     &ClientDeliveryRecord {
                         message_id: msg_ok,
-                        unknown: false,
+                        status: ClientDeliveryStatus::Done,
                         queued: true,
                         queued_reason: Some(QueuedReason::TurnRunning),
                         steered: false,
@@ -4873,13 +5017,22 @@ mod tests {
                 )
                 .await
                 .unwrap();
+
+            // Atomic pre-delivery claim -> Unknown
+            assert_eq!(
+                store
+                    .try_claim_client_delivery(agent.id, client_unk, msg_unk)
+                    .await
+                    .unwrap(),
+                None
+            );
             store
-                .record_client_delivery(
+                .settle_client_delivery(
                     agent.id,
                     client_unk,
                     &ClientDeliveryRecord {
                         message_id: msg_unk,
-                        unknown: true,
+                        status: ClientDeliveryStatus::Unknown,
                         queued: false,
                         queued_reason: None,
                         steered: false,
@@ -4887,29 +5040,100 @@ mod tests {
                 )
                 .await
                 .unwrap();
+
+            // Unsettled Pending row survives crash/reopen and blocks duplicate claim.
+            assert_eq!(
+                store
+                    .try_claim_client_delivery(agent.id, client_crashed, msg_crashed)
+                    .await
+                    .unwrap(),
+                None
+            );
+
+            // Released pre-delivery failure frees the id for retry.
+            assert_eq!(
+                store
+                    .try_claim_client_delivery(agent.id, client_released, msg_released)
+                    .await
+                    .unwrap(),
+                None
+            );
+            store
+                .release_client_delivery(agent.id, client_released)
+                .await
+                .unwrap();
+
+            // Transactional multi-agent archive updates all rows atomically.
+            let at = Utc::now();
+            store
+                .set_agents_archived(&[agent.id, recruit.id], Some(at))
+                .await
+                .unwrap();
+            assert!(
+                store
+                    .get_agent(&AgentKey::Id(agent.id))
+                    .await
+                    .unwrap()
+                    .archived_at
+                    .is_some()
+            );
+            assert!(
+                store
+                    .get_agent(&AgentKey::Id(recruit.id))
+                    .await
+                    .unwrap()
+                    .archived_at
+                    .is_some()
+            );
             store.close().await;
         }
 
         let reopened = SqliteStore::open(&db).await.unwrap();
         assert_eq!(
-            reopened.client_delivery(agent.id, client_ok).await.unwrap(),
+            reopened
+                .try_claim_client_delivery(agent.id, client_ok, MessageId::new())
+                .await
+                .unwrap(),
             Some(ClientDeliveryRecord {
                 message_id: msg_ok,
-                unknown: false,
+                status: ClientDeliveryStatus::Done,
                 queued: true,
                 queued_reason: Some(QueuedReason::TurnRunning),
                 steered: false,
             })
         );
         assert_eq!(
-            reopened.client_delivery(agent.id, client_unk).await.unwrap(),
+            reopened
+                .try_claim_client_delivery(agent.id, client_unk, MessageId::new())
+                .await
+                .unwrap(),
             Some(ClientDeliveryRecord {
                 message_id: msg_unk,
-                unknown: true,
+                status: ClientDeliveryStatus::Unknown,
                 queued: false,
                 queued_reason: None,
                 steered: false,
             })
+        );
+        assert_eq!(
+            reopened
+                .try_claim_client_delivery(agent.id, client_crashed, MessageId::new())
+                .await
+                .unwrap(),
+            Some(ClientDeliveryRecord {
+                message_id: msg_crashed,
+                status: ClientDeliveryStatus::Pending,
+                queued: false,
+                queued_reason: None,
+                steered: false,
+            })
+        );
+        assert_eq!(
+            reopened
+                .try_claim_client_delivery(agent.id, client_released, MessageId::new())
+                .await
+                .unwrap(),
+            None
         );
     }
 }

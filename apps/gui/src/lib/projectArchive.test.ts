@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Agent } from "@bindings/Agent";
-import { preArchivedRecruitRoots, runBatchArchive, undoBatchArchive } from "./projectArchive.ts";
+import {
+  preArchivedRecruitRoots,
+  runBatchArchive,
+  selectSafeIdleArchiveTargets,
+  undoBatchArchive,
+} from "./projectArchive.ts";
 
 function makeAgent(id: string, opts: { archived?: boolean; spawnedBy?: string } = {}): Agent {
   return {
@@ -139,4 +144,27 @@ test("preArchivedRecruitRoots handles cycles and active child beneath pre-archiv
   assert.equal(hub.state.get("root"), false);
   assert.equal(hub.state.get("archived-mid"), true);
   assert.equal(hub.state.get("active-leaf"), false);
+});
+
+test("selectSafeIdleArchiveTargets excludes idle leads with busy, pinned, or queued recruits", () => {
+  const all = [
+    makeAgent("idle-lead-with-busy-child"),
+    makeAgent("busy-child", { spawnedBy: "idle-lead-with-busy-child" }),
+    makeAgent("idle-lead-with-deep-pinned"),
+    makeAgent("mid-idle", { spawnedBy: "idle-lead-with-deep-pinned" }),
+    makeAgent("pinned-grand", { spawnedBy: "mid-idle" }),
+    makeAgent("idle-lead-with-archived-busy"),
+    makeAgent("archived-child", { archived: true, spawnedBy: "idle-lead-with-archived-busy" }),
+    makeAgent("truly-idle"),
+  ];
+  const protectedIds = new Set(["busy-child", "pinned-grand", "archived-child"]);
+  const safe = selectSafeIdleArchiveTargets(
+    all,
+    all.filter((a) => !a.archived_at),
+    (a) => protectedIds.has(a.id),
+  );
+  assert.deepEqual(
+    safe.map((a) => a.id),
+    ["idle-lead-with-archived-busy", "truly-idle"],
+  );
 });

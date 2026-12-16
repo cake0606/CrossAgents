@@ -75,6 +75,10 @@ pub struct PersistedNodeSnapshot {
     pub full_version: Option<DateTime<Utc>>,
     #[serde(default)]
     pub upload_revision: Option<(String, u64)>,
+    #[serde(default)]
+    pub accounts_revision: Option<(String, u64)>,
+    #[serde(default)]
+    pub capabilities_revision: Option<(String, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins_updated_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -590,68 +594,71 @@ impl RemoteNodes {
         let snap_to_save = {
             let mut snaps = self.snapshots.write().await;
             let entry = snaps.entry(device_id.to_owned()).or_default();
-            if let Some((ref epoch, revision)) = version {
-                if let Some(name) = only {
-                    if entry
-                        .upload_revision
-                        .as_ref()
-                        .is_some_and(|(e, r)| e == epoch && *r >= revision)
-                        || entry
-                            .plugin_revisions
-                            .get(name)
-                            .is_some_and(|(e, r)| e == epoch && *r >= revision)
-                    {
-                        return Ok(());
-                    }
-                    if entry
-                        .upload_revision
-                        .as_ref()
-                        .is_some_and(|(e, _)| e != epoch)
-                    {
-                        entry.upload_revision = None;
-                        entry.full_version = None;
-                        entry.plugin_versions.clear();
-                        entry.plugin_revisions.clear();
-                        entry.plugins_updated_at = None;
-                        entry.accounts_updated_at = None;
-                    }
-                } else {
-                    if entry
-                        .upload_revision
-                        .as_ref()
-                        .is_some_and(|(e, r)| e == epoch && *r >= revision)
-                    {
-                        return Ok(());
-                    }
-                    if entry
-                        .upload_revision
-                        .as_ref()
-                        .is_none_or(|(e, _)| e != epoch)
-                    {
-                        entry.full_version = None;
-                        entry.plugin_versions.clear();
-                        entry.plugin_revisions.retain(|_, (e, _)| e == epoch);
-                        entry.plugins_updated_at = None;
-                        entry.accounts_updated_at = None;
-                    }
-                    entry.upload_revision = Some((epoch.clone(), revision));
+            if let Some((ref epoch, _)) = version {
+                let epoch_changed = [
+                    entry.upload_revision.as_ref(),
+                    entry.accounts_revision.as_ref(),
+                    entry.capabilities_revision.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .chain(entry.plugin_revisions.values())
+                .any(|(e, _)| e != epoch);
+                if epoch_changed {
+                    entry.upload_revision = None;
+                    entry.accounts_revision = None;
+                    entry.capabilities_revision = None;
+                    entry.full_version = None;
+                    entry.plugin_versions.clear();
+                    entry.plugin_revisions.retain(|_, (e, _)| e == epoch);
+                    entry.plugins_updated_at = None;
+                    entry.accounts_updated_at = None;
                 }
             }
+
+            let allow_caps = match &version {
+                Some((epoch, revision)) => !entry
+                    .capabilities_revision
+                    .as_ref()
+                    .is_some_and(|(e, r)| e == epoch && *r >= *revision),
+                None => entry.plugins_updated_at.is_none_or(|at| at <= now),
+            };
             if let Some(caps) = &upload.capabilities
-                && (version.is_some() || entry.plugins_updated_at.is_none_or(|at| at <= now))
+                && allow_caps
             {
                 entry.capabilities = caps.clone();
+                if let Some((epoch, revision)) = &version {
+                    entry.capabilities_revision = Some((epoch.clone(), *revision));
+                }
             }
-            let allow_plugins = if version.is_some() {
-                true
-            } else {
-                entry.full_version.is_none_or(|at| at <= now)
-                    && only.is_none_or(|name| {
-                        entry
-                            .plugin_versions
-                            .get(name)
-                            .is_none_or(|at| *at <= now)
-                    })
+
+            let allow_plugins = match &version {
+                Some((epoch, revision)) => {
+                    if let Some(name) = only {
+                        !entry
+                            .upload_revision
+                            .as_ref()
+                            .is_some_and(|(e, r)| e == epoch && *r >= *revision)
+                            && !entry
+                                .plugin_revisions
+                                .get(name)
+                                .is_some_and(|(e, r)| e == epoch && *r >= *revision)
+                    } else {
+                        !entry
+                            .upload_revision
+                            .as_ref()
+                            .is_some_and(|(e, r)| e == epoch && *r >= *revision)
+                    }
+                }
+                None => {
+                    entry.full_version.is_none_or(|at| at <= now)
+                        && only.is_none_or(|name| {
+                            entry
+                                .plugin_versions
+                                .get(name)
+                                .is_none_or(|at| *at <= now)
+                        })
+                }
             };
             if let Some(plugins) = &upload.plugins
                 && allow_plugins
@@ -688,13 +695,14 @@ impl RemoteNodes {
                     next.retain(|p| p.name == name);
                     next.extend(entry.plugins.iter().filter(|p| p.name != name).cloned());
                 } else {
-                    entry.full_version = Some(entry.full_version.unwrap_or(now).max(now));
-                    entry.plugin_versions.retain(|_, at| *at > now);
                     if let Some((ref epoch, revision)) = version {
+                        entry.upload_revision = Some((epoch.clone(), revision));
                         entry
                             .plugin_revisions
                             .retain(|_, (e, r)| e == epoch && *r > revision);
                     }
+                    entry.full_version = Some(entry.full_version.unwrap_or(now).max(now));
+                    entry.plugin_versions.retain(|_, at| *at > now);
                     next.retain(|p| {
                         !entry.plugin_versions.contains_key(&p.name)
                             && !entry.plugin_revisions.contains_key(&p.name)
@@ -715,11 +723,22 @@ impl RemoteNodes {
                 entry.plugins_updated_at = Some(entry.plugins_updated_at.unwrap_or(now).max(now));
                 updated_plugins = true;
             }
+
+            let allow_accounts = match &version {
+                Some((epoch, revision)) => !entry
+                    .accounts_revision
+                    .as_ref()
+                    .is_some_and(|(e, r)| e == epoch && *r >= *revision),
+                None => entry.accounts_updated_at.is_none_or(|at| at <= now),
+            };
             if let Some(accounts) = &sanitized_accounts
-                && (version.is_some() || entry.accounts_updated_at.is_none_or(|at| at <= now))
+                && allow_accounts
             {
                 entry.accounts = accounts.clone();
                 entry.accounts_updated_at = Some(entry.accounts_updated_at.unwrap_or(now).max(now));
+                if let Some((epoch, revision)) = &version {
+                    entry.accounts_revision = Some((epoch.clone(), *revision));
+                }
                 updated_accounts = true;
             }
             entry.clone()
@@ -1832,5 +1851,83 @@ mod snapshot_tests {
         let list = nodes.plugin_snapshots("test").await;
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].models, ["newest-model"]);
+    }
+
+    #[tokio::test]
+    async fn full_plugin_rpc_does_not_drop_accounts_from_older_full_snapshot() {
+        let nodes = RemoteNodes::new();
+        let mk = |name: &str, model: &str| NodePluginInfo {
+            name: name.into(),
+            installed: true,
+            version: None,
+            driver: None,
+            models: vec![model.into()],
+            efforts: vec![],
+            efforts_by_model: Default::default(),
+        };
+        let acct = AccountQuota {
+            account: crossagents_core::Account {
+                id: "acc-1".into(),
+                provider: "codex".into(),
+                label: "Work".into(),
+                home: std::path::PathBuf::from("/tmp/codex"),
+                proxy: None,
+                egress: None,
+                codebuddy_site: None,
+                created_at: Utc::now(),
+            },
+            status: crossagents_core::AccountStatus {
+                logged_in: true,
+                auth_mode: Some("chatgpt".into()),
+                email: Some("work@example.com".into()),
+                plan: Some("pro".into()),
+                ..Default::default()
+            },
+            models: vec![],
+            agents: vec![],
+            egress: None,
+            at_risk: None,
+            egress_block: None,
+            node: None,
+            node_name: None,
+            node_online: None,
+            observed_at: None,
+        };
+
+        // Full plugin RPC (plugin=None, no accounts/capabilities) lands first at rev 6.
+        nodes
+            .merge_versioned_snapshot(
+                "test",
+                NodeSnapshotUpload {
+                    plugins: Some(vec![mk("codex", "fresh-rev6")]),
+                    ..Default::default()
+                },
+                None,
+                Some(("e1".into(), 6)),
+            )
+            .await
+            .unwrap();
+
+        // Delayed full snapshot from rev 5 arrives with accounts & capabilities.
+        nodes
+            .apply_snapshot(
+                "test",
+                NodeSnapshotUpload {
+                    capabilities: Some(vec!["attachments".into()]),
+                    plugins: Some(vec![mk("codex", "stale-rev5")]),
+                    accounts: Some(vec![acct]),
+                    ..Default::default()
+                },
+                None,
+                Some(("e1".into(), 5)),
+            )
+            .await
+            .unwrap();
+
+        // Fresh rev 6 plugins stay intact, while rev 5 accounts and capabilities are applied.
+        assert_eq!(nodes.plugin_snapshots("test").await[0].models, ["fresh-rev6"]);
+        let snap = nodes.snapshots.read().await.get("test").unwrap().clone();
+        assert_eq!(snap.accounts.len(), 1);
+        assert_eq!(snap.capabilities, ["attachments"]);
     }
 }

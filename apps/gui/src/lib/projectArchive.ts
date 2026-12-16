@@ -6,6 +6,43 @@ function recruiterOf(agent: Agent): string | null {
 }
 
 /**
+ * Filters idle-archive candidates so that any agent which is itself protected OR has any
+ * unarchived protected recruit (at any depth, cycle-safe) is excluded. Because Hub
+ * `Runtime::archive` stops and withdraws queued messages across the entire recruit subtree,
+ * archiving an idle lead would otherwise interrupt a busy/pinned/open/queued recruit.
+ */
+export function selectSafeIdleArchiveTargets(
+  allAgents: readonly Agent[],
+  candidates: readonly Agent[],
+  isProtected: (agent: Agent) => boolean,
+): Agent[] {
+  const children = new Map<string, Agent[]>();
+  for (const agent of allAgents) {
+    const parent = recruiterOf(agent);
+    if (!parent) continue;
+    const list = children.get(parent);
+    if (list) list.push(agent);
+    else children.set(parent, [agent]);
+  }
+
+  const hasProtectedUnarchivedSubtree = (root: Agent): boolean => {
+    if (isProtected(root)) return true;
+    const seen = new Set<string>([root.id]);
+    const stack = [...(children.get(root.id) ?? [])];
+    while (stack.length > 0) {
+      const child = stack.pop()!;
+      if (seen.has(child.id)) continue;
+      seen.add(child.id);
+      if (!child.archived_at && isProtected(child)) return true;
+      for (const grand of children.get(child.id) ?? []) stack.push(grand);
+    }
+    return false;
+  };
+
+  return candidates.filter((a) => !hasProtectedUnarchivedSubtree(a));
+}
+
+/**
  * Finds all recruits (recursively, cycle-safe) under `rootIds` that were already archived
  * BEFORE a batch archive ran, so Undo does not accidentally unarchive them when Hub cascades
  * restore across a parent's recruit tree.

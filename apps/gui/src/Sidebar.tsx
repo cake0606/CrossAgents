@@ -31,7 +31,7 @@ import { stepLine } from "./lib/workGroups";
 import { WorkDetails } from "./lib/workDetails";
 import { SessionPeek, TaskSegments, type PeekFacts } from "./SessionPeek";
 import { CENTRE_MACHINE, agentMachine, buildMachineGroups, machineFoldKey, partitionHiddenProjects, projectFoldKey, reorderIds, searchMachineGroups, type SidebarMachine, capped, groupClosed, shortSince, summaryText, type SidebarGroup, type SidebarMember } from "./lib/sidebarTree";
-import { runBatchArchive, undoBatchArchive } from "./lib/projectArchive";
+import { runBatchArchive, selectSafeIdleArchiveTargets, undoBatchArchive } from "./lib/projectArchive";
 import { agentMachineKey, cleanAccountLabel, groupAccountsByDevice, isThisMachineNode, normalizeNodeOs, selectNode, sortNodesDeviceFirst, useNodes } from "./nodes";
 import { todoItems, visibleTodos, type TodoItem } from "./lib/todos";
 import { useUnsortedIssues } from "./lessons/unsorted";
@@ -708,16 +708,24 @@ export function Sidebar({ route }: { route: string[] }) {
   };
   const batchArchiveIdle = async (cwd: string, machineKey?: string) => {
     const key = wsKey(cwd);
-    const targets = everyone.filter(
+    const inProject = everyone.filter(
       (a) =>
         !a.archived_at &&
         wsKey(homeOf(a)) === key &&
-        (!machineKey || agentMachine(a) === machineKey) &&
-        !isSession(a) &&
-        !pinned.has(sessionKey(a)) &&
-        a.status !== "running" &&
-        deliveryOf(a.id)?.state !== "turn",
+        (!machineKey || agentMachine(a) === machineKey),
     );
+    const isProtected = (a: Agent) => {
+      const delivery = deliveryOf(a.id);
+      return (
+        isSession(a) ||
+        pinned.has(sessionKey(a)) ||
+        a.status === "running" ||
+        delivery?.state === "turn" ||
+        delivery?.state === "starting" ||
+        (delivery?.queued ?? 0) > 0
+      );
+    };
+    const targets = selectSafeIdleArchiveTargets(everyone, inProject, isProtected);
     if (!targets.length) {
       flashToast("没有可归档的空闲会话");
       return;

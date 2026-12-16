@@ -8,6 +8,8 @@ import {
   forgetOffline,
   busy,
   offlineReady,
+  collectUnsentLocalItems,
+  formatUnsentTextExport,
   hasUnsentLocalData,
   purgeRemoteCaches,
 } from "../src/offline.ts";
@@ -17,6 +19,7 @@ import {
   enqueue,
   change,
   active,
+  OutboxStorageError,
   sendDirect,
   setOutboxTimeouts,
 } from "../src/outbox.ts";
@@ -230,10 +233,10 @@ test("outbox upload timeout resets while progress advances and aborts when stall
   }
 });
 
-test("when IndexedDB is unavailable, enqueue still rejects while sendDirect sends online", async () => {
+test("when IndexedDB is unavailable, enqueue throws OutboxStorageError while sendDirect sends online", async () => {
   forgetOffline("missing-db");
   assert.equal(offlineReady(), false);
-  await assert.rejects(enqueue("a", msg("offline-blocked")));
+  await assert.rejects(enqueue("a", msg("offline-blocked")), OutboxStorageError);
 
   const sent = [];
   await sendDirect(
@@ -248,4 +251,65 @@ test("when IndexedDB is unavailable, enqueue still rejects while sendDirect send
   assert.equal(sent[0].method, "POST");
   assert.equal(sent[0].path, "/v1/agents/a/messages");
   assert.equal(sent[0].body.client_message_id, "online-direct");
+});
+
+test("collectUnsentLocalItems includes refs-only drafts and outbox session_refs in display and export", async () => {
+  await initOffline("refs-only-recovery");
+  try {
+    await write({
+      "draft:a": {
+        text: "",
+        refs: [{ agentId: "ref-1", name: "Arch Session", mode: "summary" }],
+      },
+    });
+    await enqueue("b", {
+      client_message_id: "send-with-refs",
+      text: "",
+      session_refs: [{ agent: "ref-2", mode: "full" }],
+    });
+    await until(() => !busy());
+
+    assert.equal(hasUnsentLocalData(), true);
+    const items = collectUnsentLocalItems();
+    assert.equal(items.drafts.length, 1);
+    assert.equal(items.drafts[0].agentId, "a");
+    assert.deepEqual(items.drafts[0].refs, [{ id: "ref-1", label: "Arch Session", mode: "summary" }]);
+    assert.equal(
+      formatUnsentTextExport(items.drafts[0].text, items.drafts[0].refs),
+      "[引用会话] Arch Session (summary)",
+    );
+
+    assert.equal(items.outbox.length, 1);
+    assert.deepEqual(items.outbox[0].sessionRefs, [{ id: "ref-2", mode: "full" }]);
+    assert.equal(
+      formatUnsentTextExport(items.outbox[0].text, items.outbox[0].sessionRefs),
+      "[引用会话] ref-2 (full)",
+    );
+  } finally {
+    forgetOffline("refs-only-recovery");
+  }
+});
+
+test("outbox clears upload cap once sent reaches total so post-upload ACK gets full ackMs", async () => {
+  await initOffline("ack-after-upload");
+  // Upload finishes at 70ms (just before maxUploadMs=90ms), then Hub ACK arrives 60ms later (at 130ms > 90ms,
+  // still well within ackMs=120ms). If capTimer weren't cleared on sent>=total, this would abort at 90ms.
+  setOutboxTimeouts({ ackMs: 120, maxUploadMs: 90 });
+  try {
+    const file = { name: "near-cap.bin", mime: "application/octet-stream", blob: new Blob(["data"]) };
+    await enqueue("a", { client_message_id: "ack-ok", text: "upload", attachments: [file] });
+    resume(
+      link((_, _path, _body, opts) => new Promise((resolve, reject) => {
+        opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+        setTimeout(() => opts.onProgress?.(200, 400), 35);
+        setTimeout(() => opts.onProgress?.(400, 400), 70);
+        setTimeout(() => resolve({ status: 200, body: "{}" }), 130);
+      })),
+    );
+    await until(() => queue("a").length === 0);
+    resume(null);
+  } finally {
+    setOutboxTimeouts({});
+    forgetOffline("ack-after-upload");
+  }
 });

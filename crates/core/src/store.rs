@@ -126,6 +126,17 @@ pub trait Store: Send + Sync {
         let _ = (id, at);
         Err(CoreError::Unsupported("archiving agents".into()))
     }
+    /// Atomically archives or restores a set of agents together (root + recruits).
+    async fn set_agents_archived(
+        &self,
+        ids: &[AgentId],
+        at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<(), CoreError> {
+        for &id in ids {
+            self.set_agent_archived(id, at).await?;
+        }
+        Ok(())
+    }
     /// Replaces the agent's profile.
     async fn update_agent_profile(
         &self,
@@ -746,19 +757,21 @@ pub trait Store: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Looks up a previously settled send for `(agent, client_message_id)` so retries across
-    /// agent stops and hub restarts do not deliver a duplicate turn.
-    async fn client_delivery(
+    /// Atomically claims `(agent, client_message_id)` as `Pending` before irreversible delivery.
+    /// Returns `Ok(None)` when this caller won the claim, or `Ok(Some(existing))` if an earlier
+    /// attempt already claimed or settled this id (including a `Pending` row left by a crashed hub).
+    async fn try_claim_client_delivery(
         &self,
         agent: AgentId,
         client_message_id: MessageId,
+        message_id: MessageId,
     ) -> Result<Option<ClientDeliveryRecord>, CoreError> {
-        let _ = (agent, client_message_id);
+        let _ = (agent, client_message_id, message_id);
         Ok(None)
     }
 
-    /// Persists the outcome of a settled `(agent, client_message_id)` send.
-    async fn record_client_delivery(
+    /// Updates a claimed `(agent, client_message_id)` row to `Done` or `Unknown`.
+    async fn settle_client_delivery(
         &self,
         agent: AgentId,
         client_message_id: MessageId,
@@ -767,14 +780,34 @@ pub trait Store: Send + Sync {
         let _ = (agent, client_message_id, record);
         Ok(())
     }
+
+    /// Releases a `Pending` claim when delivery failed strictly before reaching the agent.
+    async fn release_client_delivery(
+        &self,
+        agent: AgentId,
+        client_message_id: MessageId,
+    ) -> Result<(), CoreError> {
+        let _ = (agent, client_message_id);
+        Ok(())
+    }
 }
 
-/// Persisted idempotency record for a settled `client_message_id`.
+/// Lifecycle state of a persisted `client_message_id` idempotency row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientDeliveryStatus {
+    /// Claimed before delivery; if observed on a fresh process, the prior delivery outcome is unknown.
+    Pending,
+    /// Delivery completed and its `Delivery` answer can be replayed safely.
+    Done,
+    /// Delivery timed out ambiguously; repeats must report `OutcomeUnknown` without resending.
+    Unknown,
+}
+
+/// Persisted idempotency record for a claimed or settled `client_message_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientDeliveryRecord {
     pub message_id: MessageId,
-    /// The write timed out and may have reached the agent; repeats must not send again.
-    pub unknown: bool,
+    pub status: ClientDeliveryStatus,
     pub queued: bool,
     pub queued_reason: Option<QueuedReason>,
     pub steered: bool,

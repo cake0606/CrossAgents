@@ -1,7 +1,14 @@
 import { clearMedia } from "./media";
 import { retryDelay, wakeAction } from "./lifecycle";
-import { hasUnsentLocalData, initOffline, keys, read, write } from "./offline";
-import { queue, resume } from "./outbox";
+import {
+  collectUnsentLocalItems,
+  formatUnsentTextExport,
+  hasUnsentLocalData,
+  initOffline,
+  read,
+  write,
+} from "./offline";
+import { resume } from "./outbox";
 import { TranscriptSync } from "../../shared/transcriptSync";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bell, Gauge, MessageSquare } from "lucide-react";
@@ -982,18 +989,7 @@ function RevokedRecoveryScreen({
   onClearAndRepair: () => void;
 }) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const outboxItems = queue();
-  const drafts = keys("draft:")
-    .map((k) => ({ key: k, agentId: k.slice("draft:".length), value: read<{ text?: string }>(k) }))
-    .filter((d) => Boolean(d.value?.text?.trim()));
-  const stagedFiles = keys("files:").flatMap((k) => {
-    const list = read<Array<{ id?: string; upload: LocalUpload }>>(k) ?? [];
-    return list.map((item, idx) => ({
-      key: `${k}:${item.id ?? idx}`,
-      agentId: k.slice("files:".length),
-      upload: item.upload,
-    }));
-  });
+  const { outbox: outboxItems, drafts, files: stagedFiles } = collectUnsentLocalItems();
   const hasAny = outboxItems.length > 0 || drafts.length > 0 || stagedFiles.length > 0;
 
   async function copy(key: string, text: string) {
@@ -1019,26 +1015,26 @@ function RevokedRecoveryScreen({
         </section>
 
         {outboxItems.map((item) => {
-          const id = `send:${item.body.client_message_id}`;
+          const exportText = formatUnsentTextExport(item.text, item.sessionRefs);
           return (
-            <section key={id} className="card" style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "8px" }}>
+            <section key={item.key} className="card" style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "8px" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
                 <strong style={{ fontSize: "13px" }}>待发消息（会话 {item.agent.slice(0, 8)}）</strong>
-                {item.body.text && (
-                  <button type="button" className="chip" onClick={() => void copy(id, item.body.text)}>
-                    {copiedKey === id ? "已复制" : "复制文本"}
+                {exportText && (
+                  <button type="button" className="chip" onClick={() => void copy(item.key, exportText)}>
+                    {copiedKey === item.key ? "已复制" : "复制内容"}
                   </button>
                 )}
               </div>
-              {item.body.text && (
+              {exportText && (
                 <pre style={{ margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "13px" }}>
-                  {item.body.text}
+                  {exportText}
                 </pre>
               )}
-              {item.body.attachments && item.body.attachments.length > 0 && (
+              {item.attachments.length > 0 && (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-                  {item.body.attachments.map((att, i) => (
-                    <button key={`${id}:att:${i}`} type="button" className="chip" onClick={() => downloadBlob(att)}>
+                  {item.attachments.map((att, i) => (
+                    <button key={`${item.key}:att:${i}`} type="button" className="chip" onClick={() => downloadBlob(att)}>
                       下载附件：{att.name}
                     </button>
                   ))}
@@ -1048,19 +1044,26 @@ function RevokedRecoveryScreen({
           );
         })}
 
-        {drafts.map((d) => (
-          <section key={d.key} className="card" style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "8px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
-              <strong style={{ fontSize: "13px" }}>未发草稿（会话 {d.agentId.slice(0, 8)}）</strong>
-              <button type="button" className="chip" onClick={() => void copy(d.key, d.value?.text ?? "")}>
-                {copiedKey === d.key ? "已复制" : "复制文本"}
-              </button>
-            </div>
-            <pre style={{ margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "13px" }}>
-              {d.value?.text}
-            </pre>
-          </section>
-        ))}
+        {drafts.map((d) => {
+          const exportText = formatUnsentTextExport(d.text, d.refs);
+          return (
+            <section key={d.key} className="card" style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "8px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                <strong style={{ fontSize: "13px" }}>未发草稿（会话 {d.agentId.slice(0, 8)}）</strong>
+                {exportText && (
+                  <button type="button" className="chip" onClick={() => void copy(d.key, exportText)}>
+                    {copiedKey === d.key ? "已复制" : "复制内容"}
+                  </button>
+                )}
+              </div>
+              {exportText && (
+                <pre style={{ margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "13px" }}>
+                  {exportText}
+                </pre>
+              )}
+            </section>
+          );
+        })}
 
         {stagedFiles.length > 0 && (
           <section className="card" style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "8px" }}>

@@ -1235,18 +1235,24 @@ async fn execute_op_with_runtime(rt: &Arc<NodeRuntime>, op: NodeRpcOp) -> NodeRp
         }
 
         // --- Plugins ---
-        NodeRpcOp::PluginRefresh { plugin } => {
+        NodeRpcOp::PluginRefresh { plugin, versioned } => {
             let revision = rt
                 .revision
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 + 1;
             let snapshots =
                 collect_plugin_snapshots(&rt.plugins, Some(&rt.accounts), plugin.as_deref()).await;
-            to_reply(Ok(NodePluginRefreshReply::Versioned {
-                plugins: snapshots_to_node_plugins(&snapshots),
-                epoch: rt.epoch.clone(),
-                revision,
-            }))
+            let plugins = snapshots_to_node_plugins(&snapshots);
+            if versioned {
+                to_reply(Ok(NodePluginRefreshReply::Versioned {
+                    plugins,
+                    epoch: rt.epoch.clone(),
+                    revision,
+                }))
+            } else {
+                // Older hubs do not send `versioned: true` and expect a plain `Vec<NodePluginInfo>`.
+                to_reply(Ok(NodePluginRefreshReply::Legacy(plugins)))
+            }
         }
         NodeRpcOp::PluginInstall { plugin, upgrade } => {
             to_reply(run_node_plugin_install(rt, &plugin, upgrade).await)

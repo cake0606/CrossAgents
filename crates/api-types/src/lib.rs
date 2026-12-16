@@ -4465,6 +4465,11 @@ pub enum NodeRpcOp {
     PluginRefresh {
         #[serde(default)]
         plugin: Option<String>,
+        /// Request-level negotiation: older hubs omit this field (`false`), so newer nodes
+        /// reply with a legacy JSON array `Vec<NodePluginInfo>`. Newer hubs set `true` to
+        /// receive `{ plugins, epoch, revision }` for causal ordering against full snapshots.
+        #[serde(default)]
+        versioned: bool,
     },
     PluginInstall {
         plugin: String,
@@ -4855,5 +4860,38 @@ mod tests {
                 .files
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn plugin_refresh_version_negotiation_is_bidirectional() {
+        // Old hub omits `versioned` -> defaults to false so new node replies legacy array.
+        let legacy_op: NodeRpcOp =
+            serde_json::from_str(r#"{"kind":"plugin_refresh","plugin":"codex"}"#).unwrap();
+        assert!(matches!(
+            legacy_op,
+            NodeRpcOp::PluginRefresh {
+                plugin: Some(ref p),
+                versioned: false
+            } if p == "codex"
+        ));
+
+        let legacy_json = serde_json::to_string(&NodePluginRefreshReply::Legacy(vec![])).unwrap();
+        assert_eq!(legacy_json, "[]");
+        assert!(matches!(
+            serde_json::from_str::<NodePluginRefreshReply>(&legacy_json).unwrap(),
+            NodePluginRefreshReply::Legacy(v) if v.is_empty()
+        ));
+
+        let versioned_json = serde_json::to_string(&NodePluginRefreshReply::Versioned {
+            plugins: vec![],
+            epoch: "e1".into(),
+            revision: 7,
+        })
+        .unwrap();
+        assert!(versioned_json.starts_with('{'));
+        assert!(matches!(
+            serde_json::from_str::<NodePluginRefreshReply>(&versioned_json).unwrap(),
+            NodePluginRefreshReply::Versioned { ref epoch, revision: 7, .. } if epoch == "e1"
+        ));
     }
 }

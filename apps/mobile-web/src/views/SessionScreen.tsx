@@ -1,6 +1,6 @@
 import { useGestures } from "../gestures";
 import { offlineReady, read, write, subscribe, version } from "../offline";
-import { cancelUpload, active, enqueue, change, queue, progress, sendDirect } from "../outbox";
+import { cancelUpload, active, enqueue, change, queue, progress, sendDirect, OutboxStorageError } from "../outbox";
 import { sessionCatalog } from "../../../shared/modelCatalog";
 import { useSyncExternalStore, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -196,6 +196,12 @@ export function SessionScreen({
   }
 
   const sessionRefs = useSessionRefs((why) => showError(why, "other"), saved?.refs);
+  // Preserves the same `client_message_id` across repeated Send clicks when direct online
+  // sending fails transiently (e.g. IndexedDB unavailable/unwritable), resetting once edited.
+  const pendingClientIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    pendingClientIdRef.current = null;
+  }, [agentId, draft, photos, sessionRefs.held]);
   useEffect(() => {
     const value = draft || sessionRefs.held.length ? {text: draft, refs: sessionRefs.held} : undefined;
     void write({["draft:" + agentId]: value}).then(ok => {
@@ -486,21 +492,34 @@ export function SessionScreen({
       const busy = !!transport && transcript?.delivery?.state === "turn";
       const steer = busy && transcript?.capabilities?.steer && mode === "auto";
       const images = photos.every(p => p.upload.mime.startsWith("image/"));
+      const clientMessageId =
+        pendingClientIdRef.current ?? (pendingClientIdRef.current = crypto.randomUUID());
       const payload = {
         text: text || (photos.length ? images ? "请查看这张图片。" : "请查看我发送的附件。" : ""),
         ...(steer ? { steer: true } : {}),
         ...(busy && mode === "now" ? { now: true } : {}),
         ...(photos.length ? { attachments: photos.map(p => p.upload) } : {}),
         ...(refInputs.length ? { session_refs: refInputs } : {}),
-        client_message_id: crypto.randomUUID(),
+        client_message_id: clientMessageId,
       };
       if (offlineReady()) {
-        await enqueue(agentId, payload);
+        try {
+          await enqueue(agentId, payload);
+        } catch (err) {
+          if (err instanceof OutboxStorageError && transport && !transport.isClosed()) {
+            // IndexedDB is open but unwritable (e.g. quota exhausted); enqueue definitely did
+            // not commit, so fall back to direct online delivery with the SAME client_message_id.
+            await sendDirect(transport, agentId, payload);
+          } else {
+            throw err;
+          }
+        }
       } else if (transport && !transport.isClosed()) {
         await sendDirect(transport, agentId, payload);
       } else {
         throw new Error("浏览器离线存储不可用，且当前未连接中心，无法暂存待发消息");
       }
+      pendingClientIdRef.current = null;
       setMode("auto");
       setDraft("");
       setPhotos([]);
