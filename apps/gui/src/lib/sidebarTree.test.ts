@@ -170,7 +170,7 @@ test("todos survive hidden/archived/search-filtered members, and only server ans
   );
 });
 
-import { CENTRE_MACHINE, buildMachineGroups, machineFoldKey, machineGroups, searchMachineGroups } from "./sidebarTree.ts";
+import { CENTRE_MACHINE, buildMachineGroups, machineFoldKey, machineGroups, partitionHiddenProjects, projectFoldKey, searchMachineGroups } from "./sidebarTree.ts";
 
 test("workspace groups sit under the centre machine, which exists even with none", () => {
   assert.deepEqual(machineGroups([]), [{ key: CENTRE_MACHINE, groups: [] }]);
@@ -200,4 +200,27 @@ test("buildMachineGroups partitions projects and standalone chats per machine", 
   const filtered = searchMachineGroups(machines, "Xcode");
   assert.deepEqual(filtered.map((m) => m.key), ["mac-1"]);
   assert.deepEqual(filtered[0].groups.map((g) => g.key), ["__chats"]);
+});
+
+test("partitionHiddenProjects hides matching projects per machine, preserves __chats, and reveals during search", () => {
+  const winAgent = agent("win1", { home: "C:/Dev/Done", cwd: "C:/Dev/Done", node: null });
+  const winLive = agent("win2", { home: "C:/Dev/Active", cwd: "C:/Dev/Active", node: null });
+  const macAgent = agent("mac1", { home: "/Users/link/Dev/Done", cwd: "/Users/link/Dev/Done", node: "mac-1" });
+  const macChat = agent("macChat", { home: "/Users/link/.crossagents/chats/macChat", cwd: "/Users/link/.crossagents/chats/macChat", node: "mac-1" });
+  const machines = buildMachineGroups([winAgent, winLive, macAgent, macChat], [], ["mac-1"], new Set());
+
+  const hiddenSet = new Set([
+    projectFoldKey(CENTRE_MACHINE, "c:/dev/done"),
+    projectFoldKey("mac-1", "/users/link/dev/done"),
+    projectFoldKey("mac-1", "__chats"),
+  ]);
+
+  const split = partitionHiddenProjects(machines, hiddenSet, false);
+  assert.deepEqual(split.visible[0].groups.map((g) => g.key), ["c:/dev/active"]);
+  assert.deepEqual(split.visible[1].groups.map((g) => g.key), ["__chats"]);
+  assert.deepEqual(split.hidden.map((h) => h.foldKey), ["c:/dev/done", "mac-1:/users/link/dev/done"]);
+
+  const whileSearching = partitionHiddenProjects(machines, hiddenSet, true);
+  assert.deepEqual(whileSearching.hidden, []);
+  assert.deepEqual(whileSearching.visible[0].groups.map((g) => g.key), ["c:/dev/active", "c:/dev/done"]);
 });

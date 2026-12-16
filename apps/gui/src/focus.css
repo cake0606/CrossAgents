@@ -1,0 +1,480 @@
+/* Tmux-inspired Focus Mode status bar, popovers, toast, and split-pane active focus highlight. */
+
+.focus-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 10px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+  position: relative;
+  z-index: 20;
+}
+
+.focus-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent-text, var(--accent));
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.focus-badge:hover,
+.focus-badge.on {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.focus-tabs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 2px 0;
+}
+.focus-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.focus-empty-hint {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  padding: 0 6px;
+}
+
+.focus-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  max-width: 196px;
+  min-width: 0;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.focus-tab:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.focus-tab.visible {
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  border-color: var(--border);
+  color: var(--text);
+}
+.focus-tab.active {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--accent) 62%, var(--border));
+  color: var(--text);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.focus-tab.dragging {
+  opacity: 0.45;
+}
+.focus-tab.drop-before {
+  box-shadow: inset 2px 0 0 0 var(--accent);
+}
+.focus-tab.drop-after {
+  box-shadow: inset -2px 0 0 0 var(--accent);
+}
+
+.focus-slot {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  min-width: 10px;
+  text-align: center;
+}
+.focus-tab.active .focus-slot {
+  color: var(--accent-text, var(--accent));
+}
+
+.focus-pane-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text-2);
+}
+.focus-pane-tag.on {
+  background: var(--accent);
+  color: #fff;
+}
+
+.focus-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 118px;
+}
+
+.focus-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.focus-dot.live {
+  background: var(--ok, #22c55e);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok, #22c55e) 24%, transparent);
+}
+.focus-dot.warn {
+  background: var(--warn, #f59e0b);
+}
+.focus-dot.danger {
+  background: var(--danger, #ef4444);
+}
+.focus-dot.fresh {
+  background: var(--accent);
+}
+
+.focus-tab-x {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  margin-left: 1px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.focus-tab:hover .focus-tab-x,
+.focus-tab:focus-within .focus-tab-x {
+  display: inline-flex;
+}
+.focus-tab-x:hover {
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+  color: var(--text);
+}
+
+.focus-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.focus-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.focus-icon-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.focus-icon-btn.on {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent-text, var(--accent));
+}
+
+.focus-urgent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--warn, #f59e0b) 48%, transparent);
+  background: color-mix(in srgb, var(--warn, #f59e0b) 14%, transparent);
+  color: var(--warn-text, var(--warn, #d97706));
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.focus-urgent-pill:hover,
+.focus-urgent-pill.on {
+  background: color-mix(in srgb, var(--warn, #f59e0b) 24%, transparent);
+}
+
+.focus-exit-btn {
+  height: 22px;
+  padding: 0 8px;
+  margin-left: 2px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.focus-exit-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* Popovers anchored beneath FocusBar */
+.focus-pop-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+}
+.focus-popover {
+  position: fixed;
+  top: 72px;
+  right: 16px;
+  z-index: 100;
+  width: 320px;
+  max-width: calc(100vw - 32px);
+  max-height: min(440px, calc(100vh - 110px));
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--surface);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+  overflow: hidden;
+}
+.focus-help-pop {
+  width: 380px;
+}
+.focus-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+
+.focus-picker-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+}
+.focus-picker-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+}
+.focus-picker-list {
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.focus-picker-empty {
+  padding: 16px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+.focus-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.focus-picker-row:hover {
+  background: var(--hover);
+}
+.focus-picker-row.picked {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.focus-picker-check {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong, var(--border));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #fff;
+}
+.focus-picker-check.on {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+.focus-picker-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.focus-picker-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.focus-picker-meta {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.focus-urgent-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 7px;
+}
+.focus-urgent-row:hover {
+  background: var(--hover);
+}
+.focus-urgent-jump {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.focus-urgent-add {
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11px;
+  padding: 3px 7px;
+  cursor: pointer;
+}
+.focus-urgent-add:hover {
+  border-color: var(--accent);
+  color: var(--accent-text, var(--accent));
+}
+
+.focus-keys-list {
+  margin: 0;
+  padding: 8px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+}
+.focus-key-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 12px;
+}
+.focus-key-row dt {
+  min-width: 112px;
+  flex-shrink: 0;
+}
+.focus-key-row dt kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  background: var(--sidebar);
+  color: var(--text);
+}
+.focus-key-row dd {
+  margin: 0;
+  color: var(--text-2);
+  line-height: 1.4;
+}
+
+/* Transient tmux-style status toast */
+.focus-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 140;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+  cursor: pointer;
+}
+
+/* Clear active-pane indicator in split view (Alt+H / Alt+L) */
+.split-focus-primary > .split-primary::before,
+.split-focus-beside > .split-beside::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--accent);
+  z-index: 5;
+  pointer-events: none;
+}
+.split-focus-primary > .split-beside .topbar,
+.split-focus-beside > .split-primary .topbar {
+  opacity: 0.72;
+  transition: opacity 0.12s ease;
+}
+.split-focus-primary > .split-primary .topbar,
+.split-focus-beside > .split-beside .topbar {
+  opacity: 1;
+}

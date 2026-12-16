@@ -202,6 +202,7 @@ export function openBeside(name: string) {
   set({ ...state, beside: name });
 }
 
+export const setBeside = (beside: string | null) => set({ ...state, beside });
 export const closeBeside = () => set({ ...state, beside: null });
 export const setRatio = (ratio: number) => set({ ...state, ratio: clamp(ratio) });
 
@@ -330,6 +331,7 @@ const subscribe = (l: () => void) => {
 
 export const usePanes = () => useSyncExternalStore(subscribe, () => view.state);
 export const useLayout = () => useSyncExternalStore(subscribe, () => view);
+export const layoutNow = () => view;
 
 /** Of the open conversations, the one the tool panes follow. */
 export function focusedOf(primary: string, beside: string | null, focus: string | null): string {

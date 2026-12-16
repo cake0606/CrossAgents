@@ -209,3 +209,43 @@ export function searchMachineGroups(machines: readonly SidebarMachine[], query: 
     .map((m) => ({ ...m, groups: searchGroups(m.groups, query) }))
     .filter((m) => m.groups.length > 0);
 }
+
+/** Stable fold/hide key for a project group on a given machine. */
+export function projectFoldKey(machineKey: string, groupKey: string): string {
+  return machineKey === CENTRE_MACHINE ? groupKey : `${machineKey}:${groupKey}`;
+}
+
+export type HiddenProjectItem = {
+  machineKey: string;
+  foldKey: string;
+  group: SidebarGroup;
+};
+
+/**
+ * Separates user-hidden project groups out of the active machine tree.
+ * Standalone chats (`__chats`) are never hidden, and active searches temporarily reveal hidden
+ * projects so no session becomes unsearchable.
+ */
+export function partitionHiddenProjects(
+  machines: readonly SidebarMachine[],
+  hiddenKeys: ReadonlySet<string>,
+  searching: boolean,
+): { visible: SidebarMachine[]; hidden: HiddenProjectItem[] } {
+  if (searching || hiddenKeys.size === 0) {
+    return { visible: [...machines], hidden: [] };
+  }
+  const hidden: HiddenProjectItem[] = [];
+  const visible = machines.map((m) => ({
+    ...m,
+    groups: m.groups.filter((g) => {
+      if (g.key === "__chats") return true;
+      const foldKey = projectFoldKey(m.key, g.key);
+      if (hiddenKeys.has(foldKey)) {
+        hidden.push({ machineKey: m.key, foldKey, group: g });
+        return false;
+      }
+      return true;
+    }),
+  }));
+  return { visible, hidden };
+}

@@ -8,7 +8,7 @@ import type { RunDetail } from "@bindings/RunDetail";
 import type { SessionSearchHit } from "@bindings/SessionSearchHit";
 import type { Work } from "@bindings/Work";
 import type { WorkDetail } from "@bindings/WorkDetail";
-import { Ellipsis } from "lucide-react";
+import { Archive, Crosshair, Ellipsis, Eye, EyeOff } from "lucide-react";
 import { deliveryOf, lastError, markAllSeen, useActivity, useDelivery, useUnread } from "./activity";
 import { agentHasRunningJobs, useAgentRunningJobs, useRunningJobs } from "./jobs";
 import { api, errorText } from "./api";
@@ -30,7 +30,7 @@ import { sessionWork } from "./lib/projectView";
 import { stepLine } from "./lib/workGroups";
 import { WorkDetails } from "./lib/workDetails";
 import { SessionPeek, TaskSegments, type PeekFacts } from "./SessionPeek";
-import { CENTRE_MACHINE, buildMachineGroups, machineFoldKey, reorderIds, searchMachineGroups, type SidebarMachine, capped, groupClosed, shortSince, summaryText, type SidebarGroup, type SidebarMember } from "./lib/sidebarTree";
+import { CENTRE_MACHINE, agentMachine, buildMachineGroups, machineFoldKey, partitionHiddenProjects, projectFoldKey, reorderIds, searchMachineGroups, type SidebarMachine, capped, groupClosed, shortSince, summaryText, type SidebarGroup, type SidebarMember } from "./lib/sidebarTree";
 import { agentMachineKey, cleanAccountLabel, groupAccountsByDevice, isThisMachineNode, normalizeNodeOs, selectNode, sortNodesDeviceFirst, useNodes } from "./nodes";
 import { todoItems, visibleTodos, type TodoItem } from "./lib/todos";
 import { useUnsortedIssues } from "./lessons/unsorted";
@@ -46,8 +46,9 @@ import { markWords } from "./lib/connection";
 import { useConnectionState } from "./lib/useConnection";
 import { OsIcon } from "./osIcon";
 import "./sidebar.css";
-import { CHATS, selectWorkspace, useWorkspaces, wsHref, wsKey } from "./workspace";
+import { CHATS, homeOf, selectWorkspace, useWorkspaces, wsHref, wsKey } from "./workspace";
 import { encodeSessionDrag } from "./sessionRef";
+import { addManyToFocus, toggleFocusMode, toggleInFocus, useFocus } from "./focus";
 
 const Confirmed = createContext(true);
 const Needs = createContext<readonly TodoItem[]>([]);
@@ -107,30 +108,39 @@ const CRAWL_DELAY = 200;
 const CRAWL_PX_PER_MS = 0.04;
 /** Clipped by less than this, moving reads as jitter, not as showing more. */
 const CRAWL_MIN_PX = 8;
-/** Minimalist 44px collapsed icon rail: expand, new, search, live/waiting session avatars, tools popover, settings. */
+/** Minimalist 44px collapsed icon rail: expand, new, search, focus, live/waiting session avatars, tools popover, settings. */
 export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: () => void }) {
   const agents = useHubData(() => api.listAgents().then((r) => r.agents), [], (e) => e.type.startsWith("agent."));
   const questions = useQuestions();
   const unread = useUnread();
   const runningJobs = useRunningJobs();
+  const focus = useFocus();
   const [toolsOpen, setToolsOpen] = useState(false);
   const inToolRoute = ["usage", "expertise", "git", "lessons", "extensions", "ext"].includes(route[0] ?? "");
   const waitingIds = new Set((questions.data?.items ?? []).filter((q) => q.status === "open").map((q) => q.from));
 
-  const liveAgents = (agents.data ?? [])
-    .filter((a) => !a.archived_at)
+  const activePool = (agents.data ?? []).filter((a) => !a.archived_at);
+  const focusRank = new Map(focus.ids.map((id, i) => [id, i]));
+  const liveAgents = activePool
     .map((a) => {
       const state = deliveryOf(a.id)?.state;
       const running = (state ? state !== "idle" : a.status === "running") || runningJobs.some((j) => j.agent_id === a.id);
       const waiting = waitingIds.has(a.id);
       const err = a.status === "error" || unread[a.id]?.kind === "error";
       const done = unread[a.id]?.kind === "done";
+      const focusIdx = focusRank.get(a.id);
       const priority = err ? 4 : waiting ? 3 : running ? 2 : done ? 1 : 0;
-      return { agent: a, running, waiting, err, done, priority };
+      return { agent: a, running, waiting, err, done, priority, focusIdx };
     })
-    .filter((x) => x.priority > 0)
-    .sort((a, b) => b.priority - a.priority)
-    .slice(0, 6);
+    .filter((x) => x.focusIdx !== undefined || x.priority > 0)
+    .sort((a, b) => {
+      const af = a.focusIdx !== undefined;
+      const bf = b.focusIdx !== undefined;
+      if (af !== bf) return af ? -1 : 1;
+      if (af && bf) return a.focusIdx! - b.focusIdx!;
+      return b.priority - a.priority;
+    })
+    .slice(0, 8);
 
   return (
     <nav className="sidebar-rail" aria-label="极简导航栏">
@@ -152,16 +162,28 @@ export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: ()
       >
         <Icon name="search" size={15} />
       </button>
+      <button
+        type="button"
+        className={`rail-btn ${focus.active ? "active focus-on" : ""}`}
+        title={focus.active ? "退出聚焦模式 (Alt+F)" : "进入聚焦模式 (Alt+F)"}
+        aria-label="切换聚焦模式"
+        aria-pressed={focus.active}
+        onClick={() => toggleFocusMode()}
+      >
+        <Crosshair size={15} />
+      </button>
       {liveAgents.length > 0 && <div className="rail-sep" />}
       <div className="rail-live">
-        {liveAgents.map(({ agent, running, waiting, err }) => {
+        {liveAgents.map(({ agent, running, waiting, err, focusIdx }) => {
           const active = route[0] === "s" && isAgent(agent, route[1]);
           const dotClass = err ? "danger" : waiting ? "warn" : running ? "live" : "";
-          const hint = `${sessionHeading(agent)} · ${err ? "出错" : waiting ? "等你处理" : running ? "运行中" : "有新回复"}`;
+          const slotLabel = focusIdx !== undefined && focusIdx < 9 ? `[Alt+${focusIdx + 1}] ` : "";
+          const hint = `${slotLabel}${sessionHeading(agent)} · ${err ? "出错" : waiting ? "等你处理" : running ? "运行中" : focusIdx !== undefined ? "聚焦任务" : "有新回复"}`;
           return (
-            <a key={agent.id} className={`rail-btn ${active ? "active" : ""}`} href={sessionHref(agent)} title={hint} aria-label={hint}>
+            <a key={agent.id} className={`rail-btn ${active ? "active" : ""} ${focusIdx !== undefined ? "rail-focused" : ""}`} href={sessionHref(agent)} title={hint} aria-label={hint}>
               <Avatar agent={agent} size={22} />
-              <span className={`rail-dot ${dotClass}`} aria-hidden="true" />
+              {dotClass && <span className={`rail-dot ${dotClass}`} aria-hidden="true" />}
+              {focusIdx !== undefined && focusIdx < 9 && <span className="rail-slot" aria-hidden="true">{focusIdx + 1}</span>}
             </a>
           );
         })}
@@ -605,27 +627,33 @@ export function Sidebar({ route }: { route: string[] }) {
   const sessionOrder = useSessionOrder();
   const [ctxMenu, setCtxMenu] = useState<{ agent: Agent; x: number; y: number } | null>(null);
   const [workMenu, setWorkMenu] = useState<{ work: Work; x: number; y: number } | null>(null);
+  const [projectMenu, setProjectMenu] = useState<{ group: SidebarGroup; machineKey: string; foldKey: string; x: number; y: number } | null>(null);
   const [workPending, setWorkPending] = useState<ReadonlySet<string>>(new Set());
   const [renameTarget, setRenameTarget] = useState<{ agent: Agent; value: string } | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ message: string; undo?: () => void } | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const flashToast = (msg: string) => {
+  const flashToast = (msg: string, undo?: () => void) => {
     clearTimeout(toastTimer.current);
-    setToast(msg);
-    toastTimer.current = setTimeout(() => setToast(null), 3200);
+    setToast({ message: msg, undo });
+    toastTimer.current = setTimeout(() => setToast(null), undo ? UNDO_WINDOW : 3200);
   };
   useEffect(() => () => clearTimeout(toastTimer.current), []);
   useEffect(() => {
-    if (!workMenu) return;
+    if (!workMenu && !projectMenu && !ctxMenu) return;
     const escape = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
         setWorkMenu(null);
+        setProjectMenu(null);
+        setCtxMenu(null);
       }
     };
     window.addEventListener("keydown", escape, true);
     return () => window.removeEventListener("keydown", escape, true);
-  }, [workMenu]);
+  }, [workMenu, projectMenu, ctxMenu]);
+  const focus = useFocus();
+  const focusIdSet = useMemo(() => new Set(focus.ids), [focus.ids]);
+  const hiddenProjectKeys = useHiddenProjects();
   const setWorkArchived = async (group: Work, archived: boolean) => {
     setWorkMenu(null);
     setWorkPending((pending) => new Set(pending).add(group.id));
@@ -677,12 +705,13 @@ export function Sidebar({ route }: { route: string[] }) {
       flashToast(errorText(err));
     }
   };
-  const batchArchiveIdle = async (cwd: string) => {
+  const batchArchiveIdle = async (cwd: string, machineKey?: string) => {
     const key = wsKey(cwd);
     const targets = everyone.filter(
       (a) =>
         !a.archived_at &&
-        wsKey(a.cwd) === key &&
+        wsKey(homeOf(a)) === key &&
+        (!machineKey || agentMachine(a) === machineKey) &&
         !isSession(a) &&
         !pinned.has(sessionKey(a)) &&
         a.status !== "running" &&
@@ -693,7 +722,84 @@ export function Sidebar({ route }: { route: string[] }) {
       return;
     }
     await Promise.allSettled(targets.map((a) => api.archiveAgent(a.id, true)));
-    flashToast(`已归档 ${targets.length} 个空闲会话`);
+    flashToast(`已归档 ${targets.length} 个空闲会话`, () => {
+      setToast(null);
+      void Promise.allSettled(targets.map((a) => api.archiveAgent(a.id, false)));
+    });
+  };
+  const hideProject = (foldKey: string, name: string) => {
+    setProjectMenu(null);
+    hiddenProjects.add(foldKey);
+    flashToast(`已隐藏项目「${name}」（可在底部已隐藏项目恢复）`, () => {
+      setToast(null);
+      hiddenProjects.remove(foldKey);
+    });
+  };
+  const archiveWholeProject = async (group: SidebarGroup, machineKey: string, foldKey: string) => {
+    setProjectMenu(null);
+    const isCentre = machineKey === CENTRE_MACHINE;
+    const targetAgents = everyone.filter(
+      (a) => !a.archived_at && agentMachine(a) === machineKey && wsKey(homeOf(a)) === group.key,
+    );
+    const targetWorks =
+      isCentre && workArchive.show && !workArchive.disabled
+        ? workList.filter((w) => workProject(w) === group.key)
+        : [];
+    await Promise.allSettled([
+      ...targetAgents.map((a) => api.archiveAgent(a.id, true)),
+      ...targetWorks.map((w) => api.archiveWork(w.id, true)),
+    ]);
+    if (targetWorks.length > 0) works.reload();
+    hiddenProjects.add(foldKey);
+    const parts = [
+      targetAgents.length ? `${targetAgents.length} 个会话` : "",
+      targetWorks.length ? `${targetWorks.length} 个工作组` : "",
+    ].filter(Boolean);
+    const detail = parts.length ? `（${parts.join("，")}）` : "";
+    flashToast(`已归档并隐藏项目「${group.name}」${detail}`, () => {
+      setToast(null);
+      hiddenProjects.remove(foldKey);
+      void Promise.allSettled([
+        ...targetAgents.map((a) => api.archiveAgent(a.id, false)),
+        ...targetWorks.map((w) => api.archiveWork(w.id, false)),
+      ]).then(() => {
+        if (targetWorks.length > 0) works.reload();
+      });
+    });
+  };
+  const restoreHiddenProject = async (foldKey: string, machineKey: string, groupKey: string, name: string, withArchivedSessions: boolean) => {
+    hiddenProjects.remove(foldKey);
+    if (!withArchivedSessions) {
+      flashToast(`已恢复显示项目「${name}」`);
+      return;
+    }
+    const isCentre = machineKey === CENTRE_MACHINE;
+    const archivedInProject = everyone.filter(
+      (a) => !!a.archived_at && agentMachine(a) === machineKey && wsKey(homeOf(a)) === groupKey,
+    );
+    const archivedWorksInProject =
+      isCentre && workArchive.show && !workArchive.disabled
+        ? archivedWorks.filter((w) => workProject(w) === groupKey)
+        : [];
+    await Promise.allSettled([
+      ...archivedInProject.map((a) => api.archiveAgent(a.id, false)),
+      ...archivedWorksInProject.map((w) => api.archiveWork(w.id, false)),
+    ]);
+    if (archivedWorksInProject.length > 0) works.reload();
+    flashToast(`已恢复项目「${name}」及 ${archivedInProject.length} 个归档会话`);
+  };
+  const openProjectMenu = (group: SidebarGroup, machineKey: string, foldKey: string) => (e: ReactMouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu(null);
+    setWorkMenu(null);
+    setProjectMenu({
+      group,
+      machineKey,
+      foldKey,
+      x: Math.max(4, Math.min(e.clientX, window.innerWidth - 220)),
+      y: Math.max(4, Math.min(e.clientY, window.innerHeight - 200)),
+    });
   };
   const conn = useConnectionState();
   const sortedNodes = sortNodesDeviceFirst(nodes.data ?? [], conn);
@@ -728,7 +834,58 @@ export function Sidebar({ route }: { route: string[] }) {
       }))
     : allMachines;
   const shownMachines = searchMachineGroups(filteredMachines, query);
-  const shown = shownMachines.flatMap((m) => m.groups);
+  const { visible: visibleMachines, hidden: hiddenFromTree } = partitionHiddenProjects(shownMachines, hiddenProjectKeys, searching);
+  const shown = visibleMachines.flatMap((m) => m.groups);
+  // Also surface hidden projects whose sessions were all archived so they remain 1-click restorable.
+  const hiddenProjectEntries = useMemo(() => {
+    const byFold = new Map<string, { foldKey: string; machineKey: string; groupKey: string; name: string; activeCount: number; archivedCount: number; busy: boolean; waiting: boolean }>();
+    for (const item of hiddenFromTree) {
+      const archivedCount = everyone.filter(
+        (a) => !!a.archived_at && agentMachine(a) === item.machineKey && wsKey(homeOf(a)) === item.group.key,
+      ).length;
+      const waiting = item.group.members.some((m) => m.agent.status === "error" || todos.some((t) => t.agent === m.agent.id));
+      const busy = item.group.members.some((m) => {
+        const st = deliveryOf(m.agent.id)?.state;
+        return agentHasRunningJobs(m.agent.id) || (st ? st !== "idle" : m.agent.status === "running");
+      });
+      byFold.set(item.foldKey, {
+        foldKey: item.foldKey,
+        machineKey: item.machineKey,
+        groupKey: item.group.key,
+        name: item.group.name,
+        activeCount: item.group.members.length,
+        archivedCount,
+        busy,
+        waiting,
+      });
+    }
+    for (const foldKey of hiddenProjectKeys) {
+      if (byFold.has(foldKey)) continue;
+      // Match archived sessions belonging to this hidden foldKey.
+      const matched = everyone.filter((a) => {
+        if (!a.archived_at) return false;
+        const h = homeOf(a);
+        if (!h) return false;
+        return projectFoldKey(agentMachine(a), wsKey(h)) === foldKey;
+      });
+      if (!matched.length) continue;
+      const sample = matched[0];
+      const mKey = agentMachine(sample);
+      const gKey = wsKey(homeOf(sample));
+      const name = homeOf(sample).replace(/\\/g, "/").replace(/\/+$/, "").split("/").pop() || gKey;
+      byFold.set(foldKey, {
+        foldKey,
+        machineKey: mKey,
+        groupKey: gKey,
+        name,
+        activeCount: 0,
+        archivedCount: matched.length,
+        busy: false,
+        waiting: false,
+      });
+    }
+    return [...byFold.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [hiddenFromTree, hiddenProjectKeys, everyone, todos]);
   // A work group belongs to the project its `repo` names on the centre machine; one no project claims goes last.
   const centreGroups = allMachines.find((m) => m.key === CENTRE_MACHINE)?.groups ?? [];
   const projectKeys = new Set(centreGroups.map((g) => g.key));
@@ -775,6 +932,16 @@ export function Sidebar({ route }: { route: string[] }) {
           <div className="brand">
             <BrandMark size={18} />
             <span className="brand-name">CrossAgents</span>
+            <button
+              type="button"
+              className={`brand-focus-btn ${focus.active ? "on" : ""}`}
+              onClick={() => toggleFocusMode()}
+              title={focus.active ? "退出聚焦模式（Alt+F）" : "进入聚焦模式（Alt+F）"}
+              aria-pressed={focus.active}
+            >
+              <Crosshair size={12} />
+              <span>聚焦{focus.ids.length > 0 ? ` ${focus.ids.length}` : ""}</span>
+            </button>
           </div>
           <label className="search">
             <Icon name="search" size={14} />
@@ -916,7 +1083,7 @@ export function Sidebar({ route }: { route: string[] }) {
                 ))}
               </section>
             )}
-            {shownMachines.map((machine) => {
+            {visibleMachines.map((machine) => {
               const isRemote = machine.key !== CENTRE_MACHINE;
               const remoteNode = isRemote ? remoteNodeMap.get(machine.key) : undefined;
               const nodeOffline = isRemote && !(remoteNode?.online ?? false);
@@ -924,7 +1091,7 @@ export function Sidebar({ route }: { route: string[] }) {
                 <Machine key={machine.key} machine={machine} node={remoteNode} searching={searching}>
                   {machine.groups.map((g) => {
                     const isCentre = !isRemote;
-                    const foldKey = isCentre ? g.key : `${machine.key}:${g.key}`;
+                    const foldKey = projectFoldKey(machine.key, g.key);
                     const groupWorks = isCentre ? workList.filter((w) => workProject(w) === g.key) : [];
                     const workLeads = new Set(isCentre ? allWorks.filter((w) => workProject(w) === g.key).map((w) => w.lead) : []);
                     const sessionMembers = searching
@@ -939,6 +1106,7 @@ export function Sidebar({ route }: { route: string[] }) {
                         remote={isRemote}
                         searching={searching}
                         active={isCentre && route[0] === "w" && route[1] === g.key}
+                        onMenu={g.key === CHATS ? undefined : openProjectMenu(g, machine.key, foldKey)}
                         onMove={
                           g.key === CHATS || isRemote
                             ? undefined
@@ -968,6 +1136,13 @@ export function Sidebar({ route }: { route: string[] }) {
                 </Machine>
               );
             })}
+            {!searching && hiddenProjectEntries.length > 0 && (
+              <HiddenProjects
+                items={hiddenProjectEntries}
+                remoteNodeMap={remoteNodeMap}
+                onRestore={(item, withSessions) => void restoreHiddenProject(item.foldKey, item.machineKey, item.groupKey, item.name, withSessions)}
+              />
+            )}
             {archived.length > 0 && <div hidden={searching}><Archived agents={archived} isSession={isSession} /></div>}
             {!searching && archivedWorks.length > 0 && <ArchivedWorks works={archivedWorks} runs={runs} agents={everyone} route={route} />}
             {searching && query.trim().length >= 2 && (contentSearching || contentHits.length > 0) && (
@@ -1052,10 +1227,95 @@ export function Sidebar({ route }: { route: string[] }) {
               </div>
             </>
           )}
+          {projectMenu && (
+            <>
+              <div
+                className="menu-scrim"
+                onClick={() => setProjectMenu(null)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setProjectMenu(null);
+                }}
+              />
+              <div className="context-menu" style={{ left: projectMenu.x, top: projectMenu.y }} role="menu" aria-label={`项目操作：${projectMenu.group.name}`}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="menu-item"
+                  onClick={() => hideProject(projectMenu.foldKey, projectMenu.group.name)}
+                >
+                  <EyeOff size={13} />
+                  <span className="menu-text">
+                    <span className="menu-label">隐藏项目</span>
+                    <span className="menu-sub">保留会话，移至底部「已隐藏项目」</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="menu-item"
+                  onClick={() => void archiveWholeProject(projectMenu.group, projectMenu.machineKey, projectMenu.foldKey)}
+                >
+                  <Archive size={13} />
+                  <span className="menu-text">
+                    <span className="menu-label">归档整个项目</span>
+                    <span className="menu-sub">归档项目内全部会话与工作组并隐藏</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="menu-item"
+                  onClick={() => {
+                    const g = projectMenu.group;
+                    const mk = projectMenu.machineKey;
+                    setProjectMenu(null);
+                    void batchArchiveIdle(g.key, mk);
+                  }}
+                >
+                  <Icon name="archive" size={13} />
+                  <span className="menu-text">
+                    <span className="menu-label">仅归档本项目空闲会话</span>
+                  </span>
+                </button>
+                {projectMenu.group.members.length > 0 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="menu-item"
+                    onClick={() => {
+                      const ids = projectMenu.group.members.map((m) => m.agent.id);
+                      const added = addManyToFocus(ids);
+                      const name = projectMenu.group.name;
+                      setProjectMenu(null);
+                      flashToast(added > 0 ? `已将「${name}」的 ${added} 个会话加入聚焦栏` : `「${name}」的会话已在聚焦栏中`);
+                    }}
+                  >
+                    <Crosshair size={13} />
+                    <span className="menu-text">
+                      <span className="menu-label">将本项目会话加入聚焦栏</span>
+                    </span>
+                  </button>
+                )}
+              </div>
+            </>
+          )}
           {ctxMenu && (
             <>
               <div className="menu-scrim" onClick={() => setCtxMenu(null)} />
               <div className="context-menu" style={{ left: ctxMenu.x, top: ctxMenu.y }} role="menu">
+                <button
+                  type="button"
+                  className="menu-item"
+                  onClick={() => {
+                    toggleInFocus(ctxMenu.agent.id, ctxMenu.agent.topic?.trim() || displayName(ctxMenu.agent));
+                    setCtxMenu(null);
+                  }}
+                >
+                  <span className="menu-text">
+                    <span className="menu-label">{focusIdSet.has(ctxMenu.agent.id) ? "移出聚焦栏" : "加入聚焦栏"}</span>
+                  </span>
+                </button>
                 <button
                   type="button"
                   className="menu-item"
@@ -1120,7 +1380,7 @@ export function Sidebar({ route }: { route: string[] }) {
                   type="button"
                   className="menu-item"
                   onClick={() => {
-                    void batchArchiveIdle(ctxMenu.agent.cwd);
+                    void batchArchiveIdle(homeOf(ctxMenu.agent), agentMachine(ctxMenu.agent));
                     setCtxMenu(null);
                   }}
                 >
@@ -1170,7 +1430,12 @@ export function Sidebar({ route }: { route: string[] }) {
           )}
           {toast && !archiving.note && (
             <div className="archive-note" role="status">
-              <span className="archive-note-text">{toast}</span>
+              <span className="archive-note-text">{toast.message}</span>
+              {toast.undo && (
+                <button className="link" onClick={toast.undo}>
+                  {t("sidebar.undo")}
+                </button>
+              )}
               <button className="icon-btn" onClick={() => setToast(null)} aria-label="关闭">
                 <Icon name="close" size={12} />
               </button>
@@ -1263,6 +1528,7 @@ function Group({
   searching,
   active,
   onMove,
+  onMenu,
   children,
 }: {
   group: SidebarGroup;
@@ -1272,6 +1538,7 @@ function Group({
   searching: boolean;
   active: boolean;
   onMove?: () => void;
+  onMenu?: (e: ReactMouseEvent) => void;
   children: ReactNode;
 }) {
   const collapsed = useCollapsed();
@@ -1294,7 +1561,7 @@ function Group({
   const faces = [...waiting, ...busy, ...group.members].filter((m, i, all) => all.indexOf(m) === i).slice(0, 3);
   return (
     <section className="group project-group">
-      <div className={"group-head project-head " + (active ? "active" : "")}>
+      <div className={"group-head project-head " + (active ? "active" : "")} onContextMenu={onMenu}>
         <button
           className="icon-btn"
           aria-label={t(closed ? "sidebar.expandProject" : "sidebar.collapseProject", { name })}
@@ -1340,6 +1607,18 @@ function Group({
           )}
         </span>
         <span className="project-actions">
+          {onMenu && (
+            <button
+              type="button"
+              className="icon-btn group-more"
+              onClick={onMenu}
+              title={`隐藏或归档项目「${name}」`}
+              aria-label={`项目操作：${name}`}
+              aria-haspopup="menu"
+            >
+              <Ellipsis size={13} />
+            </button>
+          )}
           {onMove && (
             <button className="icon-btn group-order" onClick={onMove} title={t("sidebar.moveUp")} aria-label={t("sidebar.moveUp")}>
               ↑
@@ -1569,6 +1848,93 @@ function SessionLabel({ agent, title }: { agent: Agent; title: string }) {
   );
 }
 
+/** Hidden / archived projects, folded at the bottom; each can be restored in one click. */
+function HiddenProjects({
+  items,
+  remoteNodeMap,
+  onRestore,
+}: {
+  items: { foldKey: string; machineKey: string; groupKey: string; name: string; activeCount: number; archivedCount: number; busy: boolean; waiting: boolean }[];
+  remoteNodeMap: Map<string, RemoteNodeInfo>;
+  onRestore: (item: { foldKey: string; machineKey: string; groupKey: string; name: string; activeCount: number; archivedCount: number }, withSessions: boolean) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <section className="group archived-group hidden-projects-group">
+      <div className="group-head">
+        <button className="group-name" onClick={() => setOpen(!open)} aria-expanded={open}>
+          <EyeOff size={12} />
+          <span>已隐藏项目（{items.length}）</span>
+          <Icon name={open ? "chevron" : "chevronRight"} size={13} />
+        </button>
+      </div>
+      {open &&
+        items.map((item) => {
+          const isRemote = item.machineKey !== CENTRE_MACHINE;
+          const remoteLabel = isRemote ? remoteNodeMap.get(item.machineKey)?.name || item.machineKey : undefined;
+          const meta =
+            item.activeCount > 0
+              ? `${item.activeCount} 个会话`
+              : item.archivedCount > 0
+                ? `已归档 · ${item.archivedCount}`
+                : "空项目";
+          const canRestoreAll = item.activeCount === 0 && item.archivedCount > 0;
+          return (
+            <div key={item.foldKey} className="nav-row dim hidden-project-row">
+              {isRemote ? (
+                <div className="row-link" title={`${item.name}${remoteLabel ? ` · ${remoteLabel}` : ""} · ${meta}`}>
+                  <span className="row-lead">
+                    <Icon name="folder" size={14} />
+                  </span>
+                  <span className="row-main">
+                    <span className="row-label">{item.name}</span>
+                  </span>
+                  {remoteLabel && <span className="row-tag">{remoteLabel}</span>}
+                  <span className="hidden-project-meta">{meta}</span>
+                </div>
+              ) : (
+                <a className="row-link" href={wsHref(item.groupKey)} title={`${item.name} · ${meta}`}>
+                  <span className="row-lead">
+                    <Icon name="folder" size={14} />
+                  </span>
+                  <span className="row-main">
+                    <span className="row-label">{item.name}</span>
+                  </span>
+                  <span className="hidden-project-meta">{meta}</span>
+                </a>
+              )}
+              {(item.waiting || item.busy) && (
+                <span className={`row-dot ${item.waiting ? "warn" : "live"}`} aria-hidden="true" />
+              )}
+              <span className="row-actions">
+                {canRestoreAll && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => onRestore(item, true)}
+                    title={`恢复项目「${item.name}」并取消归档其 ${item.archivedCount} 个会话`}
+                    aria-label={`恢复项目及会话：${item.name}`}
+                  >
+                    <Icon name="restore" size={13} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => onRestore(item, false)}
+                  title={`恢复显示项目「${item.name}」`}
+                  aria-label={`恢复显示：${item.name}`}
+                >
+                  <Eye size={13} />
+                </button>
+              </span>
+            </div>
+          );
+        })}
+    </section>
+  );
+}
+
 /** Archived conversations, folded at the bottom; each can be restored (with its recruits). */
 function Archived({ agents, isSession }: { agents: Agent[]; isSession: (a: Agent) => boolean }) {
   const [open, setOpen] = useState(false);
@@ -1671,8 +2037,10 @@ function Row({
   onMenu?: (e: ReactMouseEvent) => void;
 }) {
   const pinned = usePinned();
+  const focus = useFocus();
   const archiveRow = useContext(Archiving);
   const isPinned = !!pinKey && pinned.has(pinKey);
+  const isFocused = !!beside && focus.ids.includes(beside);
   const openAside = (e: ReactMouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -1786,6 +2154,20 @@ function Row({
       </a>
       {dot && <span className={`row-dot ${dot}`} aria-hidden="true" />}
       <span className="row-actions">
+        {beside && (
+          <button
+            className={`icon-btn ${isFocused ? "on" : ""}`}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              toggleInFocus(beside, archive ? archive.topic?.trim() || displayName(archive) : undefined);
+            }}
+            title={isFocused ? "移出聚焦栏" : "加入聚焦栏"}
+            aria-label={isFocused ? "移出聚焦栏" : "加入聚焦栏"}
+          >
+            <Crosshair size={13} />
+          </button>
+        )}
         {beside && !active && (
           <button className="icon-btn" onClick={openAside} title={t("sidebar.openBeside")} aria-label={t("sidebar.openBeside")}>
             <Icon name="beside" size={13} />
@@ -1856,16 +2238,36 @@ function storedSet(key: string) {
       }
       listeners.forEach((l) => l());
     },
+    add(item: string) {
+      if (value.has(item)) return;
+      value = new Set(value);
+      value.add(item);
+      try {
+        localStorage.setItem(key, JSON.stringify([...value]));
+      } catch {}
+      listeners.forEach((l) => l());
+    },
+    remove(item: string) {
+      if (!value.has(item)) return;
+      value = new Set(value);
+      value.delete(item);
+      try {
+        localStorage.setItem(key, JSON.stringify([...value]));
+      } catch {}
+      listeners.forEach((l) => l());
+    },
   };
 }
 
 const projectOrder = storedSet("crossagents.projectOrder");
 const pins = storedSet("crossagents.pinned");
 const collapsedGroups = storedSet("crossagents.collapsed");
+const hiddenProjects = storedSet("crossagents.hiddenProjects");
 const usePinned = pins.use;
 const togglePinned = pins.toggle;
 const useCollapsed = collapsedGroups.use;
 const toggleCollapsed = collapsedGroups.toggle;
+const useHiddenProjects = hiddenProjects.use;
 
 /** Compact user profile footer card + grouped quota popover. */
 function SidebarFooter({ route }: { route: string[] }) {

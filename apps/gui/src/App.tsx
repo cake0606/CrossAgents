@@ -10,6 +10,7 @@ import { TabDragLayer } from "./tabs";
 import { TerminalHydrate, TerminalProblem, TerminalScope, toggleTerminal, useTabShows } from "./terminal";
 import { BrowserHost } from "./browser";
 import { startNew } from "./menubar";
+import { FocusBar } from "./FocusBar";
 import { toggleRail } from "./rail";
 import { Sidebar, SidebarRail } from "./Sidebar";
 import { useSystemNotices } from "./notify";
@@ -416,6 +417,7 @@ export function App() {
         </>
       )}
       <div className="center-col">
+        <FocusBar route={route} />
         <main className="main">{mismatch ? <VersionMismatchView {...mismatch} /> : main}</main>
         {below && tools && (
           <>

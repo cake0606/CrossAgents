@@ -5,7 +5,9 @@
 // the right elsewhere), so the strip leaves room for them.
 
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { Crosshair } from "lucide-react";
 import { Icon } from "./components";
+import { toggleFocusMode, useFocus } from "./focus";
 import { useMedia } from "./lib/media";
 import { isMac, shortcut, shortcutPlatform } from "./lib/shortcuts";
 import { MenuBar } from "./menubar";
@@ -46,6 +48,14 @@ function setSidebar(next: typeof sidebar) {
     // Not remembered; fine.
   }
   listeners.forEach((l) => l());
+}
+
+export function isSidebarHidden(): boolean {
+  return sidebar.hidden;
+}
+
+export function setSidebarHidden(hidden: boolean) {
+  if (sidebar.hidden !== hidden) setSidebar({ ...sidebar, hidden });
 }
 
 export function toggleSidebar() {
@@ -109,6 +119,7 @@ function useHistoryState() {
 
 export function Titlebar({ title }: { title?: string }) {
   const sidebarHidden = useSidebarHidden();
+  const focus = useFocus();
   const { back, forward } = useHistoryState();
   const [focused, setFocused] = useState(() => document.hasFocus());
   useEffect(() => {
@@ -148,6 +159,16 @@ export function Titlebar({ title }: { title?: string }) {
         </button>
         <button className={`tb-btn ${sidebarHidden ? "" : "on"}`} onClick={toggleSidebar} onMouseEnter={hoverSidebar} onMouseLeave={unhoverSidebar} title={`${sidebarHidden ? "显示" : "隐藏"}侧栏（${shortcut(shortcutPlatform, "Ctrl+B")}）`} aria-label="切换侧栏" aria-pressed={!sidebarHidden}>
           <Icon name="sidebar" size={16} />
+        </button>
+        <button
+          type="button"
+          className={`tb-btn ${focus.active ? "on" : ""}`}
+          onClick={() => toggleFocusMode()}
+          title={`${focus.active ? "退出" : "进入"}聚焦模式（${shortcut(shortcutPlatform, "Alt+F")}）`}
+          aria-label="切换聚焦模式"
+          aria-pressed={focus.active}
+        >
+          <Crosshair size={15} />
         </button>
       </div>
       <MenuBar />

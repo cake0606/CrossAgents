@@ -13,6 +13,7 @@ import { useMedia } from "./lib/media";
 import { isMac, shortcut, shortcutPlatform } from "./lib/shortcuts";
 import { MODES, setTheme, useTheme } from "./lib/theme";
 import { toggleRail, useRail } from "./rail";
+import { FOCUS_SHORTCUTS, toggleFocusMode, useFocus } from "./focus";
 import { COMPACT, toggleSidebar, useSidebarHidden } from "./titlebar";
 
 type Command = Parameters<NonNullable<CrossAgentsBridge["command"]>>[0];
@@ -46,6 +47,7 @@ export function MenuBar() {
   const ref = useRef<HTMLDivElement>(null);
   const theme = useTheme();
   const sidebarHidden = useSidebarHidden();
+  const focus = useFocus();
   const rail = useRail();
   const compact = useMedia(COMPACT);
   const dev = typeof location !== "undefined" && location.protocol.startsWith("http");
@@ -93,6 +95,7 @@ export function MenuBar() {
     {
       title: "视图",
       entries: [
+        { label: "聚焦模式", keys: "Alt+F", on: focus.active, run: () => toggleFocusMode() },
         { label: "显示侧栏", keys: "Ctrl+B", on: !sidebarHidden, run: toggleSidebar },
         { label: "显示信息栏", keys: "Ctrl+I", on: !rail.hidden, run: toggleRail },
         "-",
@@ -217,6 +220,7 @@ const SHORTCUTS: [string, string][] = [
   ["Ctrl+= / Ctrl+- / Ctrl+0", "放大 / 缩小 / 实际大小"],
   ["F11", "全屏"],
   ["Ctrl+/", "这份列表"],
+  ...FOCUS_SHORTCUTS,
 ];
 
 function Dialog({ kind, onClose }: { kind: "keys" | "about"; onClose: () => void }) {
