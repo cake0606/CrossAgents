@@ -19,11 +19,11 @@ use crossagents_core::{
     Credits, DataSource, LoginCommand, ModelInfo, RateWindow, RequestUsage, SessionUsage,
     TokenTotals, mask_email,
 };
-use crossagents_drivers::locate::Cli;
-use crossagents_drivers::process::{
-    apply_proxy_env, effective_proxy_url, hide_console, proxy_env_for, resolve_program,
-};
 use serde_json::Value;
+
+use crossagents_drivers::codex_native::ModelCatalog;
+
+mod models;
 
 pub const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const LIVE_TTL: Duration = Duration::from_secs(60);
@@ -31,11 +31,9 @@ const LIVE_TTL: Duration = Duration::from_secs(60);
 /// A parsed session log and the (mtime, size) it was parsed at.
 type ScanEntry = (SystemTime, u64, Option<SessionUsage>);
 
-type Catalog = Arc<tokio::sync::Mutex<Option<(Instant, Vec<ModelInfo>)>>>;
-
 pub struct CodexAccounts {
-    cli: Option<Cli>,
-    catalogs: Mutex<HashMap<PathBuf, Catalog>>,
+    plugins: Option<crate::PluginRegistry>,
+    catalogs: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<models::Snapshot>>>>,
     usage_url: String,
     http: reqwest::Client,
     live: Mutex<HashMap<PathBuf, (Instant, AccountStatus)>>,
@@ -53,10 +51,15 @@ impl Default for CodexAccounts {
 }
 
 impl CodexAccounts {
+    pub(crate) fn with_plugins(mut self, plugins: crate::PluginRegistry) -> Self {
+        self.plugins = Some(plugins);
+        self
+    }
+
     /// `usage_url` is configurable so tests can point it at a local server.
     pub fn with_usage_url(usage_url: impl Into<String>) -> Self {
         Self {
-            cli: None,
+            plugins: None,
             catalogs: Mutex::default(),
             usage_url: usage_url.into(),
             http: reqwest::Client::builder()
@@ -68,84 +71,6 @@ impl CodexAccounts {
             detailed: Mutex::default(),
         }
     }
-
-    pub(crate) fn with_cli(mut self, cli: Option<Cli>) -> Self {
-        self.cli = cli;
-        self
-    }
-}
-
-async fn cli_models(cli: &Cli, account: &Account) -> Option<Vec<ModelInfo>> {
-    let proxy = account.proxy.as_deref();
-    if account.egress_policy() == crossagents_core::EgressPolicy::ProxyOnly
-        && effective_proxy_url(&proxy_env_for(proxy)).is_none()
-    {
-        return None;
-    }
-    let mut argv = cli.relocate()?.argv;
-    if argv.last().is_some_and(|arg| arg == "app-server") {
-        argv.pop();
-    }
-    let (program, args) = argv.split_first()?;
-    let mut cmd = tokio::process::Command::new(resolve_program(program));
-    cmd.args(args)
-        .args(["debug", "models"])
-        .env("CODEX_HOME", &account.home)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    hide_console(&mut cmd);
-    apply_proxy_env(&mut cmd, proxy);
-    let output = tokio::time::timeout(Duration::from_secs(6), cmd.output())
-        .await
-        .ok()?
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| parse_catalog(&output.stdout))
-}
-
-fn disk_models(home: &Path) -> Vec<ModelInfo> {
-    std::fs::read(home.join("models_cache.json"))
-        .map(|data| parse_catalog(&data))
-        .unwrap_or_default()
-}
-
-fn parse_catalog(data: &[u8]) -> Vec<ModelInfo> {
-    let Ok(cache) = serde_json::from_slice::<Value>(data) else {
-        return Vec::new();
-    };
-    let mut models: Vec<(i64, ModelInfo)> = cache["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|m| m["visibility"].as_str() == Some("list"))
-        .filter_map(|m| {
-            let id = m["slug"].as_str()?.trim().to_owned();
-            if id.is_empty() {
-                return None;
-            }
-            Some((
-                m["priority"].as_i64().unwrap_or(i64::MAX),
-                ModelInfo {
-                    name: m["display_name"].as_str().unwrap_or(&id).to_owned(),
-                    description: m["description"].as_str().map(str::to_owned),
-                    context_window: m["context_window"].as_u64(),
-                    credit_multiplier: None,
-                    efforts: crossagents_drivers::codex_native::parse_model_efforts(m),
-                    id,
-                },
-            ))
-        })
-        .collect();
-    models.sort_by_key(|(priority, _)| *priority);
-    let mut seen = std::collections::HashSet::new();
-    models
-        .into_iter()
-        .map(|(_, m)| m)
-        .filter(|m| seen.insert(m.id.clone()))
-        .collect()
 }
 
 /// The parts of `auth.json` we use. Secrets stay inside this struct.
@@ -819,30 +744,18 @@ impl AccountProvider for CodexAccounts {
     }
 
     async fn models(&self, account: &Account) -> Vec<ModelInfo> {
-        let Some(cli) = &self.cli else {
-            return disk_models(&account.home);
+        let disk = ModelCatalog::read(&account.home);
+        let Some(plugins) = &self.plugins else {
+            return disk.models;
         };
-        // Quota, plugin discovery and the picker may all request one login at once.
-        // Different CODEX_HOMEs never share a probe or its result.
-        let slot = self
+        let snapshot = self
             .catalogs
             .lock()
             .unwrap()
             .entry(account.home.clone())
             .or_default()
             .clone();
-        let mut last = slot.lock().await;
-        if let Some((at, models)) = last.as_ref()
-            && at.elapsed() < LIVE_TTL
-        {
-            return models.clone();
-        }
-        let mut models = cli_models(cli, account).await.unwrap_or_default();
-        if models.is_empty() {
-            models = disk_models(&account.home);
-        }
-        *last = Some((Instant::now(), models.clone()));
-        models
+        snapshot.lock().await.resolve(account, plugins, disk).await
     }
 
     async fn login_command(&self, account: &Account) -> LoginCommand {
@@ -1129,57 +1042,6 @@ pub(crate) mod tests {
         assert_eq!(usage.session_id, "big");
         assert_eq!(usage.totals.input_tokens, 99);
         assert_eq!(usage.model.as_deref(), Some("last"));
-    }
-
-    #[tokio::test]
-    async fn cli_catalog_tracks_each_login_and_falls_back_to_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("codex.cjs");
-        std::fs::write(
-            &script,
-            r#"
-            if (process.argv.slice(2).join(" ") !== "debug models") process.exit(1);
-            const fs = require('node:fs');
-            process.chdir(process.env.CODEX_HOME);
-            fs.appendFileSync("calls", "x");
-            console.log(fs.readFileSync("catalog", "utf8"));
-        "#,
-        )
-        .unwrap();
-        let provider = CodexAccounts::default().with_cli(Some(Cli::at(vec![
-            "node".into(),
-            script.display().to_string(),
-            "app-server".into(),
-        ])));
-        let a = tempfile::tempdir().unwrap();
-        let b = tempfile::tempdir().unwrap();
-        let first = account(a.path());
-        let second = account(b.path());
-        let write = |file: PathBuf, id: &str| {
-            std::fs::write(file, serde_json::json!({"models":[
-                {"slug":id, "visibility":"list","supported_reasoning_levels":[{"effort":"high"}]},
-                {"slug":"hidden", "visibility":"hide"}
-            ]}).to_string()).unwrap();
-        };
-        write(first.home.join("models_cache.json"), "stale");
-        write(first.home.join("catalog"), "gpt-6.3-astra");
-        write(second.home.join("catalog"), "other");
-        let (one, two) = tokio::join!(provider.models(&first), provider.models(&first));
-        assert_eq!(one, two);
-        assert_eq!(one.len(), 1);
-        assert_eq!(one[0].id, "gpt-6.3-astra");
-        assert_eq!(one[0].efforts, Some(vec!["high".into()]));
-        assert_eq!(
-            std::fs::read_to_string(first.home.join("calls")).unwrap(),
-            "x"
-        );
-        assert_eq!(provider.models(&second).await[0].id, "other");
-        write(first.home.join("catalog"), "newer");
-        provider.forget_status(&first);
-        assert_eq!(provider.models(&first).await[0].id, "newer");
-        std::fs::write(first.home.join("catalog"), "invalid JSON").unwrap();
-        provider.forget_status(&first);
-        assert_eq!(provider.models(&first).await[0].id, "stale");
     }
 
     #[tokio::test]

@@ -220,16 +220,36 @@ pub async fn available(
     accounts: &Accounts,
     plugin: &str,
 ) -> Vec<String> {
-    let builtin = registry.get(plugin).map(|d| d.models()).unwrap_or_default();
-    if registry.models_pinned(plugin) {
-        return builtin;
+    if !registry.models_pinned(plugin) {
+        let reported = accounts.offered_models(plugin).await;
+        if !reported.is_empty() {
+            return reported;
+        }
     }
-    let reported = accounts.offered_models(plugin).await;
-    if reported.is_empty() {
-        builtin
-    } else {
-        reported
+    registry.get(plugin).map(|d| d.models()).unwrap_or_default()
+}
+
+/// Local and remote pickers use the same precedence. An explicit empty list from a login
+/// suppresses the driver fallback. Never look up models outside the current picker.
+pub async fn efforts_for(
+    driver: &dyn crossagents_core::Driver,
+    accounts: Option<&Accounts>,
+    models: &[String],
+) -> BTreeMap<String, Vec<String>> {
+    if models.is_empty() || driver.kind().is_acp() {
+        return BTreeMap::new();
     }
+    let mut reported = match accounts {
+        Some(accounts) => accounts.offered_model_efforts(driver.name()).await,
+        None => BTreeMap::new(),
+    };
+    models
+        .iter()
+        .filter_map(|id| {
+            let levels = reported.remove(id).or_else(|| driver.model_efforts(id))?;
+            Some((id.clone(), levels))
+        })
+        .collect()
 }
 
 #[cfg(test)]

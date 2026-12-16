@@ -2640,21 +2640,7 @@ async fn plugin_info(state: &AppState, d: &dyn crossagents_core::Driver) -> Plug
         driver: d.kind(),
         capabilities: d.capabilities(),
         efforts: config.map(|c| c.efforts.clone()).unwrap_or_default(),
-        // What the CLI or account reports each model takes (`with-cli`, `agy`, Codex
-        // `models_cache.json`, Claude `initialize`, CodeBuddy `local_storage`): the profile's
-        // list above is then only the fallback for models it did not name.
-        efforts_by_model: if d.kind().is_acp() {
-            Default::default()
-        } else {
-            let mut by_model: std::collections::BTreeMap<String, Vec<String>> = all
-                .iter()
-                .filter_map(|model| d.model_efforts(model).map(|levels| (model.clone(), levels)))
-                .collect();
-            for (model, levels) in state.accounts.offered_model_efforts(name).await {
-                by_model.insert(model, levels);
-            }
-            by_model
-        },
+        efforts_by_model: crate::models::efforts_for(d, Some(&state.accounts), &all).await,
         cli,
         display_name: config.and_then(|c| c.display_name.clone()),
         icon: config.and_then(|c| c.icon.clone()),

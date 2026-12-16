@@ -192,7 +192,7 @@ C 单干模式（依赖 A2 的连接页和字节走 hub、B1 的内置节点和�
 
 > 2026-10-26 第一轮：内置三家的硬编码迁到描述文件，hub 按描述扫描本机、Agents 页显示结果。格式与优先级见 [DESIGN.md](DESIGN.md) §9.3。
 
-- [ ] 从 CLI 读模型列表：Codex 仍读 `models_cache.json`，其余家各自有列表接口后接进来
+- [ ] 继续接入其他厂商的 CLI 模型列表接口。Codex 已支持 [model/list](research/codex-app-server.md#4-各项能力的依据展开)。
 - [ ] 描述文件里的账号段：登录方式、配置目录与环境变量也写进描述，加一家账号不用改 `*_account.rs`
 - [ ] 版本钉住与自下载 CLI（DESIGN §9.4 的"已验证范围"要靠它）
 

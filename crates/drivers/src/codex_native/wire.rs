@@ -30,6 +30,7 @@ pub mod method {
     /// Deprecated by Codex in favour of the `contextCompaction` item; both are read.
     pub const THREAD_COMPACTED: &str = "thread/compacted";
     pub const SKILLS_LIST: &str = "skills/list";
+    pub const MODEL_LIST: &str = "model/list";
     pub const TURN_START: &str = "turn/start";
     pub const TURN_STEER: &str = "turn/steer";
     pub const TURN_INTERRUPT: &str = "turn/interrupt";

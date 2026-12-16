@@ -15,11 +15,11 @@ use crossagents_api_types::{
 };
 use crossagents_core::{
     Account, AccountProvider, AccountStatus, Agent, AgentId, AgentKey, AgentStatus, CoreError,
-    DataSource, EGRESS_ENV, EgressPolicy, Event, EventBus, EventKind, QuotaPolicy, RateLimits,
-    Role, RunId, Store, TokenTotals, validate_slug,
+    DataSource, EGRESS_ENV, EgressPolicy, Event, EventBus, EventKind, ModelInfo, QuotaPolicy,
+    RateLimits, Role, RunId, Store, TokenTotals, validate_slug,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// Acquires an OS-level advisory lock keyed by the canonical credential directory (`home`),
@@ -82,9 +82,8 @@ struct ModelRead {
     identity: String,
     ticket: u64,
     at: Instant,
-    loading: bool,
-    models: Vec<String>,
-    efforts: std::collections::BTreeMap<String, Vec<String>>,
+    loading: Option<watch::Receiver<Vec<ModelInfo>>>,
+    models: Vec<ModelInfo>,
 }
 
 fn model_identity(account: &Account) -> String {
@@ -1282,13 +1281,95 @@ impl Accounts {
         });
     }
 
-    pub async fn models(&self, id: &str) -> Result<Vec<crossagents_core::ModelInfo>, CoreError> {
-        let mut account = self.store().get_account(id).await?;
-        if self.is_at_risk(id) {
-            return Ok(Vec::new());
+    /// Start one read per login. The picker uses the previous snapshot immediately.
+    /// Explicit account reads join the same request, including when a client disconnects.
+    fn read_models(
+        &self,
+        mut account: Account,
+        provider: Arc<dyn AccountProvider>,
+        refresh: bool,
+    ) -> (Vec<ModelInfo>, Option<watch::Receiver<Vec<ModelInfo>>>) {
+        let identity = model_identity(&account);
+        let blocked = self.is_at_risk(&account.id) || self.egress_block(&account.id).is_some();
+        let mut reads = self.model_reads.lock().unwrap();
+        let mut previous = Vec::new();
+        if let Some(read) = reads.entries.get(&account.id)
+            && read.identity == identity
+        {
+            previous = read.models.clone();
+            if blocked {
+                return (previous, None);
+            }
+            if read.loading.is_some() || (!refresh && read.at.elapsed() < STATUS_TTL) {
+                return (previous, read.loading.clone());
+            }
         }
+        if blocked {
+            return (previous, None);
+        }
+        let (tx, rx) = watch::channel(Vec::new());
+        reads.next += 1;
+        let ticket = reads.next;
+        reads.entries.insert(
+            account.id.clone(),
+            ModelRead {
+                identity,
+                ticket,
+                at: Instant::now(),
+                loading: Some(rx.clone()),
+                models: previous.clone(),
+            },
+        );
+        drop(reads);
+
         account.egress = Some(self.egress_for(&account));
-        let models = self.provider(&account.provider)?.models(&account).await;
+        let cache = self.model_reads.clone();
+        let bus = self.bus.clone();
+        tokio::spawn(async move {
+            let result =
+                tokio::time::timeout(Duration::from_secs(30), provider.models(&account)).await;
+            let changed = {
+                let mut reads = cache.lock().unwrap();
+                let Some(read) = reads
+                    .entries
+                    .get_mut(&account.id)
+                    .filter(|r| r.ticket == ticket)
+                else {
+                    // Removed account, changed login or plugin reload. Do not publish stale data.
+                    return;
+                };
+                read.loading = None;
+                read.at = Instant::now();
+                let Ok(models) = result else { return };
+                let changed = !read
+                    .models
+                    .iter()
+                    .map(|m| (&m.id, &m.efforts))
+                    .eq(models.iter().map(|m| (&m.id, &m.efforts)));
+                read.models = models.clone();
+                let _ = tx.send(models);
+                changed
+            };
+            if changed {
+                let _ = bus
+                    .publish(EventKind::AccountQuotaUpdated { id: account.id })
+                    .await;
+            }
+        });
+        (previous, Some(rx))
+    }
+
+    pub async fn models(&self, id: &str) -> Result<Vec<ModelInfo>, CoreError> {
+        let account = self.store().get_account(id).await?;
+        let provider = self.provider(&account.provider)?;
+        let (previous, pending) = self.read_models(account.clone(), provider, true);
+        let Some(mut pending) = pending else {
+            return Ok(previous);
+        };
+        if pending.changed().await.is_err() {
+            return Ok(previous);
+        }
+        let models = pending.borrow().clone();
         for model in &models {
             self.store()
                 .clear_unavailable_model(&account.provider, &account.id, &model.id)
@@ -1297,8 +1378,7 @@ impl Accounts {
         Ok(models)
     }
 
-    /// The model ids `plugin`'s logins report, each once, in the order the first login to
-    /// report it lists them. Empty when the plugin has no accounts or none reported yet.
+    /// The model ids the plugin's logins report, each once, in first-seen order.
     pub async fn offered_models(&self, plugin: &str) -> Vec<String> {
         let Ok(provider) = self.provider(plugin) else {
             return Vec::new();
@@ -1306,94 +1386,36 @@ impl Accounts {
         let Ok(accounts) = self.store().list_accounts().await else {
             return Vec::new();
         };
-        let mut models: Vec<String> = Vec::new();
-        for mut account in accounts.into_iter().filter(|a| a.provider == plugin) {
-            if self.is_at_risk(&account.id) {
-                continue;
-            }
-            let identity = model_identity(&account);
-            account.egress = Some(self.egress_for(&account));
-            let mut reads = self.model_reads.lock().unwrap();
-            if reads
-                .entries
-                .get(&account.id)
-                .is_some_and(|r| r.identity != identity)
-            {
-                reads.entries.remove(&account.id);
-            }
-            if let Some(read) = reads.entries.get(&account.id) {
-                for model in &read.models {
-                    if !models.contains(model) {
-                        models.push(model.clone());
-                    }
-                }
-                if read.loading || read.at.elapsed() < STATUS_TTL {
-                    continue;
+        let mut models = Vec::new();
+        let mut seen = HashSet::new();
+        for account in accounts.into_iter().filter(|a| a.provider == plugin) {
+            let (cached, _) = self.read_models(account, provider.clone(), false);
+            for model in cached {
+                if seen.insert(model.id.clone()) {
+                    models.push(model.id);
                 }
             }
-            reads.next += 1;
-            let ticket = reads.next;
-            let (previous, previous_efforts) = reads
-                .entries
-                .remove(&account.id)
-                .map(|r| (r.models, r.efforts))
-                .unwrap_or_default();
-            reads.entries.insert(
-                account.id.clone(),
-                ModelRead {
-                    identity,
-                    ticket,
-                    at: Instant::now(),
-                    loading: true,
-                    models: previous,
-                    efforts: previous_efforts,
-                },
-            );
-            drop(reads);
-            let provider = provider.clone();
-            let cache = self.model_reads.clone();
-            let bus = self.bus.clone();
-            tokio::spawn(async move {
-                // No vendor CLI or network query is on GET /plugins' critical path.
-                let result =
-                    tokio::time::timeout(Duration::from_secs(30), provider.models(&account)).await;
-                let changed = {
-                    let mut reads = cache.lock().unwrap();
-                    let Some(read) = reads
-                        .entries
-                        .get_mut(&account.id)
-                        .filter(|r| r.ticket == ticket)
-                    else {
-                        return;
-                    };
-                    read.loading = false;
-                    read.at = Instant::now();
-                    match result {
-                        Ok(result) => {
-                            let mut ids = Vec::with_capacity(result.len());
-                            let mut efforts = std::collections::BTreeMap::new();
-                            for m in result {
-                                if let Some(levels) = m.efforts {
-                                    efforts.insert(m.id.clone(), levels);
-                                }
-                                ids.push(m.id);
-                            }
-                            let changed = read.models != ids || read.efforts != efforts;
-                            read.models = ids;
-                            read.efforts = efforts;
-                            changed
-                        }
-                        Err(_) => false,
-                    }
-                };
-                if changed {
-                    let _ = bus
-                        .publish(EventKind::AccountQuotaUpdated { id: account.id })
-                        .await;
-                }
-            });
         }
         models
+    }
+
+    /// Model switches validate against the bound login, which may differ from the CLI default.
+    pub(crate) async fn model_efforts_for(
+        &self,
+        agent: &Agent,
+        model: &str,
+    ) -> Option<Vec<String>> {
+        let id = self.account_for(agent).await?;
+        let account = self.store().get_account(&id).await.ok()?;
+        if account.provider != agent.plugin {
+            return None;
+        }
+        let reads = self.model_reads.lock().unwrap();
+        let read = reads
+            .entries
+            .get(&id)
+            .filter(|r| r.identity == model_identity(&account))?;
+        read.models.iter().find(|m| m.id == model)?.efforts.clone()
     }
 
     /// Per-model reasoning effort levels reported by `plugin`'s cached account model lists.
@@ -1417,10 +1439,12 @@ impl Accounts {
             else {
                 continue;
             };
-            for (model, levels) in &read.efforts {
-                by_model
-                    .entry(model.clone())
-                    .or_insert_with(|| levels.clone());
+            for model in &read.models {
+                if let Some(levels) = &model.efforts {
+                    by_model
+                        .entry(model.id.clone())
+                        .or_insert_with(|| levels.clone());
+                }
             }
         }
         by_model
@@ -2560,10 +2584,11 @@ mod tests {
     #[tokio::test]
     async fn stopping_a_login_ends_what_its_wrapper_started() {
         let dir = tempfile::tempdir().unwrap();
+        // A real child of cmd.exe, independent of ICMP availability in Windows sandboxes.
         let tool = dir.path().join("fake-login.cmd");
         std::fs::write(
             &tool,
-            "@ping -n 60 127.0.0.1 >NUL
+            "@powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 60 >NUL
 ",
         )
         .unwrap();
@@ -2573,7 +2598,10 @@ mod tests {
         let mut login = LoginProcess { child, tree };
         let deadline = Instant::now() + Duration::from_secs(10);
         while login.tree.active_processes().unwrap() < 2 {
-            assert!(Instant::now() < deadline, "ping never started");
+            assert!(
+                Instant::now() < deadline,
+                "the login wrapper never started its child"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         login.kill();
@@ -2605,7 +2633,7 @@ mod tests {
 #[cfg(test)]
 mod login_tests {
     use super::*;
-    use crossagents_core::{LoginCommand, ModelInfo, SessionUsage};
+    use crossagents_core::{LoginCommand, SessionUsage};
     use crossagents_store_sqlite::SqliteStore;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -3236,7 +3264,7 @@ mod login_tests {
                 .unwrap()
                 .entries
                 .get(&account.id)
-                .is_some_and(|r| !r.loading)
+                .is_some_and(|r| r.loading.is_none())
         })
         .await;
         assert_eq!(
@@ -3273,7 +3301,7 @@ mod login_tests {
                     .unwrap()
                     .entries
                     .get(&account.id)
-                    .is_some_and(|r| !r.loading)
+                    .is_some_and(|r| r.loading.is_none())
             })
             .await;
             assert_eq!(
@@ -3286,6 +3314,36 @@ mod login_tests {
         // A different hub owns a different cache, even with the same account id.
         let (other, _, _other_dir, _) = accounts_with_any(provider.clone()).await;
         assert!(other.offered_models("cursor").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn account_reads_join_the_picker_and_respect_pauses() {
+        let provider = Arc::new(GatedModels {
+            name: "cursor",
+            home: None,
+            status_gate: None,
+            reads: AtomicUsize::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let (accounts, _bus, _dir, account) = accounts_with_any(provider.clone()).await;
+        assert!(accounts.offered_models("cursor").await.is_empty());
+        wait_for(|| provider.reads.load(Ordering::SeqCst) == 1).await;
+        let mut request = Box::pin(accounts.models(&account.id));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut request)
+                .await
+                .is_err()
+        );
+        provider.gate.add_permits(1);
+        let models = tokio::time::timeout(Duration::from_secs(3), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(models[0].id, "work");
+        assert_eq!(accounts.offered_models("cursor").await, ["work"]);
+        accounts.mark_at_risk(&account.id, "paused").await;
+        assert_eq!(accounts.models(&account.id).await.unwrap(), models);
+        assert_eq!(provider.reads.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -3326,7 +3384,7 @@ mod login_tests {
                 .unwrap()
                 .entries
                 .get(&account.id)
-                .is_some_and(|r| !r.loading)
+                .is_some_and(|r| r.loading.is_none())
         })
         .await;
         assert_eq!(accounts.offered_models("cursor").await, ["restored"]);
@@ -3757,7 +3815,7 @@ mod login_tests {
                 vec![
                     "cmd.exe".into(),
                     "/c".into(),
-                    "ping -n 60 127.0.0.1 >nul".into(),
+                    "powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 60 >nul".into(),
                 ]
             } else {
                 vec!["sh".into(), "-c".into(), "sleep 60".into()]

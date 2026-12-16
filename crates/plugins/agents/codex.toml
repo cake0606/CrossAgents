@@ -19,7 +19,7 @@ min_version = "0.100.0"
 verified = ["0.158", "0.166"]
 
 [models]
-# Ask the account's CLI for its catalog; models_cache.json is the offline fallback.
+# Use the account picker cache, refreshing through app-server model/list when stale.
 efforts = ["low", "medium", "high"]
 
 [locate]

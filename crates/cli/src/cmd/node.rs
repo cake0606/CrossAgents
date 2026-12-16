@@ -523,15 +523,8 @@ async fn collect_plugin_snapshots(
             .config(&name)
             .map(|c| c.efforts.clone())
             .unwrap_or_default();
-        let mut efforts_by_model: std::collections::BTreeMap<String, Vec<String>> = models
-            .iter()
-            .filter_map(|m| d.model_efforts(m).map(|e| (m.clone(), e)))
-            .collect();
-        if installed && let Some(accts) = accounts {
-            for (model, levels) in accts.offered_model_efforts(&name).await {
-                efforts_by_model.insert(model, levels);
-            }
-        }
+        let efforts_by_model =
+            crossagents_hub::models::efforts_for(d.as_ref(), accounts, &models).await;
         snapshots.push(PluginSnapshot {
             name,
             installed,

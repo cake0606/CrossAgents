@@ -174,6 +174,10 @@ fn add_session_env(agent_env: &mut Vec<(String, String)>, url: String, token: St
 
 #[async_trait]
 impl SessionSetup for CollabSetup {
+    async fn model_efforts(&self, agent: &Agent, model: &str) -> Option<Vec<String>> {
+        self.accounts.model_efforts_for(agent, model).await
+    }
+
     async fn environment(&self, agent: &Agent) -> Result<Vec<(String, String)>, CoreError> {
         self.agent_env(agent).await
     }

@@ -579,10 +579,18 @@ impl RpcHandler for Handler {
                 }
                 Ok(json!({}))
             }
-            "model/list" => Ok(json!({ "data": [
-                { "id": "mock-codex", "model": "mock-codex", "isDefault": true, "supportedReasoningEfforts": [] },
-                { "id": "mock-codex-mini", "model": "mock-codex-mini", "isDefault": false, "supportedReasoningEfforts": [] }
-            ], "nextCursor": null })),
+            "model/list" if params["cursor"] == "second" => Ok(json!({
+                "data": [{"id":"mock-codex-mini","supportedReasoningEfforts":[]}],
+                "nextCursor": null
+            })),
+            "model/list" => Ok(json!({
+                "data": [
+                    { "id": "mock-codex", "model": "mock-codex", "isDefault": true,
+                      "supportedReasoningEfforts": [{"reasoningEffort":"high"},{"reasoningEffort":"ultra"}] },
+                    { "id": "mock-hidden", "hidden": true }
+                ],
+                "nextCursor": "second"
+            })),
             _ => Err(RpcError::method_not_found(method)),
         }
     }
@@ -595,6 +603,10 @@ pub async fn run() {
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("crossagents-mock-codex"));
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--version") {
+        println!("codex-cli 0.177.3");
+        return;
+    }
     let slow_steer = args
         .iter()
         .position(|arg| arg == "--slow-steer")

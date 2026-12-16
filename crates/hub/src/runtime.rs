@@ -48,6 +48,11 @@ pub trait SessionSetup: Send + Sync {
         self.environment(agent).await
     }
 
+    /// Per-login reasoning levels from the most recent model discovery, if known.
+    async fn model_efforts(&self, _agent: &Agent, _model: &str) -> Option<Vec<String>> {
+        None
+    }
+
     /// How the agent's permission requests are decided: an override of its policy and a
     /// handler (docs/tasks/DOGFOOD.md §7). Also for sessions taken over.
     async fn permissions(
@@ -2963,11 +2968,21 @@ impl Runtime {
         agent.model = model;
         let mut effort = effort;
         if let Some(model_id) = agent.model.as_deref()
+            && let Some(target) = effort
+                .as_deref()
+                .or(from_effort.as_deref())
+                .filter(|s| !s.is_empty())
             && let Ok(resolved) = self.resolve_driver(&agent).await
-            && let Some(allowed) = resolved.driver.model_efforts(model_id)
         {
-            let target = effort.as_deref().or(from_effort.as_deref()).unwrap_or("");
-            if !target.is_empty() && !allowed.iter().any(|a| a.eq_ignore_ascii_case(target)) {
+            let levels = match &self.setup {
+                Some(setup) if !is_remote_agent(&agent) && !resolved.driver.kind().is_acp() => {
+                    setup.model_efforts(&agent, model_id).await
+                }
+                _ => None,
+            };
+            if let Some(allowed) = levels.or_else(|| resolved.driver.model_efforts(model_id))
+                && !allowed.iter().any(|a| a.eq_ignore_ascii_case(target))
+            {
                 effort = Some(String::new());
             }
         }

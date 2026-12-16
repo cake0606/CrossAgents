@@ -140,7 +140,7 @@ impl VendorRegistry {
                             Some(url) => CodexAccounts::with_usage_url(url.clone()),
                             None => CodexAccounts::default(),
                         };
-                        Arc::new(accounts.with_cli(ctx.plugins.config("codex").map(|c| c.cli())))
+                        Arc::new(accounts.with_plugins(ctx.plugins.clone()))
                     })),
                     login_helper: None,
                     acp_command_validator: None,

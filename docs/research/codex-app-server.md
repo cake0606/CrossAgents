@@ -123,6 +123,10 @@
 **换模型。** `turn/start.model` / `effort` 对“本轮及之后”生效，所以 `set_model` 只需记下来、在下一次 `turn/start` 里带上。
 `effort` 可选值按模型不同（`model/list` 的 `supportedReasoningEfforts`），本机账号：`low`/`medium`/`high`/`xhigh`/`max`（`gpt-5.6-terra` 多一个 `ultra`）。
 
+**选择器如何刷新（CrossAgents 实现）。** 桌面端和 CLI 可能共用同一个 `CODEX_HOME`。即使文件刚写入，旧版客户端生成的 `models_cache.json` 也可能缺少新模型。已登录的 codex-native 账号在未手动指定模型列表时会检查写入版本和 `fetched_at`。文件缺失、损坏、为空、超过 5 分钟或写入版本低于当前 CLI 时，按账号的代理和出口策略启动短时 app-server，分页请求 `model/list`。这一步只做握手和查询，不启动对话。CLI 返回的可见模型和顺序决定选择器内容，磁盘数据只为同名模型补充缺失的上下文长度和推理档位。
+
+账号页和插件选择器共享进行中的查询。选择器会先返回现有列表，再从账号更新事件获得新结果。查询成功后 5 分钟内复用结果，失败后至少间隔 1 分钟再试。失败时优先沿用该登录最近 30 分钟内的有效结果，否则回退到本地文件。内存记录不跨 Hub 重启，CrossAgents 不直接改写 Codex 的缓存文件。
+
 **MCP。** `config` 接受任意 config.toml 键（JSON 形式），`{"mcp_servers": {"crossagents": {"command", "args", "env"}}}` 只对这个线程生效。
 实测工具可见、`env` 生效（工具返回 `env:ok`）。但 `approvalPolicy = "never"` 下调用直接失败：
 `MCP tool call requires approval, but approval policy is never`。加 `default_tools_approval_mode = "approve"` 后，

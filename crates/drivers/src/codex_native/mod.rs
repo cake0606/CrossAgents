@@ -6,10 +6,15 @@
 //! persist in Codex's own rollout files, so a suspended session resumes by thread id in a
 //! fresh process. Protocol notes: docs/research/codex-app-server.md.
 
+mod models;
 pub mod wire;
 
+pub use models::{
+    ModelCatalog, cached_model_efforts, cached_models, list_models, parse_model_efforts,
+};
+
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -42,6 +47,7 @@ pub struct CodexNativeDriver {
     /// for a program, which the description finds when a session starts.
     command: Vec<String>,
     models: Vec<String>,
+    default_catalog: Mutex<models::DiskCache>,
     pool: tokio::sync::Mutex<HashMap<ProcessKey, Weak<AppServer>>>,
     /// The CLI the description names, found whenever a process starts (docs/DESIGN.md §9.3).
     cli: Cli,
@@ -69,6 +75,7 @@ impl CodexNativeDriver {
             name: name.into(),
             command,
             models,
+            default_catalog: Mutex::default(),
             pool: tokio::sync::Mutex::default(),
             cli,
         }
@@ -99,7 +106,8 @@ impl CodexNativeDriver {
         {
             return Ok(server);
         }
-        let server = AppServer::spawn(&key, self.command_for(&key), self.owner_of(&key)).await?;
+        let server =
+            AppServer::spawn(&key.env, self.command_for(&key), Some(self.owner_of(&key))).await?;
         pool.insert(key, Arc::downgrade(&server));
         Ok(server)
     }
@@ -214,14 +222,19 @@ impl Driver for CodexNativeDriver {
     fn models(&self) -> Vec<String> {
         if self.models.is_empty() {
             return default_codex_home()
-                .map(|home| cached_models(&home))
+                .map(|home| self.default_catalog.lock().unwrap().read(&home).ids())
                 .unwrap_or_default();
         }
         self.models.clone()
     }
 
     fn model_efforts(&self, model: &str) -> Option<Vec<String>> {
-        default_codex_home().and_then(|home| cached_model_efforts(&home, model))
+        let home = default_codex_home()?;
+        self.default_catalog
+            .lock()
+            .unwrap()
+            .read(&home)
+            .efforts(model)
     }
 
     fn installed(&self) -> bool {
@@ -334,9 +347,9 @@ struct AppServer {
 
 impl AppServer {
     async fn spawn(
-        key: &ProcessKey,
+        env: &[(String, String)],
         command: Vec<String>,
-        owner: String,
+        owner: Option<String>,
     ) -> Result<Arc<Self>, CoreError> {
         let (program, args) = command
             .split_first()
@@ -344,11 +357,11 @@ impl AppServer {
         let launched = launch::launch(LaunchSpec {
             program: PathBuf::from(program),
             args: args.to_vec(),
-            env: key.env.clone(),
+            env: env.to_vec(),
             // Not a session directory: on Windows a process's working directory cannot be
             // deleted, and worker directories come and go. Threads carry their own cwd.
             cwd: std::env::temp_dir(),
-            owner: Some(owner),
+            owner,
             label: "codex app-server".into(),
             ..LaunchSpec::default()
         })
@@ -1171,9 +1184,14 @@ impl DriverSession for CodexSession {
     }
 
     async fn set_model(&self, model: Option<&str>, effort: Option<&str>) -> Result<(), CoreError> {
+        self.check_open()?;
+        let model = match model {
+            Some("") => Some(models::default_model(&self.server, &self.settings.cwd).await?),
+            other => other.map(str::to_owned),
+        };
         let mut next = self.next.lock().expect("next lock");
-        if let Some(model) = model {
-            next.0 = Some(model.to_owned()).filter(|m| !m.is_empty());
+        if model.is_some() {
+            next.0 = model;
         }
         if let Some(effort) = effort {
             next.1 = Some(effort.to_owned()).filter(|e| !e.is_empty());
@@ -1247,64 +1265,6 @@ fn default_codex_home() -> Option<PathBuf> {
     }
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
     Some(PathBuf::from(home).join(".codex"))
-}
-
-/// The models Codex offers in its picker, from the `models_cache.json` it keeps in `home`,
-/// in its priority order.
-pub fn cached_models(home: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(home.join("models_cache.json")) else {
-        return Vec::new();
-    };
-    let Ok(cache) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Vec::new();
-    };
-    let mut models: Vec<(i64, String)> = cache["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|m| m["visibility"].as_str() == Some("list"))
-        .filter_map(|m| {
-            Some((
-                m["priority"].as_i64().unwrap_or(i64::MAX),
-                m["slug"].as_str()?.to_owned(),
-            ))
-        })
-        .collect();
-    models.sort();
-    models.into_iter().map(|(_, slug)| slug).collect()
-}
-
-/// Reasoning effort levels from one `models_cache.json` entry's `supported_reasoning_levels`.
-/// `None` when the cache entry omits the field (older caches), so the plugin's default applies.
-pub fn parse_model_efforts(entry: &serde_json::Value) -> Option<Vec<String>> {
-    let arr = entry.get("supported_reasoning_levels")?.as_array()?;
-    let mut levels = Vec::new();
-    for item in arr {
-        if let Some(effort) = item
-            .get("effort")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let effort = effort.to_ascii_lowercase();
-            if !levels.contains(&effort) {
-                levels.push(effort);
-            }
-        }
-    }
-    Some(levels)
-}
-
-/// Reasoning effort levels `model` takes from `home/models_cache.json`, or `None` when
-/// the cache does not declare them for `model`.
-pub fn cached_model_efforts(home: &Path, model: &str) -> Option<Vec<String>> {
-    let text = std::fs::read_to_string(home.join("models_cache.json")).ok()?;
-    let cache = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-    cache["models"]
-        .as_array()?
-        .iter()
-        .find(|m| m["slug"].as_str() == Some(model))
-        .and_then(parse_model_efforts)
 }
 
 #[cfg(test)]
