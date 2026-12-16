@@ -70,6 +70,8 @@ pub struct PersistedNodeSnapshot {
     #[serde(default)]
     pub plugin_versions: HashMap<String, DateTime<Utc>>,
     #[serde(default)]
+    pub plugin_revisions: HashMap<String, (String, u64)>,
+    #[serde(default)]
     pub full_version: Option<DateTime<Utc>>,
     #[serde(default)]
     pub upload_revision: Option<(String, u64)>,
@@ -526,19 +528,46 @@ impl RemoteNodes {
         if !slot.remote.register().is_some_and(|r| r.epoch == epoch) {
             return Err(CoreError::Conflict("node replaced".into()));
         }
-        upload.observed_at = Some(Utc::now());
+        let receive_now = Utc::now();
+        upload.observed_at = Some(
+            upload
+                .observed_at
+                .map_or(receive_now, |observed| observed.min(receive_now)),
+        );
         self.apply_snapshot(id, upload, None, Some((epoch.to_owned(), revision)))
             .await
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn merge_snapshot(
         &self,
         device_id: &str,
         upload: NodeSnapshotUpload,
         only: Option<&str>,
     ) -> Result<(), CoreError> {
+        self.merge_versioned_snapshot(device_id, upload, only, None)
+            .await
+    }
+
+    pub(crate) async fn merge_versioned_snapshot(
+        &self,
+        device_id: &str,
+        upload: NodeSnapshotUpload,
+        only: Option<&str>,
+        version: Option<(String, u64)>,
+    ) -> Result<(), CoreError> {
         let _merge = self.merge_gate.lock().await;
-        self.apply_snapshot(device_id, upload, only, None).await
+        if let Some((ref epoch, _)) = version {
+            let slot = self.slot_for(device_id).await;
+            if slot
+                .remote
+                .register()
+                .is_some_and(|r| !r.epoch.is_empty() && r.epoch != *epoch)
+            {
+                return Err(CoreError::Conflict("stale node epoch".into()));
+            }
+        }
+        self.apply_snapshot(device_id, upload, only, version).await
     }
 
     async fn apply_snapshot(
@@ -561,35 +590,71 @@ impl RemoteNodes {
         let snap_to_save = {
             let mut snaps = self.snapshots.write().await;
             let entry = snaps.entry(device_id.to_owned()).or_default();
-            if let Some((epoch, revision)) = version {
-                if entry
-                    .upload_revision
-                    .as_ref()
-                    .is_some_and(|(e, r)| e == &epoch && *r >= revision)
-                {
-                    return Ok(());
+            if let Some((ref epoch, revision)) = version {
+                if let Some(name) = only {
+                    if entry
+                        .upload_revision
+                        .as_ref()
+                        .is_some_and(|(e, r)| e == epoch && *r >= revision)
+                        || entry
+                            .plugin_revisions
+                            .get(name)
+                            .is_some_and(|(e, r)| e == epoch && *r >= revision)
+                    {
+                        return Ok(());
+                    }
+                    if entry
+                        .upload_revision
+                        .as_ref()
+                        .is_some_and(|(e, _)| e != epoch)
+                    {
+                        entry.upload_revision = None;
+                        entry.full_version = None;
+                        entry.plugin_versions.clear();
+                        entry.plugin_revisions.clear();
+                        entry.plugins_updated_at = None;
+                        entry.accounts_updated_at = None;
+                    }
+                } else {
+                    if entry
+                        .upload_revision
+                        .as_ref()
+                        .is_some_and(|(e, r)| e == epoch && *r >= revision)
+                    {
+                        return Ok(());
+                    }
+                    if entry
+                        .upload_revision
+                        .as_ref()
+                        .is_none_or(|(e, _)| e != epoch)
+                    {
+                        entry.full_version = None;
+                        entry.plugin_versions.clear();
+                        entry.plugin_revisions.retain(|_, (e, _)| e == epoch);
+                        entry.plugins_updated_at = None;
+                        entry.accounts_updated_at = None;
+                    }
+                    entry.upload_revision = Some((epoch.clone(), revision));
                 }
-                if entry
-                    .upload_revision
-                    .as_ref()
-                    .is_none_or(|(e, _)| e != &epoch)
-                {
-                    entry.full_version = None;
-                    entry.plugin_versions.clear();
-                    entry.plugins_updated_at = None;
-                    entry.accounts_updated_at = None;
-                }
-                entry.upload_revision = Some((epoch, revision));
             }
             if let Some(caps) = &upload.capabilities
-                && entry.plugins_updated_at.is_none_or(|at| at <= now)
+                && (version.is_some() || entry.plugins_updated_at.is_none_or(|at| at <= now))
             {
                 entry.capabilities = caps.clone();
             }
+            let allow_plugins = if version.is_some() {
+                true
+            } else {
+                entry.full_version.is_none_or(|at| at <= now)
+                    && only.is_none_or(|name| {
+                        entry
+                            .plugin_versions
+                            .get(name)
+                            .is_none_or(|at| *at <= now)
+                    })
+            };
             if let Some(plugins) = &upload.plugins
-                && entry.full_version.is_none_or(|at| at <= now)
-                && only
-                    .is_none_or(|name| entry.plugin_versions.get(name).is_none_or(|at| *at <= now))
+                && allow_plugins
             {
                 let mut next: Vec<_> = plugins
                     .iter()
@@ -612,18 +677,36 @@ impl RemoteNodes {
                     })
                     .collect();
                 if let Some(name) = only {
-                    entry.plugin_versions.insert(name.into(), now);
+                    if let Some((ref epoch, revision)) = version {
+                        entry.plugin_versions.remove(name);
+                        entry
+                            .plugin_revisions
+                            .insert(name.into(), (epoch.clone(), revision));
+                    } else {
+                        entry.plugin_versions.insert(name.into(), now);
+                    }
                     next.retain(|p| p.name == name);
                     next.extend(entry.plugins.iter().filter(|p| p.name != name).cloned());
                 } else {
-                    entry.full_version = Some(now);
+                    entry.full_version = Some(entry.full_version.unwrap_or(now).max(now));
                     entry.plugin_versions.retain(|_, at| *at > now);
-                    next.retain(|p| !entry.plugin_versions.contains_key(&p.name));
+                    if let Some((ref epoch, revision)) = version {
+                        entry
+                            .plugin_revisions
+                            .retain(|_, (e, r)| e == epoch && *r > revision);
+                    }
+                    next.retain(|p| {
+                        !entry.plugin_versions.contains_key(&p.name)
+                            && !entry.plugin_revisions.contains_key(&p.name)
+                    });
                     next.extend(
                         entry
                             .plugins
                             .iter()
-                            .filter(|p| entry.plugin_versions.contains_key(&p.name))
+                            .filter(|p| {
+                                entry.plugin_versions.contains_key(&p.name)
+                                    || entry.plugin_revisions.contains_key(&p.name)
+                            })
                             .cloned(),
                     );
                 }
@@ -633,10 +716,10 @@ impl RemoteNodes {
                 updated_plugins = true;
             }
             if let Some(accounts) = &sanitized_accounts
-                && entry.accounts_updated_at.is_none_or(|at| at <= now)
+                && (version.is_some() || entry.accounts_updated_at.is_none_or(|at| at <= now))
             {
                 entry.accounts = accounts.clone();
-                entry.accounts_updated_at = Some(now);
+                entry.accounts_updated_at = Some(entry.accounts_updated_at.unwrap_or(now).max(now));
                 updated_accounts = true;
             }
             entry.clone()
@@ -1675,5 +1758,79 @@ mod snapshot_tests {
             .await
             .unwrap();
         assert!(nodes.plugin_snapshots("test").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delayed_full_snapshot_cannot_overwrite_newer_plugin_refresh() {
+        let nodes = RemoteNodes::new();
+        let mk = |name: &str, model: &str| NodePluginInfo {
+            name: name.into(),
+            installed: true,
+            version: None,
+            driver: None,
+            models: vec![model.into()],
+            efforts: vec![],
+            efforts_by_model: Default::default(),
+        };
+
+        // Single-plugin refresh ran on the node at revision 6 and arrived first.
+        nodes
+            .merge_versioned_snapshot(
+                "test",
+                NodeSnapshotUpload {
+                    plugins: Some(vec![mk("codex", "fresh-model")]),
+                    observed_at: Some(Utc::now()),
+                    ..Default::default()
+                },
+                Some("codex"),
+                Some(("e1".into(), 6)),
+            )
+            .await
+            .unwrap();
+
+        // Earlier full snapshot started at revision 5 arrives later (even with a newer wall clock).
+        nodes
+            .apply_snapshot(
+                "test",
+                NodeSnapshotUpload {
+                    plugins: Some(vec![mk("codex", "stale-model"), mk("claude", "claude-v1")]),
+                    observed_at: Some(Utc::now() + chrono::Duration::seconds(10)),
+                    ..Default::default()
+                },
+                None,
+                Some(("e1".into(), 5)),
+            )
+            .await
+            .unwrap();
+
+        let list = nodes.plugin_snapshots("test").await;
+        assert!(
+            list.iter()
+                .any(|p| p.name == "codex" && p.models == ["fresh-model"]),
+            "stale full snapshot must keep newer single-plugin refresh: {list:?}"
+        );
+        assert!(
+            list.iter()
+                .any(|p| p.name == "claude" && p.models == ["claude-v1"]),
+            "other plugins from the full snapshot still apply: {list:?}"
+        );
+
+        // A genuinely newer full snapshot at revision 7 supersedes revision 6.
+        nodes
+            .apply_snapshot(
+                "test",
+                NodeSnapshotUpload {
+                    plugins: Some(vec![mk("codex", "newest-model")]),
+                    observed_at: Some(Utc::now() - chrono::Duration::seconds(30)),
+                    ..Default::default()
+                },
+                None,
+                Some(("e1".into(), 7)),
+            )
+            .await
+            .unwrap();
+        let list = nodes.plugin_snapshots("test").await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].models, ["newest-model"]);
     }
 }

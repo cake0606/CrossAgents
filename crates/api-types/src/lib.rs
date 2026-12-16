@@ -4255,6 +4255,21 @@ pub struct NodeSnapshotUpload {
     pub observed_at: Option<DateTime<Utc>>,
 }
 
+/// Reply returned by `NodeRpcOp::PluginRefresh`. Carries the node's `(epoch, revision)`
+/// allocated from the same monotonic counter as `POST /v1/node/snapshot` so a delayed full
+/// snapshot cannot overwrite a newer single-plugin refresh. Accepts legacy `Vec<NodePluginInfo>`
+/// from older nodes transparently.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NodePluginRefreshReply {
+    Versioned {
+        plugins: Vec<NodePluginInfo>,
+        epoch: String,
+        revision: u64,
+    },
+    Legacy(Vec<NodePluginInfo>),
+}
+
 /// Reply returned by `NodeRpcOp::TerminalAttach`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeTerminalAttachResponse {

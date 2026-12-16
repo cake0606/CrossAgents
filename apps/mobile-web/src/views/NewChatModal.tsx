@@ -176,8 +176,15 @@ export function NewChatModal({
     }
   }
 
+  const hasUnsavedOrSubmitting =
+    creating || firstMessage.trim().length > 0 || sessionRefs.held.length > 0;
+
   return (
-    <div className="sheet-backdrop" onClick={onClose}>
+    <div
+      className="sheet-backdrop"
+      data-reload-guard={hasUnsavedOrSubmitting ? "true" : undefined}
+      onClick={onClose}
+    >
       <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
         <div className="sheet-head">
           <strong>{browsingDirs ? `浏览目录 · ${nodeDisplayName(nodeId, nodes, hubInfo, fallbackHost)}` : "新建对话"}</strong>

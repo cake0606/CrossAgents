@@ -1,8 +1,25 @@
 import "fake-indexeddb/auto";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { initOffline, read, write, forgetOffline, busy } from "../src/offline.ts";
-import { queue, resume, enqueue, change, active } from "../src/outbox.ts";
+import {
+  initOffline,
+  read,
+  write,
+  forgetOffline,
+  busy,
+  offlineReady,
+  hasUnsentLocalData,
+  purgeRemoteCaches,
+} from "../src/offline.ts";
+import {
+  queue,
+  resume,
+  enqueue,
+  change,
+  active,
+  sendDirect,
+  setOutboxTimeouts,
+} from "../src/outbox.ts";
 import { applyTranscriptEvent, saveTranscriptCacheEntry, loadTranscriptCache } from "../src/store.ts";
 
 globalThis.localStorage = { getItem: () => null, removeItem: () => {} };
@@ -149,4 +166,86 @@ test("late inbox snapshot keeps new, answered and dismissed questions plus unrel
   const merged = mergeQuestions(items,[d,d,{id:"a",status:"answered"},{id:"b",dismissed:true}]);
   assert.deepEqual(merged,[d,{id:"a",status:"answered"},{id:"b",status:"dismissed"},items[2]]);
   assert.equal(items[1].status,"open");
+});
+
+test("purgeRemoteCaches clears server caches while preserving local unsent drafts, files and outbox", async () => {
+  await initOffline("revoke-keep");
+  await write({
+    snapshot: { savedAt: "now", agents: [], questions: [], nodes: [] },
+    avatars: { a: "data:image/png;base64,AA==" },
+    "draft:a": { text: "important local draft" },
+    "files:a": [{ upload: { name: "note.txt", mime: "text/plain", blob: new Blob(["abc"]) } }],
+  });
+  saveTranscriptCacheEntry({ agent: { id: "a" }, turns: [] });
+  await enqueue("b", msg("pending-send"));
+  await until(() => !busy());
+  assert.equal(hasUnsentLocalData(), true);
+
+  await purgeRemoteCaches();
+  await until(() => !busy());
+  assert.equal(read("snapshot"), undefined);
+  assert.equal(read("avatars"), undefined);
+  assert.deepEqual(loadTranscriptCache(), {});
+  assert.equal(read("draft:a").text, "important local draft");
+  assert.equal(read("files:a").length, 1);
+  assert.equal(queue("b").length, 1);
+  assert.equal(hasUnsentLocalData(), true);
+  forgetOffline("revoke-keep");
+});
+
+test("outbox upload timeout resets while progress advances and aborts when stalled", async () => {
+  await initOffline("progress-timeout");
+  setOutboxTimeouts({ ackMs: 80, maxUploadMs: 500 });
+  try {
+    const file = { name: "big.bin", mime: "application/octet-stream", blob: new Blob(["data"]) };
+    await enqueue("a", { client_message_id: "slow-ok", text: "upload", attachments: [file] });
+    resume(
+      link((_, _path, _body, opts) => new Promise((resolve) => {
+        let sent = 0;
+        const iv = setInterval(() => {
+          sent += 100;
+          opts.onProgress?.(sent, 400);
+          if (sent >= 400) {
+            clearInterval(iv);
+            resolve({ status: 200, body: "{}" });
+          }
+        }, 40);
+      })),
+    );
+    // Total upload takes ~160ms (> 80ms ackMs), but steady progress keeps resetting the stall timer.
+    await until(() => queue("a").length === 0);
+
+    // Stalled upload (no progress) must still time out cleanly.
+    await enqueue("a", { client_message_id: "stalled", text: "stuck", attachments: [file] });
+    resume(
+      link((_, _path, _body, opts) => new Promise((_resolve, reject) => {
+        opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      })),
+    );
+    await until(() => queue("a")[0]?.state === "failed" && !active(queue("a")[0]));
+    resume(null);
+  } finally {
+    setOutboxTimeouts({});
+    forgetOffline("progress-timeout");
+  }
+});
+
+test("when IndexedDB is unavailable, enqueue still rejects while sendDirect sends online", async () => {
+  forgetOffline("missing-db");
+  assert.equal(offlineReady(), false);
+  await assert.rejects(enqueue("a", msg("offline-blocked")));
+
+  const sent = [];
+  await sendDirect(
+    link(async (method, path, body) => {
+      sent.push({ method, path, body });
+      return { status: 202, body: "{}" };
+    }),
+    "a",
+    msg("online-direct"),
+  );
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].method, "POST");
+  assert.equal(sent[0].path, "/v1/agents/a/messages");
+  assert.equal(sent[0].body.client_message_id, "online-direct");
 });

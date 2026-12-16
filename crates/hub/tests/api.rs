@@ -3432,3 +3432,213 @@ async fn preview_probes_are_confined_and_skip_obsolete_conversions() {
     t.hub.shutdown();
     let _ = t.hub.wait().await;
 }
+
+#[tokio::test]
+async fn client_message_id_dedup_survives_stop_and_hub_restart() {
+    use crossagents_api_types::{SendMessageResponse, Transcript};
+    use crossagents_core::MessageId;
+
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client_id = MessageId::new();
+
+    let (agent_id, first_msg_id) = {
+        let cfg = HubConfig::new(Paths::new(home.path().to_path_buf()), 0);
+        let hub = crossagents_hub::start(cfg).await.unwrap();
+        let base = format!("http://{}", hub.addr);
+        let created: Agent = http
+            .post(format!("{base}/v1/agents"))
+            .bearer_auth(&hub.token)
+            .json(&json!({
+                "name": "PersistDedup",
+                "plugin": "external",
+                "cwd": work.path().to_string_lossy(),
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let first: SendMessageResponse = http
+            .post(format!("{base}/v1/agents/{}/messages", created.id))
+            .bearer_auth(&hub.token)
+            .json(&json!({
+                "text": "hello once",
+                "client_message_id": client_id,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Stop clears in-memory ClientLog; retrying must still hit SQLite dedup.
+        http.post(format!("{base}/v1/agents/{}/stop", created.id))
+            .bearer_auth(&hub.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        let after_stop: SendMessageResponse = http
+            .post(format!("{base}/v1/agents/{}/messages", created.id))
+            .bearer_auth(&hub.token)
+            .json(&json!({
+                "text": "hello once",
+                "client_message_id": client_id,
+                "now": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_stop.message_id, first.message_id);
+
+        hub.shutdown();
+        let _ = hub.wait().await;
+        (created.id, first.message_id)
+    };
+
+    // Restart hub on the same SQLite store; retrying the same client_message_id must not re-deliver.
+    let cfg = HubConfig::new(Paths::new(home.path().to_path_buf()), 0);
+    let hub = crossagents_hub::start(cfg).await.unwrap();
+    let base = format!("http://{}", hub.addr);
+
+    let after_restart: SendMessageResponse = http
+        .post(format!("{base}/v1/agents/{agent_id}/messages"))
+        .bearer_auth(&hub.token)
+        .json(&json!({
+            "text": "hello once",
+            "client_message_id": client_id,
+            "now": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_restart.message_id, first_msg_id);
+
+    let transcript: Transcript = http
+        .get(format!("{base}/v1/agents/{agent_id}/transcript"))
+        .bearer_auth(&hub.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(transcript.turns.len(), 1);
+
+    hub.shutdown();
+    let _ = hub.wait().await;
+}
+
+#[tokio::test]
+async fn transcript_include_active_returns_running_turn_behind_queued_turns() {
+    use crossagents_api_types::Transcript;
+    use crossagents_core::{EventKind, MessageId, StopReason};
+
+    let t = TestHub::start().await;
+    let agent: Agent = t.create("ActiveQueue").await.json().await.unwrap();
+    let store = t.hub.bus.store();
+
+    let mut msgs = Vec::new();
+    for i in 0..5 {
+        let m = MessageId::new();
+        msgs.push(m);
+        store
+            .append_event(EventKind::AgentInput {
+                id: agent.id,
+                message_id: m,
+                text: format!("turn {i}"),
+                from: Some(crossagents_core::MessageSource::Human),
+                reply_to: None,
+                thread: None,
+                reply_excerpt: None,
+                attachments: vec![],
+                session_refs: vec![],
+                notices: vec![],
+                queued: i > 1,
+                queued_reason: None,
+            })
+            .await
+            .unwrap();
+        if i == 0 {
+            store
+                .append_event(EventKind::AgentTurnStarted {
+                    id: agent.id,
+                    message_id: m,
+                })
+                .await
+                .unwrap();
+            store
+                .append_event(EventKind::AgentTurnCompleted {
+                    id: agent.id,
+                    message_id: m,
+                    stop_reason: StopReason::EndTurn,
+                })
+                .await
+                .unwrap();
+        } else if i == 1 {
+            // Active turn with 3 queued turns after it (> limit=2).
+            store
+                .append_event(EventKind::AgentTurnStarted {
+                    id: agent.id,
+                    message_id: m,
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    let without: Transcript = t
+        .get(&format!(
+            "/v1/agents/{}/transcript?limit=2&slim=true",
+            agent.id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(without.turns.len(), 2);
+    assert_eq!(without.turns[0].message_id, msgs[3]);
+
+    let with_active: Transcript = t
+        .get(&format!(
+            "/v1/agents/{}/transcript?limit=2&slim=true&include_active=true",
+            agent.id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(with_active.turns.len(), 4);
+    assert_eq!(with_active.turns[0].message_id, msgs[1]);
+    assert_eq!(with_active.has_more, Some(true));
+
+    t.hub.shutdown();
+    let _ = t.hub.wait().await;
+}

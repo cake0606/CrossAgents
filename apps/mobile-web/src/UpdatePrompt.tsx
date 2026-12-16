@@ -43,7 +43,7 @@ export function UpdatePrompt() {
   return <aside className="update-prompt" role="status">
     <span>{note || "新版已下载"}</span>
     <button className="chip accent" onClick={() => {
-      if (unsafeToReload() || queue().some(active) || document.querySelector(".composer-upload-head,.preparing")) {
+      if (unsafeToReload() || queue().some(active) || document.querySelector(".composer-upload-head,.preparing,[data-reload-guard='true']")) {
         setNote("有未保存内容或正在发送");
         return;
       }

@@ -31,6 +31,7 @@ import { stepLine } from "./lib/workGroups";
 import { WorkDetails } from "./lib/workDetails";
 import { SessionPeek, TaskSegments, type PeekFacts } from "./SessionPeek";
 import { CENTRE_MACHINE, agentMachine, buildMachineGroups, machineFoldKey, partitionHiddenProjects, projectFoldKey, reorderIds, searchMachineGroups, type SidebarMachine, capped, groupClosed, shortSince, summaryText, type SidebarGroup, type SidebarMember } from "./lib/sidebarTree";
+import { runBatchArchive, undoBatchArchive } from "./lib/projectArchive";
 import { agentMachineKey, cleanAccountLabel, groupAccountsByDevice, isThisMachineNode, normalizeNodeOs, selectNode, sortNodesDeviceFirst, useNodes } from "./nodes";
 import { todoItems, visibleTodos, type TodoItem } from "./lib/todos";
 import { useUnsortedIssues } from "./lessons/unsorted";
@@ -721,10 +722,27 @@ export function Sidebar({ route }: { route: string[] }) {
       flashToast("没有可归档的空闲会话");
       return;
     }
-    await Promise.allSettled(targets.map((a) => api.archiveAgent(a.id, true)));
-    flashToast(`已归档 ${targets.length} 个空闲会话`, () => {
+    const result = await runBatchArchive(
+      everyone,
+      targets.map((a) => a.id),
+      [],
+      (id, archived) => api.archiveAgent(id, archived),
+      (id, archived) => api.archiveWork(id, archived),
+    );
+    if (result.succeededAgentIds.length === 0) {
+      flashToast(`归档空闲会话失败（${result.failedAgentIds.length} 个失败）`);
+      return;
+    }
+    const failNote = result.failedAgentIds.length ? `，${result.failedAgentIds.length} 个失败` : "";
+    flashToast(`已归档 ${result.succeededAgentIds.length} 个空闲会话${failNote}`, () => {
       setToast(null);
-      void Promise.allSettled(targets.map((a) => api.archiveAgent(a.id, false)));
+      void undoBatchArchive(
+        result,
+        (id, archived) => api.archiveAgent(id, archived),
+        (id, archived) => api.archiveWork(id, archived),
+      ).then(({ failedCount }) => {
+        if (failedCount > 0) flashToast(`撤销部分失败（${failedCount} 项未恢复）`);
+      });
     });
   };
   const hideProject = (foldKey: string, name: string) => {
@@ -745,25 +763,45 @@ export function Sidebar({ route }: { route: string[] }) {
       isCentre && workArchive.show && !workArchive.disabled
         ? workList.filter((w) => workProject(w) === group.key)
         : [];
-    await Promise.allSettled([
-      ...targetAgents.map((a) => api.archiveAgent(a.id, true)),
-      ...targetWorks.map((w) => api.archiveWork(w.id, true)),
-    ]);
-    if (targetWorks.length > 0) works.reload();
-    hiddenProjects.add(foldKey);
+    const totalTargets = targetAgents.length + targetWorks.length;
+    const result = await runBatchArchive(
+      everyone,
+      targetAgents.map((a) => a.id),
+      targetWorks.map((w) => w.id),
+      (id, archived) => api.archiveAgent(id, archived),
+      (id, archived) => api.archiveWork(id, archived),
+    );
+    if (result.succeededWorkIds.length > 0) works.reload();
+    const totalFailed = result.failedAgentIds.length + result.failedWorkIds.length;
+    const totalSucceeded = result.succeededAgentIds.length + result.succeededWorkIds.length;
+    if (totalTargets > 0 && totalSucceeded === 0) {
+      flashToast(`归档项目「${group.name}」失败（${totalFailed} 项失败，未隐藏项目）`);
+      return;
+    }
+    const didHide = totalFailed === 0;
+    if (didHide) hiddenProjects.add(foldKey);
     const parts = [
-      targetAgents.length ? `${targetAgents.length} 个会话` : "",
-      targetWorks.length ? `${targetWorks.length} 个工作组` : "",
+      result.succeededAgentIds.length ? `${result.succeededAgentIds.length} 个会话` : "",
+      result.succeededWorkIds.length ? `${result.succeededWorkIds.length} 个工作组` : "",
     ].filter(Boolean);
-    const detail = parts.length ? `（${parts.join("，")}）` : "";
-    flashToast(`已归档并隐藏项目「${group.name}」${detail}`, () => {
+    const detail = parts.length
+      ? `（${parts.join("，")}${totalFailed ? `，${totalFailed} 项失败` : ""}）`
+      : totalFailed
+        ? `（${totalFailed} 项失败）`
+        : "（无待归档会话）";
+    const headline = didHide
+      ? `已归档并隐藏项目「${group.name}」${detail}`
+      : `项目「${group.name}」部分归档${detail}，未隐藏项目`;
+    flashToast(headline, () => {
       setToast(null);
-      hiddenProjects.remove(foldKey);
-      void Promise.allSettled([
-        ...targetAgents.map((a) => api.archiveAgent(a.id, false)),
-        ...targetWorks.map((w) => api.archiveWork(w.id, false)),
-      ]).then(() => {
-        if (targetWorks.length > 0) works.reload();
+      if (didHide) hiddenProjects.remove(foldKey);
+      void undoBatchArchive(
+        result,
+        (id, archived) => api.archiveAgent(id, archived),
+        (id, archived) => api.archiveWork(id, archived),
+      ).then(({ failedCount }) => {
+        if (result.succeededWorkIds.length > 0) works.reload();
+        if (failedCount > 0) flashToast(`撤销部分失败（${failedCount} 项未恢复）`);
       });
     });
   };
@@ -781,12 +819,25 @@ export function Sidebar({ route }: { route: string[] }) {
       isCentre && workArchive.show && !workArchive.disabled
         ? archivedWorks.filter((w) => workProject(w) === groupKey)
         : [];
-    await Promise.allSettled([
-      ...archivedInProject.map((a) => api.archiveAgent(a.id, false)),
-      ...archivedWorksInProject.map((w) => api.archiveWork(w.id, false)),
+    const [agentResults, workResults] = await Promise.all([
+      Promise.allSettled(archivedInProject.map((a) => api.archiveAgent(a.id, false))),
+      Promise.allSettled(archivedWorksInProject.map((w) => api.archiveWork(w.id, false))),
     ]);
-    if (archivedWorksInProject.length > 0) works.reload();
-    flashToast(`已恢复项目「${name}」及 ${archivedInProject.length} 个归档会话`);
+    const restoredAgents = agentResults.filter((r) => r.status === "fulfilled").length;
+    const restoredWorks = workResults.filter((r) => r.status === "fulfilled").length;
+    const failed =
+      agentResults.length - restoredAgents + (workResults.length - restoredWorks);
+    if (restoredWorks > 0) works.reload();
+    const parts = [
+      restoredAgents ? `${restoredAgents} 个会话` : "",
+      restoredWorks ? `${restoredWorks} 个工作组` : "",
+    ].filter(Boolean);
+    const suffix = failed ? `（${failed} 项恢复失败）` : "";
+    flashToast(
+      parts.length
+        ? `已恢复项目「${name}」及 ${parts.join("、")}${suffix}`
+        : `已恢复显示项目「${name}」${suffix}`,
+    );
   };
   const openProjectMenu = (group: SidebarGroup, machineKey: string, foldKey: string) => (e: ReactMouseEvent) => {
     e.preventDefault();

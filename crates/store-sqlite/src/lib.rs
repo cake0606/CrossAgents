@@ -11,11 +11,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use crossagents_core::{
     Account, Agent, AgentClaim, AgentId, AgentKey, AgentProfile, AgentStatus, Candidate,
-    CandidateStatus, CoreError, CouncilRecord, EVENT_SCHEMA_VERSION, Event, EventKind,
-    ExpertiseEntry, HumanItem, IssueRef, Lesson, LessonStatus, MessageId, NameSource, Note,
-    NoteScope, NoticeClass, OutputStream, OwnerKind, PendingNotice, Project, Reminder, Run, RunId,
-    SessionSearchHit, SessionSearchQuery, Store, Task, TaskId, Triage, TriageRecord, TriageStep,
-    UsageOutcome, UsageRecord, Watch,
+    CandidateStatus, ClientDeliveryRecord, CoreError, CouncilRecord, EVENT_SCHEMA_VERSION, Event,
+    EventKind, ExpertiseEntry, HumanItem, IssueRef, Lesson, LessonStatus, MessageId, NameSource,
+    Note, NoteScope, NoticeClass, OutputStream, OwnerKind, PendingNotice, Project, QueuedReason,
+    Reminder, Run, RunId, SessionSearchHit, SessionSearchQuery, Store, Task, TaskId, Triage,
+    TriageRecord, TriageStep, UsageOutcome, UsageRecord, Watch,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -2683,6 +2683,88 @@ impl Store for SqliteStore {
             .map(|d| serde_json::from_str(d).map_err(storage))
             .collect()
     }
+
+    async fn client_delivery(
+        &self,
+        agent: AgentId,
+        client_message_id: MessageId,
+    ) -> Result<Option<ClientDeliveryRecord>, CoreError> {
+        let row: Option<(String, i64, i64, Option<String>, i64)> = sqlx::query_as(
+            "SELECT message_id, unknown, queued, queued_reason, steered
+             FROM client_deliveries
+             WHERE agent_id = ?1 AND client_message_id = ?2",
+        )
+        .bind(agent.to_string())
+        .bind(client_message_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?;
+        row.map(|(message_id, unknown, queued, queued_reason, steered)| {
+            let message_id: MessageId = message_id.parse().map_err(storage)?;
+            let queued_reason: Option<QueuedReason> = queued_reason
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(storage)?;
+            Ok(ClientDeliveryRecord {
+                message_id,
+                unknown: unknown != 0,
+                queued: queued != 0,
+                queued_reason,
+                steered: steered != 0,
+            })
+        })
+        .transpose()
+    }
+
+    async fn record_client_delivery(
+        &self,
+        agent: AgentId,
+        client_message_id: MessageId,
+        record: &ClientDeliveryRecord,
+    ) -> Result<(), CoreError> {
+        const MAX_CLIENT_DELIVERIES_PER_AGENT: i64 = 2048;
+        let reason_json = record
+            .queued_reason
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(storage)?;
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        let agent_s = agent.to_string();
+        sqlx::query(
+            "INSERT OR IGNORE INTO client_deliveries
+             (agent_id, client_message_id, message_id, unknown, queued, queued_reason, steered, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&agent_s)
+        .bind(client_message_id.to_string())
+        .bind(record.message_id.to_string())
+        .bind(i64::from(record.unknown))
+        .bind(i64::from(record.queued))
+        .bind(reason_json)
+        .bind(i64::from(record.steered))
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        sqlx::query(
+            "DELETE FROM client_deliveries
+             WHERE agent_id = ?1
+               AND client_message_id NOT IN (
+                   SELECT client_message_id FROM client_deliveries
+                   WHERE agent_id = ?1
+                   ORDER BY created_at DESC
+                   LIMIT ?2
+               )",
+        )
+        .bind(&agent_s)
+        .bind(MAX_CLIENT_DELIVERIES_PER_AGENT)
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
 }
 
 const MAX_INDEXED_DOC_BYTES: usize = 128 * 1024;
@@ -4761,5 +4843,73 @@ mod tests {
         store.upsert_council(&council).await.unwrap();
         assert_eq!(store.get_council("cnc-1").await.unwrap(), council);
         assert_eq!(store.list_councils(10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn client_delivery_persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let agent = agent("DedupBot");
+        let client_ok = MessageId::new();
+        let msg_ok = MessageId::new();
+        let client_unk = MessageId::new();
+        let msg_unk = MessageId::new();
+
+        {
+            let store = SqliteStore::open(&db).await.unwrap();
+            store.insert_agent(&agent).await.unwrap();
+            assert_eq!(store.client_delivery(agent.id, client_ok).await.unwrap(), None);
+            store
+                .record_client_delivery(
+                    agent.id,
+                    client_ok,
+                    &ClientDeliveryRecord {
+                        message_id: msg_ok,
+                        unknown: false,
+                        queued: true,
+                        queued_reason: Some(QueuedReason::TurnRunning),
+                        steered: false,
+                    },
+                )
+                .await
+                .unwrap();
+            store
+                .record_client_delivery(
+                    agent.id,
+                    client_unk,
+                    &ClientDeliveryRecord {
+                        message_id: msg_unk,
+                        unknown: true,
+                        queued: false,
+                        queued_reason: None,
+                        steered: false,
+                    },
+                )
+                .await
+                .unwrap();
+            store.close().await;
+        }
+
+        let reopened = SqliteStore::open(&db).await.unwrap();
+        assert_eq!(
+            reopened.client_delivery(agent.id, client_ok).await.unwrap(),
+            Some(ClientDeliveryRecord {
+                message_id: msg_ok,
+                unknown: false,
+                queued: true,
+                queued_reason: Some(QueuedReason::TurnRunning),
+                steered: false,
+            })
+        );
+        assert_eq!(
+            reopened.client_delivery(agent.id, client_unk).await.unwrap(),
+            Some(ClientDeliveryRecord {
+                message_id: msg_unk,
+                unknown: true,
+                queued: false,
+                queued_reason: None,
+                steered: false,
+            })
+        );
     }
 }

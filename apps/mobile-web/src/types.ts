@@ -346,6 +346,8 @@ export interface PairingRecord {
   token: string;
   level?: string;
   pairedAt: string;
+  /** Set when the device was revoked while local unsent drafts/outbox remain to be exported. */
+  revoked?: boolean;
 }
 
 export interface InvitePreview {

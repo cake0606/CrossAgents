@@ -1,7 +1,7 @@
 import { clearMedia } from "./media";
 import { retryDelay, wakeAction } from "./lifecycle";
-import { initOffline, read, write } from "./offline";
-import { resume } from "./outbox";
+import { hasUnsentLocalData, initOffline, keys, read, write } from "./offline";
+import { queue, resume } from "./outbox";
 import { TranscriptSync } from "../../shared/transcriptSync";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bell, Gauge, MessageSquare } from "lucide-react";
@@ -10,6 +10,7 @@ import {
   applyAgentEvent,
   applyTranscriptEvent,
   cacheScope,
+  copyText,
   mergeQuestions,
   type QuestionPatch,
   clearPairing,
@@ -17,6 +18,7 @@ import {
   loadPairing,
   loadSnapshot,
   loadTranscriptCache,
+  revokePairingKeepingUnsent,
   saveAvatarCache,
   savePairing,
   saveSnapshot,
@@ -35,6 +37,7 @@ import type {
   HubEvent,
   HubInfo,
   HumanItem,
+  LocalUpload,
   PairingRecord,
   QuotaResponse,
   RemoteNodeInfo,
@@ -548,6 +551,13 @@ export function App() {
       setConnection({ kind: "unpaired" });
       return;
     }
+    if (pairing.revoked) {
+      connectEpochRef.current++;
+      resume(null);
+      void teardown();
+      setConnection({ kind: "revoked", message: "该设备授权已在中心被吊销，请重新扫码配对" });
+      return;
+    }
     void connect(pairing);
     return () => {
       connectEpochRef.current++;
@@ -679,8 +689,40 @@ export function App() {
   }
 
   useEffect(() => {
-    if (connection.kind === "revoked") forget();
-  }, [connection.kind]);
+    if (connection.kind !== "revoked") return;
+    connectEpochRef.current++;
+    resume(null);
+    void teardown();
+    void disableWebPush(transportRef.current).catch(() => {});
+    clearMedia();
+    setHubInfo(undefined);
+    setSnapshotSavedAt(undefined);
+    snapStateRef.current = { agents: [], questions: [], nodes: [] };
+    setSessionStack([]);
+    setNewChatPreset(null);
+    setHighlightQuestionId(undefined);
+    setAgents([]);
+    setQuestions([]);
+    setNodes([]);
+    setQuota(undefined);
+    setProfile(undefined);
+    setAvatarUrls({});
+    avatarUrlsRef.current = {};
+    sessions.clear();
+    lastSeqRef.current = undefined;
+    setTranscripts({});
+
+    if (!hasUnsentLocalData()) {
+      forget();
+      return;
+    }
+    const current = pairingRef.current;
+    if (current && !current.revoked) {
+      const stripped = revokePairingKeepingUnsent(current);
+      pairingRef.current = stripped;
+      setPairing(stripped);
+    }
+  }, [connection.kind, teardown]);
 
   function forget() {
     connectEpochRef.current++;
@@ -722,6 +764,10 @@ export function App() {
     );
   }
 
+  if (connection.kind === "revoked") {
+    return <RevokedRecoveryScreen message={connection.message} onClearAndRepair={forget} />;
+  }
+
   const openQuestions = questions.filter((q) => q.status === "open");
   const isConnected = connection.kind === "connected";
 
@@ -732,16 +778,10 @@ export function App() {
         ? { tone: "warn" as const, text: `中继不可达：${connection.message}`, action: "重试" }
         : connection.kind === "hub_offline"
           ? { tone: "warn" as const, text: connection.message, action: "重连" }
-          : connection.kind === "revoked"
-            ? { tone: "danger" as const, text: connection.message, action: "重新配对" }
-            : null;
+          : null;
 
   const handleBannerAction = () => {
-    if (connection.kind === "revoked") {
-      forget();
-    } else {
-      void connect(pairingRef.current ?? pairing);
-    }
+    void connect(pairingRef.current ?? pairing);
   };
 
   if (openAgentId) {
@@ -919,6 +959,134 @@ export function App() {
           }}
         />
       )}
+    </div>
+  );
+}
+
+function downloadBlob(upload: LocalUpload) {
+  const url = URL.createObjectURL(upload.blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = upload.name || "attachment";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function RevokedRecoveryScreen({
+  message,
+  onClearAndRepair,
+}: {
+  message: string;
+  onClearAndRepair: () => void;
+}) {
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const outboxItems = queue();
+  const drafts = keys("draft:")
+    .map((k) => ({ key: k, agentId: k.slice("draft:".length), value: read<{ text?: string }>(k) }))
+    .filter((d) => Boolean(d.value?.text?.trim()));
+  const stagedFiles = keys("files:").flatMap((k) => {
+    const list = read<Array<{ id?: string; upload: LocalUpload }>>(k) ?? [];
+    return list.map((item, idx) => ({
+      key: `${k}:${item.id ?? idx}`,
+      agentId: k.slice("files:".length),
+      upload: item.upload,
+    }));
+  });
+  const hasAny = outboxItems.length > 0 || drafts.length > 0 || stagedFiles.length > 0;
+
+  async function copy(key: string, text: string) {
+    if (await copyText(text)) {
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1500);
+    }
+  }
+
+  return (
+    <div className="app-shell">
+      <div className="status-banner danger" role="alert">
+        <span className="status-banner-text">{message}</span>
+      </div>
+      <main className="app-main" style={{ padding: "16px", display: "flex", flexDirection: "column", gap: "12px" }}>
+        <section className="card" style={{ padding: "14px", display: "flex", flexDirection: "column", gap: "8px" }}>
+          <strong>设备授权已吊销，连接与远端缓存已立即清除</strong>
+          <p style={{ margin: 0, fontSize: "13px", opacity: 0.85 }}>
+            {hasAny
+              ? "检测到本机仍有仅存本地的未发草稿、待发消息或附件，已暂存保留以便复制或下载备份。确认备份后可清除并重新配对。"
+              : "本机无未发送的草稿或附件，可直接重新扫码配对。"}
+          </p>
+        </section>
+
+        {outboxItems.map((item) => {
+          const id = `send:${item.body.client_message_id}`;
+          return (
+            <section key={id} className="card" style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "8px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                <strong style={{ fontSize: "13px" }}>待发消息（会话 {item.agent.slice(0, 8)}）</strong>
+                {item.body.text && (
+                  <button type="button" className="chip" onClick={() => void copy(id, item.body.text)}>
+                    {copiedKey === id ? "已复制" : "复制文本"}
+                  </button>
+                )}
+              </div>
+              {item.body.text && (
+                <pre style={{ margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "13px" }}>
+                  {item.body.text}
+                </pre>
+              )}
+              {item.body.attachments && item.body.attachments.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+                  {item.body.attachments.map((att, i) => (
+                    <button key={`${id}:att:${i}`} type="button" className="chip" onClick={() => downloadBlob(att)}>
+                      下载附件：{att.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+          );
+        })}
+
+        {drafts.map((d) => (
+          <section key={d.key} className="card" style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "8px" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+              <strong style={{ fontSize: "13px" }}>未发草稿（会话 {d.agentId.slice(0, 8)}）</strong>
+              <button type="button" className="chip" onClick={() => void copy(d.key, d.value?.text ?? "")}>
+                {copiedKey === d.key ? "已复制" : "复制文本"}
+              </button>
+            </div>
+            <pre style={{ margin: 0, whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "13px" }}>
+              {d.value?.text}
+            </pre>
+          </section>
+        ))}
+
+        {stagedFiles.length > 0 && (
+          <section className="card" style={{ padding: "12px", display: "flex", flexDirection: "column", gap: "8px" }}>
+            <strong style={{ fontSize: "13px" }}>待发附件（{stagedFiles.length} 个）</strong>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+              {stagedFiles.map((f) => (
+                <button key={f.key} type="button" className="chip" onClick={() => downloadBlob(f.upload)}>
+                  下载：{f.upload.name}
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        <button
+          type="button"
+          className="primary-btn"
+          onClick={() => {
+            if (!hasAny || confirm("清除后这些本地草稿、待发消息与附件将无法恢复。确定清除并重新配对？")) {
+              onClearAndRepair();
+            }
+          }}
+        >
+          {hasAny ? "清除本机数据并重新配对" : "重新扫码配对"}
+        </button>
+      </main>
     </div>
   );
 }

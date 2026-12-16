@@ -11,10 +11,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use crossagents_core::{
     Agent, AgentId, AgentKey, AgentStatus, AttachmentSupport, Capabilities, CarriedNotice,
-    CoreError, DeliveryState, DeliveryStatus, DiffSource, DriverSession, EXTERNAL_PLUGIN, Envelope,
-    EventBus, EventKind, McpServerSpec, MessageId, MessageSource, NameSource, NoticeClass,
-    OutputStream, PendingNotice, PermissionPolicy, Prompt, QueuedReason, SessionEvent,
-    SessionEventKind, SessionSpec, StopReason, Store, validate_agent_name,
+    ClientDeliveryRecord, CoreError, DeliveryState, DeliveryStatus, DiffSource, DriverSession,
+    EXTERNAL_PLUGIN, Envelope, EventBus, EventKind, McpServerSpec, MessageId, MessageSource,
+    NameSource, NoticeClass, OutputStream, PendingNotice, PermissionPolicy, Prompt, QueuedReason,
+    SessionEvent, SessionEventKind, SessionSpec, StopReason, Store, validate_agent_name,
 };
 use crossagents_plugins::PluginRegistry;
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -1870,7 +1870,7 @@ impl Runtime {
     ) -> Result<Delivery, SteerFailure> {
         self.note_send(key, &envelope).await;
         let stored = self.store().get_agent(key).await?;
-        let claim = self.claim_client(stored.id, client_message_id).await;
+        let claim = self.claim_client(stored.id, client_message_id).await?;
         let claimed = match claim {
             ClientClaim::Repeat(delivery) => return Ok(delivery),
             ClientClaim::RepeatUnknown(message_id) => {
@@ -2056,16 +2056,24 @@ impl Runtime {
     }
 
     /// The delivery a repeat of `client` already got, or the first claim on that id.
-    async fn claim_client(&self, agent: AgentId, client: Option<MessageId>) -> ClientClaim {
+    /// Falls back to persisted `client_deliveries` so retries after agent `stop()` or hub
+    /// restart never re-deliver a message that was already accepted.
+    async fn claim_client(
+        &self,
+        agent: AgentId,
+        client: Option<MessageId>,
+    ) -> Result<ClientClaim, CoreError> {
         let Some(client) = client else {
-            return ClientClaim::First(None);
+            return Ok(ClientClaim::First(None));
         };
         loop {
             let mut clients = self.clients.lock().await;
             match clients.get(agent, client) {
-                Some(ClientEntry::Done(delivery)) => return ClientClaim::Repeat(delivery.clone()),
+                Some(ClientEntry::Done(delivery)) => {
+                    return Ok(ClientClaim::Repeat(delivery.clone()));
+                }
                 Some(ClientEntry::Unknown(message_id)) => {
-                    return ClientClaim::RepeatUnknown(*message_id);
+                    return Ok(ClientClaim::RepeatUnknown(*message_id));
                 }
                 Some(ClientEntry::Pending(wait)) => {
                     let wait = wait.clone();
@@ -2077,7 +2085,37 @@ impl Runtime {
                 None => {
                     let wait = Arc::new(Notify::new());
                     clients.pending(agent, client, wait.clone());
-                    return ClientClaim::First(Some((client, wait)));
+                    drop(clients);
+                    match self.store().client_delivery(agent, client).await {
+                        Ok(Some(rec)) => {
+                            if rec.unknown {
+                                let mut clients = self.clients.lock().await;
+                                clients.settle(agent, client, Settled::Unknown(rec.message_id));
+                                drop(clients);
+                                wait.notify_waiters();
+                                return Ok(ClientClaim::RepeatUnknown(rec.message_id));
+                            }
+                            let delivery = Delivery {
+                                message_id: rec.message_id,
+                                queued: rec.queued,
+                                queued_reason: rec.queued_reason,
+                                steered: rec.steered,
+                            };
+                            let mut clients = self.clients.lock().await;
+                            clients.settle(agent, client, Settled::Delivery(&delivery));
+                            drop(clients);
+                            wait.notify_waiters();
+                            return Ok(ClientClaim::Repeat(delivery));
+                        }
+                        Ok(None) => return Ok(ClientClaim::First(Some((client, wait)))),
+                        Err(err) => {
+                            let mut clients = self.clients.lock().await;
+                            clients.settle(agent, client, Settled::Nothing);
+                            drop(clients);
+                            wait.notify_waiters();
+                            return Err(err);
+                        }
+                    }
                 }
             }
         }
@@ -2094,10 +2132,32 @@ impl Runtime {
         let Some((client, wait)) = claimed else {
             return;
         };
+        let persisted = match settled {
+            Settled::Delivery(d) => Some(ClientDeliveryRecord {
+                message_id: d.message_id,
+                unknown: false,
+                queued: d.queued,
+                queued_reason: d.queued_reason,
+                steered: d.steered,
+            }),
+            Settled::Unknown(message_id) => Some(ClientDeliveryRecord {
+                message_id,
+                unknown: true,
+                queued: false,
+                queued_reason: None,
+                steered: false,
+            }),
+            Settled::Nothing => None,
+        };
+        if let Some(rec) = persisted
+            && let Err(err) = self.store().record_client_delivery(agent, client, &rec).await
+        {
+            tracing::warn!(%agent, %client, error = %err, "cannot persist client delivery record");
+        }
         let mut clients = self.clients.lock().await;
         clients.settle(agent, client, settled);
         drop(clients);
-        wait.notify_one();
+        wait.notify_waiters();
     }
 
     /// Records a notice, then wakes only when its class says to.
@@ -2204,7 +2264,7 @@ impl Runtime {
         queued_reason: Option<QueuedReason>,
     ) -> Result<Delivery, CoreError> {
         let stored = self.store().get_agent(key).await?;
-        let claimed = match self.claim_client(stored.id, client_message_id).await {
+        let claimed = match self.claim_client(stored.id, client_message_id).await? {
             ClientClaim::Repeat(delivery) => return Ok(delivery),
             ClientClaim::RepeatUnknown(_) => {
                 return Err(CoreError::OutcomeUnknown(UNKNOWN_REPEAT.into()));

@@ -1,4 +1,4 @@
-import { read, write, forgetOffline } from "./offline.ts";
+import { read, write, forgetOffline, purgeRemoteCaches } from "./offline.ts";
 import { activeTurnIndex, rememberRead, findTool, mergeOutput } from "../../shared/transcriptSync.ts";
 import type {
   Agent,
@@ -68,6 +68,21 @@ export function clearPairing(): void {
   localStorage.removeItem(AVATARS_KEY);
   localStorage.removeItem(TRANSCRIPTS_KEY);
   localStorage.removeItem(COLLAPSED_KEY);
+}
+
+/**
+ * Immediately wipes credentials and cached remote state on device revocation while retaining
+ * the revoked pairing scope so local-only drafts, attachments, and outbox entries can still be
+ * viewed/copied/exported until the user explicitly clears them.
+ */
+export function revokePairingKeepingUnsent(record: PairingRecord): PairingRecord {
+  const stripped: PairingRecord = { ...record, token: "", revoked: true };
+  savePairing(stripped);
+  localStorage.removeItem(SNAPSHOT_KEY);
+  localStorage.removeItem(AVATARS_KEY);
+  localStorage.removeItem(TRANSCRIPTS_KEY);
+  void purgeRemoteCaches();
+  return stripped;
 }
 
 export function loadSnapshot(): CachedSnapshot | null {

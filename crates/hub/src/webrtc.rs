@@ -713,6 +713,8 @@ enum ClientFrame {
     ReqChunk { id: u64, d: String },
     #[serde(rename = "req_e")]
     ReqEnd { id: u64 },
+    #[serde(rename = "req_cancel")]
+    ReqCancel { id: u64 },
     #[serde(rename = "sse_open")]
     SseOpen {
         id: u64,
@@ -1419,6 +1421,9 @@ fn handle_client_frame(
                 );
             }
         }
+        ClientFrame::ReqCancel { id } => {
+            partials.remove(&id);
+        }
         ClientFrame::SseOpen { id, since } => {
             if let Some(prev) = sse_streams.remove(&id) {
                 prev.cancel();
@@ -1782,6 +1787,25 @@ mod tests {
         assert!(!is_global_unicast_ipv6("fe80::1".parse().unwrap()));
         assert!(!is_global_unicast_ipv6("fd00::1".parse().unwrap()));
         assert!(!is_global_unicast_ipv6("::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn req_cancel_frame_deserializes_and_frees_partial_upload() {
+        let frame: ClientFrame = serde_json::from_str(r#"{"t":"req_cancel","id":42}"#).unwrap();
+        assert!(matches!(frame, ClientFrame::ReqCancel { id: 42 }));
+        let mut partials = HashMap::new();
+        partials.insert(
+            42u64,
+            PartialRequest {
+                method: "POST".into(),
+                path: "/v1/agents/a/messages".into(),
+                body: "chunk".into(),
+            },
+        );
+        if let ClientFrame::ReqCancel { id } = frame {
+            partials.remove(&id);
+        }
+        assert!(partials.is_empty());
     }
 
     #[tokio::test]

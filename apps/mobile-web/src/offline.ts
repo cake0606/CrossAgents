@@ -7,6 +7,7 @@ let revision = 0;
 let pending = 0;
 const unsaved = new Set<string>();
 export const unsafeToReload = () => pending > 0 || unsaved.size > 0;
+export const offlineReady = () => Boolean(db);
 export const busy = () => pending > 0;
 export const version = () => revision;
 export function subscribe(cb: () => void) {
@@ -61,6 +62,26 @@ export function forgetOffline(device?: string) {
 }
 export const read = <T>(key: string) => memory.get(key) as T | undefined;
 export const keys = (prefix: string) => Array.from(memory.keys()).filter(k => k.startsWith(prefix));
+
+/** True when any local-only user input (draft text, staged attachments, or outbox) is stored. */
+export const hasUnsentLocalData = () =>
+  keys("draft:").length > 0 || keys("files:").length > 0 || keys("send:").length > 0;
+
+/**
+ * Deletes remote server caches (`snapshot`, `avatars`, `recent`, `chat:*`) while preserving
+ * local-only user inputs (`draft:*`, `files:*`, `send:*`). Used on device revocation so
+ * server data is wiped immediately without destroying unsent local drafts before export.
+ */
+export async function purgeRemoteCaches() {
+  const changes: Record<string, undefined> = {
+    snapshot: undefined,
+    avatars: undefined,
+    recent: undefined,
+  };
+  for (const key of keys("chat:")) changes[key] = undefined;
+  await write(changes);
+  notify();
+}
 
 // Cache writes are visible synchronously when switching screens. Durable actions (enqueue,
 // claim and acknowledge) become visible only after the entire transaction commits.

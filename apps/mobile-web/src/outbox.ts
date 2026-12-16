@@ -60,22 +60,140 @@ async function encodeFiles(files: LocalUpload[], signal: AbortSignal) {
   const encoded: AttachmentUpload[] = [];
   for (const {name,mime,blob} of files) {
     signal.throwIfAborted();
-    const data = await new Promise<string>((resolve,reject) => {
-      const reader = new FileReader();
-      const abort = () => reader.abort();
-      signal.addEventListener("abort",abort,{once:true});
-      reader.onloadend = () => signal.removeEventListener("abort",abort);
-      reader.onabort = () => reject(new Error("上传已取消"));
-      reader.onerror = () => reject(new Error("无法读取附件 " + name));
-      reader.onload = () => {
-        const url = String(reader.result);
-        resolve(url.slice(url.indexOf(",")+1));
-      };
-      reader.readAsDataURL(blob);
-    });
+    let data: string;
+    if (typeof FileReader !== "undefined") {
+      data = await new Promise<string>((resolve,reject) => {
+        const reader = new FileReader();
+        const abort = () => reader.abort();
+        signal.addEventListener("abort",abort,{once:true});
+        reader.onloadend = () => signal.removeEventListener("abort",abort);
+        reader.onabort = () => reject(new Error("上传已取消"));
+        reader.onerror = () => reject(new Error("无法读取附件 " + name));
+        reader.onload = () => {
+          const url = String(reader.result);
+          resolve(url.slice(url.indexOf(",")+1));
+        };
+        reader.readAsDataURL(blob);
+      });
+    } else {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      signal.throwIfAborted();
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      data = btoa(bin);
+    }
     encoded.push({name,mime,data});
   }
   return encoded;
+}
+
+export const ACK_TIMEOUT_MS = 120_000;
+export const MAX_UPLOAD_MS = 600_000;
+
+let timeouts = { ackMs: ACK_TIMEOUT_MS, maxUploadMs: MAX_UPLOAD_MS };
+/** Test hook for overriding stall/ACK and max upload timeouts. */
+export function setOutboxTimeouts(next: Partial<{ ackMs: number; maxUploadMs: number }>) {
+  timeouts = {
+    ackMs: next.ackMs ?? ACK_TIMEOUT_MS,
+    maxUploadMs: next.maxUploadMs ?? MAX_UPLOAD_MS,
+  };
+}
+
+/**
+ * Posts a message payload with a progress-aware stall/ACK timeout:
+ * - While attachment bytes keep advancing (`sent > lastSent`), the idle timer resets up to
+ *   `maxUploadMs` (600 s, matching iroh's upload budget for 40 MiB attachments).
+ * - Once upload finishes (or for text-only sends), waits up to `ackMs` (120 s) for the Hub ACK.
+ */
+async function postWithProgressTimeout(
+  transport: HubTransport,
+  agent: string,
+  body: Record<string, unknown>,
+  controller: AbortController,
+  hasAttachments: boolean,
+  onProgress?: (sent: number, total: number) => void,
+) {
+  let stallTimer: ReturnType<typeof setTimeout> | undefined;
+  let capTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastSent = -1;
+  let rejectTimeout: ((err: Error) => void) | undefined;
+
+  const armStall = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      controller.abort();
+      rejectTimeout?.(new Error("等待确认超时"));
+    }, timeouts.ackMs);
+  };
+
+  try {
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      rejectTimeout = reject;
+      armStall();
+      if (hasAttachments) {
+        capTimer = setTimeout(() => {
+          controller.abort();
+          reject(new Error("上传超时，请重试"));
+        }, timeouts.maxUploadMs);
+      }
+    });
+
+    return await Promise.race([
+      transport.request("POST", "/v1/agents/" + encodeURIComponent(agent) + "/messages", body, {
+        signal: controller.signal,
+        onProgress(sent, total) {
+          if (sent > lastSent) {
+            lastSent = sent;
+            armStall();
+          }
+          onProgress?.(sent, total);
+        },
+      }),
+      timeoutPromise,
+    ]);
+  } finally {
+    clearTimeout(stallTimer);
+    clearTimeout(capTimer);
+  }
+}
+
+/**
+ * Online-only direct send fallback used when browser IndexedDB storage is unavailable
+ * (e.g. private browsing / quota failure) so live messaging is not hard-blocked.
+ */
+export async function sendDirect(transport: HubTransport, agent: string, payload: Payload) {
+  const controller = new AbortController();
+  uploads.set(agent, controller);
+  try {
+    const { attachments, ...rest } = payload;
+    if (attachments?.length) {
+      progress.set(agent, { sent: 0, total: 1 });
+      notify();
+    }
+    const body = attachments
+      ? { ...rest, attachments: await encodeFiles(attachments, controller.signal) }
+      : rest;
+    const result = await postWithProgressTimeout(
+      transport,
+      agent,
+      body,
+      controller,
+      Boolean(attachments?.length),
+      (sent, total) => {
+        if (attachments?.length) {
+          progress.set(agent, { sent, total });
+          notify();
+        }
+      },
+    );
+    if (result.status < 200 || result.status >= 300) {
+      throw new Error(extractErrorMessage(result.status, result.body));
+    }
+  } finally {
+    uploads.delete(agent);
+    progress.delete(agent);
+    notify();
+  }
 }
 
 // Keep one FIFO per agent. A crash after the claim is ambiguous. Only the user may
@@ -88,7 +206,6 @@ async function drain(agent: string) {
   running.set(agent, entry);
   const id = key(entry);
   const claim: Entry = { ...entry, state: "sending" };
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     if (!await write({ [id]: claim }, true, {key:id, state:"waiting"})) {
       if (read(id) === entry) entry.error = "本机存储不可用，尚未发送";
@@ -112,20 +229,19 @@ async function drain(agent: string) {
       await write({ [id]: entry }, true, {key:id,state:"sending"});
       return;
     }
-    const result = await Promise.race([
-      transport.request("POST", "/v1/agents/" + encodeURIComponent(agent) + "/messages", body, {
-        signal: controller.signal,
-        onProgress(sent, total) {
-          if (running.get(agent) === entry && entry.body.attachments) {
-            progress.set(agent, { sent, total });
-            notify();
-          }
-        },
-      }),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => { controller.abort(); reject(new Error("等待确认超时")); }, 120000);
-      }),
-    ]);
+    const result = await postWithProgressTimeout(
+      transport,
+      agent,
+      body,
+      controller,
+      Boolean(attachments?.length),
+      (sent, total) => {
+        if (running.get(agent) === entry && entry.body.attachments) {
+          progress.set(agent, { sent, total });
+          notify();
+        }
+      },
+    );
     if (read(id) !== claim) return;
     if (result.status < 200 || result.status >= 300) throw new Error(extractErrorMessage(result.status, result.body));
     if (!await write({ [id]: undefined }, true, {key:id,state:"sending"})) throw new Error("已发送，本地记录清理失败");
@@ -135,7 +251,6 @@ async function drain(agent: string) {
       await write({ [id]: { ...claim, state: "failed", error } }, true, {key:id,state:"sending"});
     }
   } finally {
-    clearTimeout(timer);
     uploads.delete(agent);
     running.delete(agent);
     progress.delete(agent);

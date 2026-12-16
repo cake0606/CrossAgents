@@ -1,6 +1,6 @@
 import { useGestures } from "../gestures";
-import { read, write, subscribe, version } from "../offline";
-import { cancelUpload, active, enqueue, change, queue, progress } from "../outbox";
+import { offlineReady, read, write, subscribe, version } from "../offline";
+import { cancelUpload, active, enqueue, change, queue, progress, sendDirect } from "../outbox";
 import { sessionCatalog } from "../../../shared/modelCatalog";
 import { useSyncExternalStore, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -486,14 +486,21 @@ export function SessionScreen({
       const busy = !!transport && transcript?.delivery?.state === "turn";
       const steer = busy && transcript?.capabilities?.steer && mode === "auto";
       const images = photos.every(p => p.upload.mime.startsWith("image/"));
-      await enqueue(agentId, {
+      const payload = {
         text: text || (photos.length ? images ? "请查看这张图片。" : "请查看我发送的附件。" : ""),
         ...(steer ? { steer: true } : {}),
         ...(busy && mode === "now" ? { now: true } : {}),
         ...(photos.length ? { attachments: photos.map(p => p.upload) } : {}),
         ...(refInputs.length ? { session_refs: refInputs } : {}),
         client_message_id: crypto.randomUUID(),
-      });
+      };
+      if (offlineReady()) {
+        await enqueue(agentId, payload);
+      } else if (transport && !transport.isClosed()) {
+        await sendDirect(transport, agentId, payload);
+      } else {
+        throw new Error("浏览器离线存储不可用，且当前未连接中心，无法暂存待发消息");
+      }
       setMode("auto");
       setDraft("");
       setPhotos([]);
@@ -846,7 +853,7 @@ export function SessionScreen({
           </div>
         </div>
       ) : (
-        <div className="composer-dock">
+        <div className="composer-dock" data-reload-guard={sending ? "true" : undefined}>
           {mention.menu}
           <div className="composer-box">
             <HeldSessionRefs

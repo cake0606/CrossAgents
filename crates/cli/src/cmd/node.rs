@@ -15,8 +15,8 @@ use crossagents_api_types::{
     CliInstallAccepted, EgressCandidatesResponse, ListNodesResponse, ListTerminalsResponse,
     NodeChatWorktreeResponse, NodeCheckSpec, NodeEditFileRequest, NodeEditFileResponse,
     NodeExecRequest, NodeExecResponse, NodeFileEntry, NodeListFilesRequest, NodeListFilesResponse,
-    NodePluginInfo, NodeReadFileRequest, NodeReadFileResponse, NodeRpcCall, NodeRpcOp,
-    NodeRpcReply, NodeRunChecksConfig, NodeSearchFilesRequest, NodeSearchFilesResponse,
+    NodePluginInfo, NodePluginRefreshReply, NodeReadFileRequest, NodeReadFileResponse, NodeRpcCall,
+    NodeRpcOp, NodeRpcReply, NodeRunChecksConfig, NodeSearchFilesRequest, NodeSearchFilesResponse,
     NodeSearchMatch, NodeSnapshotUpload, NodeTerminalAttachResponse, NodeWorkspaceOp,
     NodeWorkspaceSynced, NodeWriteFileRequest, NodeWriteFileResponse, TerminalFrame,
     TerminalInputResponse,
@@ -1236,9 +1236,17 @@ async fn execute_op_with_runtime(rt: &Arc<NodeRuntime>, op: NodeRpcOp) -> NodeRp
 
         // --- Plugins ---
         NodeRpcOp::PluginRefresh { plugin } => {
+            let revision = rt
+                .revision
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
             let snapshots =
                 collect_plugin_snapshots(&rt.plugins, Some(&rt.accounts), plugin.as_deref()).await;
-            to_reply(Ok(snapshots_to_node_plugins(&snapshots)))
+            to_reply(Ok(NodePluginRefreshReply::Versioned {
+                plugins: snapshots_to_node_plugins(&snapshots),
+                epoch: rt.epoch.clone(),
+                revision,
+            }))
         }
         NodeRpcOp::PluginInstall { plugin, upgrade } => {
             to_reply(run_node_plugin_install(rt, &plugin, upgrade).await)

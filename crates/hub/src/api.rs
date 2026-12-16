@@ -1481,6 +1481,8 @@ struct TranscriptQuery {
     before: Option<MessageId>,
     #[serde(default)]
     slim: Option<bool>,
+    #[serde(default)]
+    include_active: Option<bool>,
 }
 
 /// Rebuilds the agent's conversation from its stored events.
@@ -1498,9 +1500,10 @@ async fn transcript(
     let head = state.store().latest_event_seq().await?;
     let mut fold = fold_agent(&state, agent.id).await?;
     let slim = query.slim.unwrap_or(false);
+    let include_active = query.include_active.unwrap_or(false);
     let paginated = query.limit.is_some() || query.before.is_some() || slim;
     let (total_turns, has_more) = if paginated {
-        let (total, more) = fold.slice_turns(query.limit, query.before, slim);
+        let (total, more) = fold.slice_turns(query.limit, query.before, slim, include_active);
         (Some(total), Some(more))
     } else {
         (None, None)
@@ -2793,9 +2796,9 @@ async fn refresh_plugins(
         let node_id = info.id.clone();
         let plugin_filter = query.plugin.clone();
         tokio::spawn(async move {
-            if let Ok(plugins) = state_bg
+            if let Ok(reply) = state_bg
                 .remote_nodes
-                .call::<Vec<crossagents_api_types::NodePluginInfo>>(
+                .call::<crossagents_api_types::NodePluginRefreshReply>(
                     &node_id,
                     crossagents_api_types::NodeRpcOp::PluginRefresh {
                         plugin: plugin_filter.clone(),
@@ -2804,9 +2807,19 @@ async fn refresh_plugins(
                 )
                 .await
             {
+                let (plugins, version) = match reply {
+                    crossagents_api_types::NodePluginRefreshReply::Versioned {
+                        plugins,
+                        epoch,
+                        revision,
+                    } => (plugins, Some((epoch, revision))),
+                    crossagents_api_types::NodePluginRefreshReply::Legacy(plugins) => {
+                        (plugins, None)
+                    }
+                };
                 let _ = state_bg
                     .remote_nodes
-                    .merge_snapshot(
+                    .merge_versioned_snapshot(
                         &node_id,
                         crossagents_api_types::NodeSnapshotUpload {
                             plugins: Some(plugins),
@@ -2814,6 +2827,7 @@ async fn refresh_plugins(
                             ..Default::default()
                         },
                         plugin_filter.as_deref(),
+                        version,
                     )
                     .await;
                 if let Some(name) = plugin_filter {

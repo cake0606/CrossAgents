@@ -40,6 +40,7 @@ impl Fold {
         limit: Option<usize>,
         before: Option<MessageId>,
         slim: bool,
+        include_active: bool,
     ) -> (usize, bool) {
         let total = self.turns.len();
         let end = match before {
@@ -50,10 +51,24 @@ impl Fold {
                 .unwrap_or(0),
             None => total,
         };
-        let start = match limit {
+        let mut start = match limit {
             Some(n) => end.saturating_sub(n),
             None => 0,
         };
+        if include_active
+            && before.is_none()
+            && let Some(active_idx) = self
+                .current
+                .and_then(|id| self.turns.iter().position(|t| t.message_id == id))
+                .or_else(|| {
+                    self.turns
+                        .iter()
+                        .rposition(|t| t.started_at.is_some() && t.completed_at.is_none())
+                })
+            && active_idx < start
+        {
+            start = active_idx;
+        }
         if end < self.turns.len() {
             self.turns.truncate(end);
         }
@@ -838,7 +853,7 @@ mod tests {
         };
 
         let mut latest = build_fold();
-        let (total, has_more) = latest.slice_turns(Some(2), None, true);
+        let (total, has_more) = latest.slice_turns(Some(2), None, true, false);
         assert_eq!(total, 5);
         assert!(has_more);
         assert_eq!(latest.turns.len(), 2);
@@ -859,14 +874,14 @@ mod tests {
         }
 
         let mut older = build_fold();
-        let (total2, has_more2) = older.slice_turns(Some(2), Some(msgs[3]), true);
+        let (total2, has_more2) = older.slice_turns(Some(2), Some(msgs[3]), true, false);
         assert_eq!(total2, 5);
         assert!(has_more2);
         assert_eq!(older.turns[0].message_id, msgs[1]);
         assert_eq!(older.turns[1].message_id, msgs[2]);
 
         let mut oldest = build_fold();
-        let (_, has_more3) = oldest.slice_turns(Some(5), Some(msgs[1]), false);
+        let (_, has_more3) = oldest.slice_turns(Some(5), Some(msgs[1]), false, false);
         assert!(!has_more3);
         assert_eq!(oldest.turns.len(), 1);
         assert_eq!(oldest.turns[0].message_id, msgs[0]);
@@ -875,5 +890,64 @@ mod tests {
         let (out, det) = full.take_tool_call("tc-3").expect("tool call found");
         assert_eq!(out.as_deref(), Some("huge output 3"));
         assert!(det.is_none());
+    }
+
+    #[test]
+    fn slice_turns_include_active_preserves_running_turn_behind_long_queue() {
+        let id = AgentId::new();
+        let mut fold = Fold::default();
+        let mut seq = 1u64;
+        let mut msgs = Vec::new();
+        for i in 0..16 {
+            let m = MessageId::new();
+            msgs.push(m);
+            fold.push(&ev(
+                seq,
+                EventKind::AgentInput {
+                    id,
+                    message_id: m,
+                    text: format!("msg {i}"),
+                    from: Some(MessageSource::Human),
+                    reply_to: None,
+                    thread: None,
+                    reply_excerpt: None,
+                    attachments: vec![],
+                    session_refs: vec![],
+                    notices: vec![],
+                    queued: i > 2,
+                    queued_reason: None,
+                },
+            ));
+            seq += 1;
+            if i < 2 {
+                fold.push(&ev(
+                    seq,
+                    EventKind::AgentTurnStarted { id, message_id: m },
+                ));
+                seq += 1;
+                fold.push(&ev(
+                    seq,
+                    EventKind::AgentTurnCompleted {
+                        id,
+                        message_id: m,
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ));
+                seq += 1;
+            } else if i == 2 {
+                // Active turn followed by 13 queued inputs (exceeds limit=12).
+                fold.push(&ev(
+                    seq,
+                    EventKind::AgentTurnStarted { id, message_id: m },
+                ));
+                seq += 1;
+            }
+        }
+
+        let (total, has_more) = fold.slice_turns(Some(12), None, true, true);
+        assert_eq!(total, 16);
+        assert!(has_more);
+        assert_eq!(fold.turns.first().unwrap().message_id, msgs[2]);
+        assert_eq!(fold.turns.len(), 14);
     }
 }

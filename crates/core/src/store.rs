@@ -7,7 +7,7 @@ use crate::account::{Account, EgressRecord};
 use crate::claim::AgentClaim;
 use crate::council::CouncilRecord;
 use crate::error::CoreError;
-use crate::event::{Event, EventKind};
+use crate::event::{Event, EventKind, QueuedReason};
 use crate::expertise::{
     Candidate, CandidateStatus, ExpertiseEntry, OwnerKind, UsageOutcome, UsageRecord,
 };
@@ -745,4 +745,37 @@ pub trait Store: Send + Sync {
         let _ = limit;
         Ok(Vec::new())
     }
+
+    /// Looks up a previously settled send for `(agent, client_message_id)` so retries across
+    /// agent stops and hub restarts do not deliver a duplicate turn.
+    async fn client_delivery(
+        &self,
+        agent: AgentId,
+        client_message_id: MessageId,
+    ) -> Result<Option<ClientDeliveryRecord>, CoreError> {
+        let _ = (agent, client_message_id);
+        Ok(None)
+    }
+
+    /// Persists the outcome of a settled `(agent, client_message_id)` send.
+    async fn record_client_delivery(
+        &self,
+        agent: AgentId,
+        client_message_id: MessageId,
+        record: &ClientDeliveryRecord,
+    ) -> Result<(), CoreError> {
+        let _ = (agent, client_message_id, record);
+        Ok(())
+    }
+}
+
+/// Persisted idempotency record for a settled `client_message_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientDeliveryRecord {
+    pub message_id: MessageId,
+    /// The write timed out and may have reached the agent; repeats must not send again.
+    pub unknown: bool,
+    pub queued: bool,
+    pub queued_reason: Option<QueuedReason>,
+    pub steered: bool,
 }
