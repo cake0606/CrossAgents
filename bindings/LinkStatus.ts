@@ -28,11 +28,11 @@ custom_relay?: string,
 /**
  * Advertised UDP socket for a direct-first connection. Absent on automatic links.
  */
-public_addr?: string,
+public_addr?: string, 
 /**
  * UDP port bound on the Hub, which may differ from the public port behind NAT.
  */
-bind_port?: number,
+bind_port?: number, 
 /**
  * The proxy the hub reaches the relay through (`host:port`, no password).
  */
