@@ -489,7 +489,10 @@ fn check_placeholders(what: &str, value: &str) -> Result<(), String> {
         let after = &rest[start + 1..];
         let Some(end) = after.find('}') else { break };
         let word = &after[..end];
-        if !PLACEHOLDERS.contains(&word) {
+        // Windows package and sandbox directories may contain a literal braced GUID.
+        // Rejecting it discards the entire project environment, including account paths.
+        let guid = word.len() == 36 && uuid::Uuid::try_parse(word).is_ok();
+        if !guid && !PLACEHOLDERS.contains(&word) {
             return Err(format!(
                 "{FILE} is not valid: {what} names {{{word}}}; the placeholders are {}",
                 PLACEHOLDERS.map(|p| format!("{{{p}}}")).join(", ")
@@ -794,6 +797,14 @@ ui = { path = "{build}/ui", access = "shared" }
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_literal_guid_in_a_path_does_not_disable_placeholder_checks() {
+        let value = "tmp/sandbox.{12345678-1234-1234-1234-123456789abc}/{checkout}";
+        check_placeholders("config", value).unwrap();
+        assert!(check_placeholders("config", &format!("{value}/{{typo}}")).is_err());
+        assert!(check_placeholders("config", "tmp/{12345678-not-a-guid}").is_err());
     }
 
     #[test]

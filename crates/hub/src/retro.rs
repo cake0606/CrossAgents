@@ -265,7 +265,8 @@ mod tests {
         let path = write(dir.path(), run.id, &doc, false).unwrap();
         assert_eq!(
             path,
-            dir.path()
+            dunce::canonicalize(dir.path())
+                .unwrap()
                 .join("docs")
                 .join("tasks")
                 .join(file_name(run.id))

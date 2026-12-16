@@ -1756,7 +1756,8 @@ mod tests {
         assert!(matches!(refused, CoreError::Conflict(_)), "{refused}");
         // A checkout belongs to one project: binding it elsewhere moves it.
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_str().unwrap().to_owned();
+        let checkout = dunce::canonicalize(dir.path()).unwrap();
+        let path = checkout.to_str().unwrap().to_owned();
         bind_project(&store, "b", None, Some(&path), false)
             .await
             .unwrap();
@@ -1766,13 +1767,13 @@ mod tests {
         let projects = store.list_projects().await.unwrap();
         let b = projects.iter().find(|p| p.id == "b").unwrap();
         assert!(
-            !b.paths.iter().any(|at| at.path == dir.path()),
+            !b.paths.iter().any(|at| at.path == checkout),
             "{:?}",
             b.paths
         );
         let a = projects.iter().find(|p| p.id == "a").unwrap();
         assert!(
-            a.paths.iter().any(|at| at.path == dir.path()),
+            a.paths.iter().any(|at| at.path == checkout),
             "{:?}",
             a.paths
         );

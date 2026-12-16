@@ -413,7 +413,7 @@ mod tests {
             ..ShellVerifier::default()
         };
         let sleep = if cfg!(windows) {
-            "ping -n 5 127.0.0.1"
+            "powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 5"
         } else {
             "sleep 5"
         };

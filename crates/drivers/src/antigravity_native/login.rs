@@ -41,6 +41,10 @@ pub async fn login(command: &[String], port: u16) -> Result<(), CoreError> {
             "cannot serve the Antigravity login page on port {port}: {e}"
         ))
     })?;
+    serve_login(command, listener).await
+}
+
+async fn serve_login(command: &[String], listener: TcpListener) -> Result<(), CoreError> {
     let mut sign_in = SignIn::start(command).await?;
     loop {
         // The CLI can end on its own (a network error, a failed exchange): a fresh one
@@ -452,9 +456,13 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         (vec!["node".into(), script.display().to_string()], dir)
     }
 
-    fn free_port() -> u16 {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        listener.local_addr().unwrap().port()
+    // Hand the bound socket to the server. Releasing a free port and then spawning
+    // login races the first client on Windows, and other tests can claim that port.
+    async fn start(command: Vec<String>) -> (u16, tokio::task::JoinHandle<Result<(), CoreError>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { serve_login(&command, listener).await });
+        (port, server)
     }
 
     /// One request to the page, answered as text.
@@ -474,8 +482,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     #[tokio::test]
     async fn the_page_shows_the_link_and_a_good_code_finishes() {
         let (command, _dir) = fake_cli();
-        let port = free_port();
-        let server = tokio::spawn(async move { login(&command, port).await });
+        let (port, server) = start(command).await;
         // The link is there once the CLI has printed it; the listener answers meanwhile.
         let mut page = String::new();
         for _ in 0..50 {
@@ -497,8 +504,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     #[tokio::test]
     async fn a_refused_code_says_why_and_offers_a_new_link() {
         let (command, _dir) = fake_cli();
-        let port = free_port();
-        let server = tokio::spawn(async move { login(&command, port).await });
+        let (port, server) = start(command).await;
         for _ in 0..50 {
             if call(port, "GET", "/", "")
                 .await
@@ -521,8 +527,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     #[tokio::test]
     async fn a_pasted_callback_url_is_handed_over_as_it_is() {
         let (command, _dir) = fake_cli();
-        let port = free_port();
-        let server = tokio::spawn(async move { login(&command, port).await });
+        let (port, server) = start(command).await;
         for _ in 0..50 {
             if call(port, "GET", "/", "")
                 .await

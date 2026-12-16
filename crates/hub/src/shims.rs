@@ -231,8 +231,30 @@ mod tests {
         assert!(real_in("cargo", &empty, &shims).is_none());
     }
 
+    /// Require a real link wherever possible. On restricted filesystems verify the
+    /// fallback copy byte for byte instead of assuming the link operation succeeded.
+    fn assert_shim(exe: &Path, shim: &Path) {
+        let probe = shim.with_extension("link-test");
+        if std::fs::hard_link(exe, &probe).is_ok() {
+            std::fs::remove_file(probe).unwrap();
+            assert!(
+                same_file(exe, shim),
+                "{} is not a hard link",
+                shim.display()
+            );
+        } else {
+            use sha2::{Digest, Sha256};
+            let digest = |path: &Path| {
+                let mut hash = Sha256::new();
+                io::copy(&mut std::fs::File::open(path).unwrap(), &mut hash).unwrap();
+                hash.finalize()
+            };
+            assert_eq!(digest(exe), digest(shim));
+        }
+    }
+
     #[test]
-    fn the_shim_directory_holds_one_link_per_name_and_is_left_alone_the_second_time() {
+    fn the_shim_directory_holds_one_shim_per_name_and_is_left_alone_the_second_time() {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths::new(temp.path());
         let dir = ensure(&paths).unwrap();
@@ -241,25 +263,14 @@ mod tests {
         for name in NAMES {
             let shim = file(&dir, name);
             assert!(shim.is_file(), "{}", shim.display());
-            // A hard link where the file system gives one: the same file, not a copy.
-            assert_eq!(
-                std::fs::metadata(&shim).unwrap().len(),
-                std::fs::metadata(&exe).unwrap().len()
-            );
-            assert!(
-                same_file(&exe, &shim),
-                "{} is not the executable",
-                shim.display()
-            );
+            assert_shim(&exe, &shim);
         }
 
         // Again: the file is already the executable, so it is not rewritten.
         let shim = file(&dir, "cargo");
-        let before = std::fs::metadata(&shim).unwrap();
+        let before = exec::path_id(&shim).unwrap();
         ensure(&paths).unwrap();
-        let after = std::fs::metadata(&shim).unwrap();
-        assert_eq!(before.len(), after.len());
-        assert!(same_file(&exe, &shim));
+        assert_eq!(before, exec::path_id(&shim).unwrap());
     }
 
     #[test]
@@ -290,6 +301,6 @@ mod tests {
 
         place(&exe, &target).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"the new executable");
-        assert!(same_file(&exe, &target));
+        assert_shim(&exe, &target);
     }
 }

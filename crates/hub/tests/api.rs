@@ -53,6 +53,13 @@ impl TestHub {
         self.client.get(self.url(path)).bearer_auth(&self.hub.token)
     }
 
+    fn image(&self, path: &Path) -> reqwest::RequestBuilder {
+        let mut url = reqwest::Url::parse(&self.url("/v1/agents/painter/files/image")).unwrap();
+        url.query_pairs_mut()
+            .append_pair("path", &path.to_string_lossy());
+        self.client.get(url).bearer_auth(&self.hub.token)
+    }
+
     fn post(&self, path: &str) -> reqwest::RequestBuilder {
         self.client
             .post(self.url(path))
@@ -2208,12 +2215,7 @@ async fn an_image_is_served_from_the_working_directory_or_the_temp_directory() {
     assert!(image.path.ends_with("shot.png"), "{}", image.path);
 
     // An absolute path names the same file.
-    let abs = ws.join("shot.png").display().to_string();
-    let response = t
-        .get(&format!("/v1/agents/painter/files/image?path={abs}"))
-        .send()
-        .await
-        .unwrap();
+    let response = t.image(&ws.join("shot.png")).send().await.unwrap();
     an_image(response, "image/png", PNG).await;
 
     // An svg comes back too, as a `data:` URL a page shows without running its script.
@@ -2226,16 +2228,9 @@ async fn an_image_is_served_from_the_working_directory_or_the_temp_directory() {
 
     // A screenshot a tool wrote to the temp directory, by its absolute path.
     let temp = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
-    let pasted = temp.path().join("paste.png");
+    let pasted = temp.path().join("paste #1&2.png");
     std::fs::write(&pasted, PNG).unwrap();
-    let response = t
-        .get(&format!(
-            "/v1/agents/painter/files/image?path={}",
-            pasted.display()
-        ))
-        .send()
-        .await
-        .unwrap();
+    let response = t.image(&pasted).send().await.unwrap();
     an_image(response, "image/png", PNG).await;
 }
 
@@ -2284,10 +2279,7 @@ async fn what_is_not_an_allowed_image_is_refused_with_the_reason() {
 
     // A path that leaves both directories, named absolutely.
     let response = t
-        .get(&format!(
-            "/v1/agents/painter/files/image?path={}",
-            std::env::current_exe().unwrap().display()
-        ))
+        .image(&std::env::current_exe().unwrap())
         .send()
         .await
         .unwrap();
@@ -2451,11 +2443,17 @@ async fn model_visibility_changes_are_persisted_and_announced_to_other_pickers()
 #[tokio::test]
 async fn plugins_report_an_install_in_progress_and_forget_it_afterwards() {
     // A description whose install command only waits: nothing is installed, and the state
-    // can be read while it runs. `ping` and `sleep` are there wherever the tests run.
+    // can be read while it runs, even when the machine has no network access.
     let slow: Vec<String> = if cfg!(windows) {
-        ["cmd", "/c", "ping", "-n", "3", "127.0.0.1"]
-            .map(str::to_owned)
-            .to_vec()
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Start-Sleep 2",
+        ]
+        .map(str::to_owned)
+        .to_vec()
     } else {
         ["sleep", "2"].map(str::to_owned).to_vec()
     };

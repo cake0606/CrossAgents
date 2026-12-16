@@ -170,10 +170,11 @@ pub fn crossagents_bin() -> std::path::PathBuf {
         if built_with_sources(&path) {
             return;
         }
-        let status = std::process::Command::new(env!("CARGO"))
-            .args(["build", "-q", "-p", "crossagents-cli"])
-            .status()
-            .unwrap();
+        let mut build = std::process::Command::new(env!("CARGO"));
+        build.args(["build", "-q", "-p", "crossagents-cli"]);
+        #[cfg(windows)]
+        build.args(["-j", "4"]);
+        let status = build.status().unwrap();
         assert!(status.success(), "cannot build crossagents");
     });
     path

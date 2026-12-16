@@ -1651,7 +1651,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             path,
-            "@echo off\r\nping -n 30 127.0.0.1 >nul\r\necho 9.9.9\r\n",
+            "@echo off\r\npowershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 30 >nul\r\necho 9.9.9\r\n",
         )
         .unwrap();
     }
