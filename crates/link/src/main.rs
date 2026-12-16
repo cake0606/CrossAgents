@@ -44,6 +44,9 @@ enum Command {
         /// The relay is the hub's own (self-hosted): use it as this side's relay too.
         #[arg(long)]
         custom_relay: bool,
+        /// Try a known public UDP socket before automatic routing.
+        #[arg(long)]
+        public_addr: Option<SocketAddr>,
         /// A direct address of the hub to try (repeatable).
         #[arg(long = "addr")]
         addrs: Vec<SocketAddr>,
@@ -100,6 +103,7 @@ async fn main() -> Result<()> {
                 paired["relay"] = relay.clone().into();
             }
             paired["custom_relay"] = invite.custom_relay.into();
+            paired["public_addr"] = serde_json::to_value(invite.public_addr)?;
             paired["addrs"] = invite.addrs.clone().into();
             println!("{paired}");
             Ok(())
@@ -108,11 +112,13 @@ async fn main() -> Result<()> {
             endpoint,
             relay,
             custom_relay,
+            public_addr,
             addrs,
             listen,
         } => {
             let mut target = Target::new(&endpoint, relay.as_deref())?;
             target.custom_relay = custom_relay && target.relay.is_some();
+            target.public_addr = public_addr;
             target.addrs = addrs;
             let token = stdin_line()?;
             let proxy = proxy::relay_proxy(relay.as_deref().filter(|_| target.custom_relay));

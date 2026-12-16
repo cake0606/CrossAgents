@@ -23,10 +23,11 @@ fn allowed(config: &Path, pairing: &Pairing) -> bool {
     };
     saved.share_node
         && saved.remote
-        && saved
-            .pairing
-            .as_ref()
-            .is_some_and(|p| p.device_id == pairing.device_id && p.paired_at == pairing.paired_at)
+        && saved.pairing.as_ref().is_some_and(|p| {
+            p.device_id == pairing.device_id
+                && p.paired_at == pairing.paired_at
+                && p.route == pairing.route
+        })
 }
 fn report(config: &Path, status: &str) {
     let _ = fs::write(status_path(config), status);
@@ -62,7 +63,7 @@ pub(crate) fn run_if_requested() -> bool {
             let mut delay = 1;
             loop {
                 report(&config, "connecting");
-                match connect(&pairing, &token).await {
+                match connect(&pairing, &token, LiveStats::default()).await {
                     Ok((mut child, port, _)) => {
                         match probe(&client, &mut child, port, &token).await {
                             Ok(()) => {
@@ -299,6 +300,7 @@ mod tests {
                 command: None,
             },
             route: Route::Ssh,
+            ssh_origin: true,
             device_name: "Mac".into(),
             device_id: "id".into(),
             paired_at: "t".into(),
