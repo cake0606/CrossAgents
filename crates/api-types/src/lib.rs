@@ -417,10 +417,16 @@ pub struct SetTopicRequest {
 }
 
 /// `POST /v1/agents/{key}/archive`: archive the conversation (and its recruits) or restore it.
+/// When `only_if_idle` is true and `archived` is true, the Hub verifies under per-agent locks
+/// that the entire recruit subtree is idle with no queued messages before stopping or archiving;
+/// otherwise it fails with `409 Conflict` (`busy`) without interrupting any session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ArchiveAgentRequest {
     pub archived: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub only_if_idle: Option<bool>,
 }
 
 /// `POST /v1/agents/{key}/settings` (docs/tasks/DOGFOOD.md §6). `setting_sources`: which

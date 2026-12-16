@@ -391,7 +391,8 @@ export const api = {
     request<Agent>("POST", `/v1/agents/${enc(key)}/name`, random ? { name: "", random: true } : { name }),
   setTopic: (key: string, topic: string | null) => request<Agent>("POST", `/v1/agents/${enc(key)}/topic`, { topic }),
   setAgentCwd: (key: string, cwd: string) => request<Agent>("POST", `/v1/agents/${enc(key)}/cwd`, { cwd }),
-  archiveAgent: (key: string, archived: boolean) => request<Agent>("POST", `/v1/agents/${enc(key)}/archive`, { archived }),
+  archiveAgent: (key: string, archived: boolean, opts?: { onlyIfIdle?: boolean }) =>
+    request<Agent>("POST", `/v1/agents/${enc(key)}/archive`, opts?.onlyIfIdle ? { archived, only_if_idle: true } : { archived }),
   /** What the session works on for a run now (docs/tasks/S1.md §3.3). */
   agentExecution: (key: string) => request<AgentExecutionResponse>("GET", `/v1/agents/${enc(key)}/execution`),
   interruptExecution: (key: string) => request<Task>("POST", `/v1/agents/${enc(key)}/execution/interrupt`, {}),

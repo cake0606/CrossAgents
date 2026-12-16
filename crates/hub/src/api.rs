@@ -1755,7 +1755,11 @@ async fn archive_agent(
 ) -> ApiResult<Json<Agent>> {
     let agent = state
         .runtime
-        .archive(&AgentKey::parse(&key), req.archived)
+        .archive_with_options(
+            &AgentKey::parse(&key),
+            req.archived,
+            req.only_if_idle.unwrap_or(false),
+        )
         .await?;
     // A lead keeping an ended run's checkout gives it up while archived (docs/tasks/W1.md §11).
     let checkout = if req.archived {

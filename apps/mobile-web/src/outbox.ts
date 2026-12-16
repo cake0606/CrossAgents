@@ -1,4 +1,4 @@
-import { keys, notify, read, write } from "./offline.ts";
+import { keys, notify, offlineDevice, read, write } from "./offline.ts";
 import type { HubTransport } from "./transport";
 import type { LocalUpload, AttachmentUpload, SessionRefInput } from "./types";
 import { extractErrorMessage } from "./store.ts";
@@ -42,6 +42,29 @@ export class OutboxStorageError extends Error {
     super(message);
     this.name = "OutboxStorageError";
   }
+}
+
+// Preserves the same `client_message_id` for an unconfirmed direct-send attempt across
+// SessionScreen unmount/remount (e.g. navigating back to Chats and returning while IndexedDB
+// is unwritable), scoped by pairing + agent and invalidated as soon as the content changes.
+const directPending = new Map<string, { fingerprint: string; id: string }>();
+
+function directScopeKey(agentId: string): string {
+  return `${offlineDevice() ?? "__no_device__"}:${agentId}`;
+}
+
+export function directClientMessageId(agentId: string, fingerprint: string): string {
+  const k = directScopeKey(agentId);
+  const existing = directPending.get(k);
+  if (existing && existing.fingerprint === fingerprint) return existing.id;
+  const id = crypto.randomUUID();
+  directPending.set(k, { fingerprint, id });
+  return id;
+}
+
+export function clearDirectClientMessageId(agentId?: string) {
+  if (agentId === undefined) directPending.clear();
+  else directPending.delete(directScopeKey(agentId));
 }
 
 let lastCreated = 0;

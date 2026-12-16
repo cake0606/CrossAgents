@@ -2,5 +2,8 @@
 
 /**
  * `POST /v1/agents/{key}/archive`: archive the conversation (and its recruits) or restore it.
+ * When `only_if_idle` is true and `archived` is true, the Hub verifies under per-agent locks
+ * that the entire recruit subtree is idle with no queued messages before stopping or archiving;
+ * otherwise it fails with `409 Conflict` (`busy`) without interrupting any session.
  */
-export type ArchiveAgentRequest = { archived: boolean, };
+export type ArchiveAgentRequest = { archived: boolean, only_if_idle?: boolean, };

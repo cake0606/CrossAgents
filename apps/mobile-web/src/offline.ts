@@ -1,5 +1,6 @@
 // One database per pairing. Only UI preferences and the pairing itself need synchronous storage.
 let db: IDBDatabase | undefined;
+let currentDevice: string | undefined;
 let generation = 0;
 const memory = new Map<string, unknown>();
 const listeners = new Set<() => void>();
@@ -8,6 +9,7 @@ let pending = 0;
 const unsaved = new Set<string>();
 export const unsafeToReload = () => pending > 0 || unsaved.size > 0;
 export const offlineReady = () => Boolean(db);
+export const offlineDevice = () => currentDevice;
 export const busy = () => pending > 0;
 export const version = () => revision;
 export function subscribe(cb: () => void) {
@@ -23,6 +25,7 @@ export async function initOffline(device?: string) {
   const epoch = ++generation;
   db?.close();
   db = undefined;
+  currentDevice = device;
   memory.clear();
   unsaved.clear();
   if (!device) return;
@@ -52,6 +55,46 @@ export async function initOffline(device?: string) {
   } catch {
     // Private mode / storage unavailable. Never acknowledge an unsaved offline send.
     if (epoch === generation) { db?.close(); db = undefined; memory.clear(); }
+  }
+}
+
+/**
+ * Re-reads all keys from the shared IndexedDB into memory so multi-tab writes (e.g. a draft
+ * saved in another tab after this tab booted) are visible before deciding whether the pairing
+ * database is safe to delete on revocation. Returns `false` if the DB is unavailable or failed.
+ */
+export async function refreshOfflineFromDb(): Promise<boolean> {
+  const activeDb = db;
+  if (!activeDb) return false;
+  const epoch = generation;
+  try {
+    const fresh = new Map<string, unknown>();
+    await new Promise<void>((resolve, reject) => {
+      const tx = activeDb.transaction("records", "readonly");
+      const req = tx.objectStore("records").openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (cursor) {
+          fresh.set(String(cursor.key), cursor.value);
+          cursor.continue();
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+    if (epoch !== generation) return false;
+    // Preserve any in-memory unsaved drafts/files that failed to persist to IndexedDB.
+    for (const key of unsaved) {
+      if (memory.has(key) && !fresh.has(key)) {
+        fresh.set(key, memory.get(key));
+      }
+    }
+    memory.clear();
+    for (const [k, v] of fresh) memory.set(k, v);
+    notify();
+    return true;
+  } catch {
+    return false;
   }
 }
 

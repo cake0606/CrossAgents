@@ -40,7 +40,7 @@ import { FEATURE_LABELS, hiddenByHub, missingText, useFeatureSupport, useHubFeat
 import { useQuestions } from "./questions";
 import { startNew } from "./menubar";
 import { level, resetText, tightest } from "./lib/quota";
-import { openBeside } from "./panes";
+import { openBeside, usePanes } from "./panes";
 import { useExtensions } from "./extensions/defaults";
 import { useQuota } from "./views/Quota";
 import { markWords } from "./lib/connection";
@@ -554,6 +554,7 @@ export function Sidebar({ route }: { route: string[] }) {
   const [query, setQuery] = useState("");
   const [contentHits, setContentHits] = useState<SessionSearchHit[]>([]);
   const [contentSearching, setContentSearching] = useState(false);
+  const { beside } = usePanes();
   const everyone = agents.data ?? [];
   usePulseSeeds(everyone);
   const archiving = useArchiveNote();
@@ -718,6 +719,7 @@ export function Sidebar({ route }: { route: string[] }) {
       const delivery = deliveryOf(a.id);
       return (
         isSession(a) ||
+        (!!beside && isAgent(a, beside)) ||
         pinned.has(sessionKey(a)) ||
         a.status === "running" ||
         delivery?.state === "turn" ||
@@ -734,7 +736,7 @@ export function Sidebar({ route }: { route: string[] }) {
       everyone,
       targets.map((a) => a.id),
       [],
-      (id, archived) => api.archiveAgent(id, archived),
+      (id, archived) => api.archiveAgent(id, archived, archived ? { onlyIfIdle: true } : undefined),
       (id, archived) => api.archiveWork(id, archived),
     );
     if (result.succeededAgentIds.length === 0) {

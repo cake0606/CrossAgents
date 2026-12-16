@@ -3664,3 +3664,88 @@ async fn transcript_include_active_returns_running_turn_behind_queued_turns() {
     t.hub.shutdown();
     let _ = t.hub.wait().await;
 }
+
+#[tokio::test]
+async fn archive_only_if_idle_rejects_busy_recruit_subtree_without_withdrawing() {
+    use crossagents_core::AgentKey;
+
+    let t = TestHub::start().await;
+    let cwd = t._home.path().display().to_string();
+    let lead: Agent = t
+        .post("/v1/agents")
+        .json(&json!({
+            "name": "IdleLead",
+            "plugin": "external",
+            "model": "ext",
+            "cwd": cwd,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let recruit: Agent = t
+        .post("/v1/agents")
+        .json(&json!({
+            "name": "BusyRecruit",
+            "plugin": "external",
+            "model": "ext",
+            "cwd": cwd,
+            "config": { "spawned_by_agent": lead.id.to_string() },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recruit.recruiter(), Some(lead.id));
+
+    // Queue a message on the recruit (making the subtree non-idle while lead itself is idle).
+    let send_res = t
+        .post(&format!("/v1/agents/{}/messages", recruit.id))
+        .json(&json!({ "text": "important queued work" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_res.status(), StatusCode::ACCEPTED);
+
+    // `only_if_idle: true` on the idle lead MUST return 409 Conflict without archiving either
+    // agent or withdrawing the recruit's queued message.
+    let reject = t
+        .post(&format!("/v1/agents/{}/archive", lead.id))
+        .json(&json!({ "archived": true, "only_if_idle": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject.status(), StatusCode::CONFLICT);
+
+    let lead_after = t.hub.bus.store().get_agent(&AgentKey::Id(lead.id)).await.unwrap();
+    let recruit_after = t.hub.bus.store().get_agent(&AgentKey::Id(recruit.id)).await.unwrap();
+    assert!(lead_after.archived_at.is_none());
+    assert!(recruit_after.archived_at.is_none());
+
+    // Drain the recruit's queued message: it must still be intact!
+    let delivered = t.hub.runtime.take_external(recruit.id).await;
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].2.contains("important queued work"));
+
+    // Now the entire subtree is idle -> `only_if_idle: true` succeeds atomically.
+    let ok = t
+        .post(&format!("/v1/agents/{}/archive", lead.id))
+        .json(&json!({ "archived": true, "only_if_idle": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert!(
+        t.hub.bus.store().get_agent(&AgentKey::Id(lead.id)).await.unwrap().archived_at.is_some()
+    );
+    assert!(
+        t.hub.bus.store().get_agent(&AgentKey::Id(recruit.id)).await.unwrap().archived_at.is_some()
+    );
+
+    t.hub.shutdown();
+    let _ = t.hub.wait().await;
+}

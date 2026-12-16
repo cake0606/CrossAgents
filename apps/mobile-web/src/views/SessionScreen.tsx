@@ -1,6 +1,17 @@
 import { useGestures } from "../gestures";
 import { offlineReady, read, write, subscribe, version } from "../offline";
-import { cancelUpload, active, enqueue, change, queue, progress, sendDirect, OutboxStorageError } from "../outbox";
+import {
+  cancelUpload,
+  active,
+  enqueue,
+  change,
+  queue,
+  progress,
+  sendDirect,
+  OutboxStorageError,
+  directClientMessageId,
+  clearDirectClientMessageId,
+} from "../outbox";
 import { sessionCatalog } from "../../../shared/modelCatalog";
 import { useSyncExternalStore, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -196,12 +207,6 @@ export function SessionScreen({
   }
 
   const sessionRefs = useSessionRefs((why) => showError(why, "other"), saved?.refs);
-  // Preserves the same `client_message_id` across repeated Send clicks when direct online
-  // sending fails transiently (e.g. IndexedDB unavailable/unwritable), resetting once edited.
-  const pendingClientIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    pendingClientIdRef.current = null;
-  }, [agentId, draft, photos, sessionRefs.held]);
   useEffect(() => {
     const value = draft || sessionRefs.held.length ? {text: draft, refs: sessionRefs.held} : undefined;
     void write({["draft:" + agentId]: value}).then(ok => {
@@ -492,10 +497,16 @@ export function SessionScreen({
       const busy = !!transport && transcript?.delivery?.state === "turn";
       const steer = busy && transcript?.capabilities?.steer && mode === "auto";
       const images = photos.every(p => p.upload.mime.startsWith("image/"));
-      const clientMessageId =
-        pendingClientIdRef.current ?? (pendingClientIdRef.current = crypto.randomUUID());
+      const resolvedText =
+        text || (photos.length ? (images ? "请查看这张图片。" : "请查看我发送的附件。") : "");
+      const fingerprint = JSON.stringify({
+        text: resolvedText,
+        photos: photos.map((p) => [p.upload.name, p.upload.mime, p.upload.blob.size]),
+        refs: refInputs,
+      });
+      const clientMessageId = directClientMessageId(agentId, fingerprint);
       const payload = {
-        text: text || (photos.length ? images ? "请查看这张图片。" : "请查看我发送的附件。" : ""),
+        text: resolvedText,
         ...(steer ? { steer: true } : {}),
         ...(busy && mode === "now" ? { now: true } : {}),
         ...(photos.length ? { attachments: photos.map(p => p.upload) } : {}),
@@ -519,7 +530,7 @@ export function SessionScreen({
       } else {
         throw new Error("浏览器离线存储不可用，且当前未连接中心，无法暂存待发消息");
       }
-      pendingClientIdRef.current = null;
+      clearDirectClientMessageId(agentId);
       setMode("auto");
       setDraft("");
       setPhotos([]);

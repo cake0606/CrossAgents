@@ -8,6 +8,7 @@ import {
   forgetOffline,
   busy,
   offlineReady,
+  refreshOfflineFromDb,
   collectUnsentLocalItems,
   formatUnsentTextExport,
   hasUnsentLocalData,
@@ -20,6 +21,8 @@ import {
   change,
   active,
   OutboxStorageError,
+  directClientMessageId,
+  clearDirectClientMessageId,
   sendDirect,
   setOutboxTimeouts,
 } from "../src/outbox.ts";
@@ -311,5 +314,60 @@ test("outbox clears upload cap once sent reaches total so post-upload ACK gets f
   } finally {
     setOutboxTimeouts({});
     forgetOffline("ack-after-upload");
+  }
+});
+
+test("refreshOfflineFromDb discovers unsent drafts written by another tab in the same pairing DB", async () => {
+  await initOffline("multi-tab-revoke");
+  try {
+    assert.equal(hasUnsentLocalData(), false);
+    // Simulate Tab B writing a draft directly into the shared IndexedDB after Tab A booted.
+    const tabB = await new Promise((resolve, reject) => {
+      const req = indexedDB.open("crossagents-mobile-multi-tab-revoke", 1);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    await new Promise((resolve, reject) => {
+      const tx = tabB.transaction("records", "readwrite");
+      tx.objectStore("records").put({ text: "from tab B" }, "draft:agent-b");
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+    tabB.close();
+
+    // Tab A's stale in-memory cache still sees nothing, so refreshing from DB before revocation
+    // prevents Tab A from silently deleting Tab B's draft.
+    assert.equal(hasUnsentLocalData(), false);
+    assert.equal(await refreshOfflineFromDb(), true);
+    assert.equal(hasUnsentLocalData(), true);
+    const items = collectUnsentLocalItems();
+    assert.equal(items.drafts.length, 1);
+    assert.equal(items.drafts[0].text, "from tab B");
+  } finally {
+    forgetOffline("multi-tab-revoke");
+  }
+});
+
+test("directClientMessageId reuses id across navigation for identical payload and isolates pairings", async () => {
+  clearDirectClientMessageId();
+  await initOffline("pair-1");
+  try {
+    const id1 = directClientMessageId("agent-1", '{"text":"hello"}');
+    // Same pairing + agent + fingerprint (e.g. after SessionScreen unmount/remount) reuses id.
+    assert.equal(directClientMessageId("agent-1", '{"text":"hello"}'), id1);
+    // Editing content generates a new id.
+    const id2 = directClientMessageId("agent-1", '{"text":"hello edited"}');
+    assert.notEqual(id2, id1);
+    // Different pairing gets its own scope.
+    await initOffline("pair-2");
+    const id3 = directClientMessageId("agent-1", '{"text":"hello edited"}');
+    assert.notEqual(id3, id2);
+    // Clearing resets the entry.
+    clearDirectClientMessageId("agent-1");
+    assert.notEqual(directClientMessageId("agent-1", '{"text":"hello edited"}'), id3);
+  } finally {
+    clearDirectClientMessageId();
+    forgetOffline("pair-1");
+    forgetOffline("pair-2");
   }
 });

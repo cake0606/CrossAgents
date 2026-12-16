@@ -5,12 +5,16 @@ import {
   formatUnsentTextExport,
   hasUnsentLocalData,
   initOffline,
+  offlineReady,
   read,
+  refreshOfflineFromDb,
+  subscribe as subscribeOffline,
+  version as offlineVersion,
   write,
 } from "./offline";
-import { resume } from "./outbox";
+import { clearDirectClientMessageId, resume } from "./outbox";
 import { TranscriptSync } from "../../shared/transcriptSync";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Bell, Gauge, MessageSquare } from "lucide-react";
 import { disableWebPush } from "./push";
 import {
@@ -697,8 +701,9 @@ export function App() {
 
   useEffect(() => {
     if (connection.kind !== "revoked") return;
-    connectEpochRef.current++;
+    const epoch = ++connectEpochRef.current;
     resume(null);
+    clearDirectClientMessageId();
     void teardown();
     void disableWebPush(transportRef.current).catch(() => {});
     clearMedia();
@@ -719,21 +724,31 @@ export function App() {
     lastSeqRef.current = undefined;
     setTranscripts({});
 
-    if (!hasUnsentLocalData()) {
-      forget();
-      return;
-    }
+    // Strip credentials & remote caches immediately while keeping the recovery scope, then
+    // re-read the shared IndexedDB so unsent drafts/files saved in another tab are never
+    // silently deleted without explicit user confirmation.
     const current = pairingRef.current;
     if (current && !current.revoked) {
       const stripped = revokePairingKeepingUnsent(current);
       pairingRef.current = stripped;
       setPairing(stripped);
     }
+    if (!offlineReady()) {
+      if (!hasUnsentLocalData()) forget();
+      return;
+    }
+    void refreshOfflineFromDb().then((refreshed) => {
+      if (connectEpochRef.current !== epoch) return;
+      if (refreshed && !hasUnsentLocalData()) {
+        forget();
+      }
+    });
   }, [connection.kind, teardown]);
 
   function forget() {
     connectEpochRef.current++;
     resume(null);
+    clearDirectClientMessageId();
     pairingRef.current = null;
     setHubInfo(undefined);
     setSnapshotSavedAt(undefined);
@@ -988,6 +1003,7 @@ function RevokedRecoveryScreen({
   message: string;
   onClearAndRepair: () => void;
 }) {
+  useSyncExternalStore(subscribeOffline, offlineVersion);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const { outbox: outboxItems, drafts, files: stagedFiles } = collectUnsentLocalItems();
   const hasAny = outboxItems.length > 0 || drafts.length > 0 || stagedFiles.length > 0;

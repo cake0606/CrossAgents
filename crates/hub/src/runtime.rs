@@ -3268,33 +3268,140 @@ impl Runtime {
     /// Archives a conversation (stopping it) or restores it, together with the teammates it
     /// recruited: archived, they are out of the lists and stopped; every transcript stays.
     pub async fn archive(&self, key: &AgentKey, archived: bool) -> Result<Agent, CoreError> {
+        self.archive_with_options(key, archived, false).await
+    }
+
+    /// Archives or restores a conversation and its recruit subtree. When `archived` and
+    /// `only_if_idle` are both `true`, acquires every agent lock and inbox admission lock in
+    /// the subtree before stopping or archiving; if any unarchived member is running, starting,
+    /// or has queued/carried/external messages, returns `CoreError::Busy` without interrupting
+    /// or withdrawing anything.
+    pub async fn archive_with_options(
+        &self,
+        key: &AgentKey,
+        archived: bool,
+        only_if_idle: bool,
+    ) -> Result<Agent, CoreError> {
         let root = self.store().get_agent(key).await?;
-        // Archived or restored now: nothing is left to do once its turn ends.
-        self.archiving.lock().await.remove(&root.id);
         let mut ids = vec![root.id];
         let all = self.store().list_agents().await?;
         let mut i = 0;
         while i < ids.len() {
             let parent = ids[i];
-            ids.extend(
-                all.iter()
-                    .filter(|a| a.recruiter() == Some(parent))
-                    .map(|a| a.id),
-            );
+            for child in all.iter().filter(|a| a.recruiter() == Some(parent)) {
+                if !ids.contains(&child.id) {
+                    ids.push(child.id);
+                }
+            }
             i += 1;
         }
         let at = archived.then(chrono::Utc::now);
-        if archived {
-            for &id in &ids {
-                match self.stop(&AgentKey::Id(id)).await {
-                    Ok(()) => {}
-                    // Skip a recruit that was concurrently deleted; root missing still fails below.
-                    Err(CoreError::NotFound { .. }) if id != root.id => {}
-                    Err(err) => return Err(err),
+        if archived && only_if_idle {
+            let mut sorted_ids = ids.clone();
+            sorted_ids.sort_unstable();
+            let mut agent_locks = Vec::with_capacity(sorted_ids.len());
+            for &id in &sorted_ids {
+                agent_locks.push(self.agent_lock(id).await);
+            }
+            let mut guards = Vec::with_capacity(agent_locks.len());
+            for lock in &agent_locks {
+                guards.push(lock.lock().await);
+            }
+
+            // Re-read agents under the subtree locks so a concurrently spawned recruit cannot
+            // slip past the idle check.
+            let fresh_all = self.store().list_agents().await?;
+            if fresh_all
+                .iter()
+                .any(|a| a.recruiter().is_some_and(|p| ids.contains(&p)) && !ids.contains(&a.id))
+            {
+                return Err(CoreError::Busy(format!(
+                    "{} recruited a new teammate while checking idle state",
+                    root.name
+                )));
+            }
+
+            let live_handles: Vec<(AgentId, Arc<Live>)> = {
+                let live_map = self.live.lock().await;
+                sorted_ids
+                    .iter()
+                    .filter_map(|&id| live_map.get(&id).cloned().map(|l| (id, l)))
+                    .collect()
+            };
+            let mut admit_guards = Vec::with_capacity(live_handles.len());
+            for (_, live) in &live_handles {
+                admit_guards.push(live.inbox.admit.lock().await);
+            }
+
+            for &id in &sorted_ids {
+                let Some(stored) = fresh_all.iter().find(|a| a.id == id) else {
+                    if id == root.id {
+                        return Err(CoreError::NotFound {
+                            kind: "agent",
+                            id: id.to_string(),
+                        });
+                    }
+                    continue;
+                };
+                if stored.archived_at.is_some() {
+                    continue;
+                }
+                if self.carried_waiting(id).await {
+                    return Err(CoreError::Busy(format!(
+                        "messages are waiting for {}",
+                        stored.name
+                    )));
+                }
+                if self
+                    .external
+                    .lock()
+                    .await
+                    .get(&id)
+                    .is_some_and(|q| !q.is_empty())
+                {
+                    return Err(CoreError::Busy(format!(
+                        "messages are waiting for {}",
+                        stored.name
+                    )));
+                }
+                if let Some((_, live)) = live_handles.iter().find(|(lid, _)| *lid == id) {
+                    if let Some(reason) = live.inbox.busy_with(&stored.name) {
+                        return Err(CoreError::Busy(reason));
+                    }
+                } else if stored.status == AgentStatus::Running {
+                    return Err(CoreError::Busy(format!("{} is running", stored.name)));
                 }
             }
+
+            // Every unarchived member in the subtree is idle and all admission locks are held:
+            // close every live inbox atomically so no concurrent deliver can slip in after we
+            // release the admission locks.
+            for (_, live) in &live_handles {
+                live.inbox.close();
+            }
+            drop(admit_guards);
+
+            self.archiving.lock().await.remove(&root.id);
+            for &id in &sorted_ids {
+                self.stop_locked(id).await;
+            }
+            self.store().set_agents_archived(&ids, at).await?;
+            drop(guards);
+        } else {
+            // Archived or restored now: nothing is left to do once its turn ends.
+            self.archiving.lock().await.remove(&root.id);
+            if archived {
+                for &id in &ids {
+                    match self.stop(&AgentKey::Id(id)).await {
+                        Ok(()) => {}
+                        // Skip a recruit that was concurrently deleted; root missing still fails below.
+                        Err(CoreError::NotFound { .. }) if id != root.id => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            self.store().set_agents_archived(&ids, at).await?;
         }
-        self.store().set_agents_archived(&ids, at).await?;
         let mut result = root;
         for id in ids {
             let Ok(agent) = self.store().get_agent(&AgentKey::Id(id)).await else {
@@ -3551,24 +3658,28 @@ impl Runtime {
         let agent = self.store().get_agent(key).await?;
         let lock = self.agent_lock(agent.id).await;
         let _guard = lock.lock().await;
+        self.stop_locked(agent.id).await;
+        Ok(())
+    }
+
+    async fn stop_locked(&self, id: AgentId) {
         // Evict settled in-memory entries on stop while preserving any in-flight `Pending`
         // claim (and persisted SQLite `client_deliveries` rows) so concurrent or post-stop
         // retries of the same `client_message_id` cannot start a duplicate delivery.
-        self.clients.lock().await.forget_settled(agent.id);
+        self.clients.lock().await.forget_settled(id);
         // A renewed session that never opened goes with it, its waiting messages withdrawn.
-        self.withdraw_carried(agent.id).await;
-        let Some(live) = self.live.lock().await.remove(&agent.id) else {
+        self.withdraw_carried(id).await;
+        let Some(live) = self.live.lock().await.remove(&id) else {
             // No session: what it does with messages did not change, so nothing is announced.
-            set_status(&self.bus, agent.id, AgentStatus::Stopped).await;
-            return Ok(());
+            set_status(&self.bus, id, AgentStatus::Stopped).await;
+            return;
         };
-        self.withdraw_waiting(agent.id, &live).await;
+        self.withdraw_waiting(id, &live).await;
         let _ = live.session.interrupt().await;
         live.session.shutdown().await;
         let _ = live.control.send(Control::Stopped);
-        set_status(&self.bus, agent.id, AgentStatus::Stopped).await;
-        self.announce_delivery(agent.id).await;
-        Ok(())
+        set_status(&self.bus, id, AgentStatus::Stopped).await;
+        self.announce_delivery(id).await;
     }
 
     /// Ends the agent's session so that its next message opens a new one: how a new round's
