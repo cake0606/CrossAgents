@@ -65,6 +65,14 @@ pub struct PersistedNodeSnapshot {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub plugins: Vec<PluginSnapshot>,
+    #[serde(default)]
+    pub uploaded_plugins: bool,
+    #[serde(default)]
+    pub plugin_versions: HashMap<String, DateTime<Utc>>,
+    #[serde(default)]
+    pub full_version: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub upload_revision: Option<(String, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugins_updated_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -150,7 +158,9 @@ struct RemoteTerminalRoute {
 /// [`RemoteNode`] sessions, and matches in-flight RPC replies.
 #[derive(Default)]
 pub struct RemoteNodes {
+    merge_gate: Mutex<()>,
     nodes: RwLock<HashMap<String, ConnectedNode>>,
+    snapshot_writer: Mutex<()>,
     snapshots: RwLock<HashMap<String, PersistedNodeSnapshot>>,
     slots: RwLock<HashMap<String, Arc<NodeSlot>>>,
     pending: RwLock<HashMap<String, oneshot::Sender<NodeRpcReply>>>,
@@ -245,20 +255,29 @@ impl RemoteNodes {
         }
     }
 
-    async fn persist_snapshot(&self, device_id: &str, snap: &PersistedNodeSnapshot) {
+    async fn persist_snapshot(&self, device_id: &str) {
+        // Serialize disk writes and always take the latest merged image after waiting.
+        let _writer = self.snapshot_writer.lock().await;
+        let Some(snap) = self.snapshots.read().await.get(device_id).cloned() else {
+            return;
+        };
         let Some(store) = self.store.get() else {
             return;
         };
-        let Ok(raw) = serde_json::to_string(snap) else {
+        let Ok(raw) = serde_json::to_string(&snap) else {
             return;
         };
-        if let Err(err) = store.upsert_node_snapshot(device_id, Utc::now(), &raw).await {
+        if let Err(err) = store
+            .upsert_node_snapshot(device_id, Utc::now(), &raw)
+            .await
+        {
             tracing::warn!(node = %device_id, error = %err, "cannot persist node snapshot");
         }
     }
 
     /// Removes all in-memory and persisted state for a revoked device.
     pub async fn forget_device(&self, device_id: &str) {
+        let _writer = self.snapshot_writer.lock().await;
         self.snapshots.write().await.remove(device_id);
         self.slots.write().await.remove(device_id);
         self.remote_terminals
@@ -340,7 +359,7 @@ impl RemoteNodes {
         }
 
         // Persist basic connection metadata immediately while keeping prior plugins/accounts.
-        let snap_to_save = {
+        {
             let mut snaps = self.snapshots.write().await;
             let entry = snaps.entry(device_id.clone()).or_default();
             entry.name = info.name.clone();
@@ -353,9 +372,12 @@ impl RemoteNodes {
             entry.worktrees_dir = info.worktrees_dir.clone();
             entry.version = info.version.clone();
             entry.last_connected_at = Some(info.connected_at);
-            entry.clone()
-        };
-        self.persist_snapshot(&device_id, &snap_to_save).await;
+            if entry.uploaded_plugins {
+                info.plugins = snapshots_to_api(&entry.plugins);
+                info.plugins_updated_at = entry.plugins_updated_at;
+            }
+        }
+        self.persist_snapshot(&device_id).await;
 
         tracing::info!(
             node = %info.name,
@@ -415,10 +437,27 @@ impl RemoteNodes {
                                 if let Some(conn) = nodes.get_mut(&watch_id)
                                     && conn.connection_id == connection_id
                                 {
-                                    conn.info.plugins = plugins;
+                                    let mut snaps = registry.snapshots.write().await;
+                                    let entry = snaps.entry(watch_id.clone()).or_default();
+                                    // Register is a startup image, replayed unchanged on reconnect.
+                                    if !entry.uploaded_plugins {
+                                        entry.plugins = reg.plugins.clone();
+                                        entry.plugins_updated_at = Some(now);
+                                        conn.info.plugins = plugins;
+                                        conn.info.plugins_updated_at = Some(now);
+                                    } else {
+                                        for p in &mut entry.plugins {
+                                            if let Some(base) =
+                                                reg.plugins.iter().find(|r| r.name == p.name)
+                                            {
+                                                p.capabilities = base.capabilities.clone();
+                                            }
+                                        }
+                                    }
+                                    entry.capabilities = reg.capabilities.clone();
                                     conn.info.capabilities = reg.capabilities.clone();
-                                    conn.info.plugins_updated_at = Some(now);
                                     if !reg.hostname.trim().is_empty() {
+                                        entry.hostname = reg.hostname.clone();
                                         conn.info.hostname = reg.hostname.clone();
                                     }
                                     true
@@ -427,18 +466,7 @@ impl RemoteNodes {
                                 }
                             };
                             if updated {
-                                let snap = {
-                                    let mut snaps = registry.snapshots.write().await;
-                                    let entry = snaps.entry(watch_id.clone()).or_default();
-                                    entry.plugins = reg.plugins.clone();
-                                    entry.capabilities = reg.capabilities.clone();
-                                    entry.plugins_updated_at = Some(now);
-                                    if !reg.hostname.trim().is_empty() {
-                                        entry.hostname = reg.hostname.clone();
-                                    }
-                                    entry.clone()
-                                };
-                                registry.persist_snapshot(&watch_id, &snap).await;
+                                registry.persist_snapshot(&watch_id).await;
                                 registry.notify_changed(&watch_id).await;
                             }
                         }
@@ -467,6 +495,59 @@ impl RemoteNodes {
         device_id: &str,
         upload: NodeSnapshotUpload,
     ) -> Result<(), CoreError> {
+        self.merge_snapshot(device_id, upload, None).await
+    }
+
+    pub(crate) async fn versioned_snapshot(
+        &self,
+        id: &str,
+        mut upload: NodeSnapshotUpload,
+        epoch: &str,
+        revision: u64,
+    ) -> Result<(), CoreError> {
+        let slot = self
+            .slots
+            .read()
+            .await
+            .get(id)
+            .cloned()
+            .ok_or_else(|| CoreError::Conflict("missing node registration".into()))?;
+        let mut registration = slot.remote.watch_register();
+        if tokio::time::timeout(
+            Duration::from_secs(3),
+            registration.wait_for(|r| r.as_ref().is_some_and(|r| r.epoch == epoch)),
+        )
+        .await
+        .is_err()
+        {
+            return Err(CoreError::Conflict("stale node epoch".into()));
+        }
+        let _merge = self.merge_gate.lock().await;
+        if !slot.remote.register().is_some_and(|r| r.epoch == epoch) {
+            return Err(CoreError::Conflict("node replaced".into()));
+        }
+        upload.observed_at = Some(Utc::now());
+        self.apply_snapshot(id, upload, None, Some((epoch.to_owned(), revision)))
+            .await
+    }
+
+    pub(crate) async fn merge_snapshot(
+        &self,
+        device_id: &str,
+        upload: NodeSnapshotUpload,
+        only: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let _merge = self.merge_gate.lock().await;
+        self.apply_snapshot(device_id, upload, only, None).await
+    }
+
+    async fn apply_snapshot(
+        &self,
+        device_id: &str,
+        upload: NodeSnapshotUpload,
+        only: Option<&str>,
+        version: Option<(String, u64)>,
+    ) -> Result<(), CoreError> {
         let now = upload.observed_at.unwrap_or_else(Utc::now);
         let mut updated_accounts = false;
         let mut updated_plugins = false;
@@ -480,11 +561,37 @@ impl RemoteNodes {
         let snap_to_save = {
             let mut snaps = self.snapshots.write().await;
             let entry = snaps.entry(device_id.to_owned()).or_default();
-            if let Some(caps) = &upload.capabilities {
+            if let Some((epoch, revision)) = version {
+                if entry
+                    .upload_revision
+                    .as_ref()
+                    .is_some_and(|(e, r)| e == &epoch && *r >= revision)
+                {
+                    return Ok(());
+                }
+                if entry
+                    .upload_revision
+                    .as_ref()
+                    .is_none_or(|(e, _)| e != &epoch)
+                {
+                    entry.full_version = None;
+                    entry.plugin_versions.clear();
+                    entry.plugins_updated_at = None;
+                    entry.accounts_updated_at = None;
+                }
+                entry.upload_revision = Some((epoch, revision));
+            }
+            if let Some(caps) = &upload.capabilities
+                && entry.plugins_updated_at.is_none_or(|at| at <= now)
+            {
                 entry.capabilities = caps.clone();
             }
-            if let Some(plugins) = &upload.plugins {
-                entry.plugins = plugins
+            if let Some(plugins) = &upload.plugins
+                && entry.full_version.is_none_or(|at| at <= now)
+                && only
+                    .is_none_or(|name| entry.plugin_versions.get(name).is_none_or(|at| *at <= now))
+            {
+                let mut next: Vec<_> = plugins
                     .iter()
                     .map(|p| {
                         let existing_caps = entry
@@ -504,10 +611,30 @@ impl RemoteNodes {
                         }
                     })
                     .collect();
-                entry.plugins_updated_at = Some(now);
+                if let Some(name) = only {
+                    entry.plugin_versions.insert(name.into(), now);
+                    next.retain(|p| p.name == name);
+                    next.extend(entry.plugins.iter().filter(|p| p.name != name).cloned());
+                } else {
+                    entry.full_version = Some(now);
+                    entry.plugin_versions.retain(|_, at| *at > now);
+                    next.retain(|p| !entry.plugin_versions.contains_key(&p.name));
+                    next.extend(
+                        entry
+                            .plugins
+                            .iter()
+                            .filter(|p| entry.plugin_versions.contains_key(&p.name))
+                            .cloned(),
+                    );
+                }
+                entry.plugins = next;
+                entry.uploaded_plugins = true;
+                entry.plugins_updated_at = Some(entry.plugins_updated_at.unwrap_or(now).max(now));
                 updated_plugins = true;
             }
-            if let Some(accounts) = &sanitized_accounts {
+            if let Some(accounts) = &sanitized_accounts
+                && entry.accounts_updated_at.is_none_or(|at| at <= now)
+            {
                 entry.accounts = accounts.clone();
                 entry.accounts_updated_at = Some(now);
                 updated_accounts = true;
@@ -518,12 +645,12 @@ impl RemoteNodes {
         {
             let mut nodes = self.nodes.write().await;
             if let Some(conn) = nodes.get_mut(device_id) {
-                if let Some(caps) = upload.capabilities {
-                    conn.info.capabilities = caps;
+                if upload.capabilities.is_some() {
+                    conn.info.capabilities = snap_to_save.capabilities.clone();
                 }
-                if let Some(plugins) = upload.plugins {
-                    conn.info.plugins = plugins;
-                    conn.info.plugins_updated_at = Some(now);
+                if updated_plugins {
+                    conn.info.plugins = snapshots_to_api(&snap_to_save.plugins);
+                    conn.info.plugins_updated_at = snap_to_save.plugins_updated_at;
                 }
                 if updated_accounts {
                     conn.info.accounts_updated_at = Some(now);
@@ -531,7 +658,7 @@ impl RemoteNodes {
             }
         }
 
-        self.persist_snapshot(device_id, &snap_to_save).await;
+        self.persist_snapshot(device_id).await;
 
         if updated_plugins || updated_accounts {
             self.notify_changed(device_id).await;
@@ -685,6 +812,12 @@ impl RemoteNodes {
             if info.capabilities.is_empty() {
                 info.capabilities = reg.capabilities.clone();
             }
+        }
+        if let Some(snap) = self.snapshots.read().await.get(&info.id)
+            && snap.uploaded_plugins
+        {
+            info.plugins = snapshots_to_api(&snap.plugins);
+            info.plugins_updated_at = snap.plugins_updated_at;
         }
         Some(info)
     }
@@ -901,10 +1034,11 @@ impl RemoteNodes {
             .await;
         }
 
-        let reg = slot.remote.register();
-        let snapshot = reg
-            .as_ref()
-            .and_then(|r| r.plugins.iter().find(|p| p.name == plugin).cloned())
+        let snapshot = self
+            .plugin_snapshots(&info.id)
+            .await
+            .into_iter()
+            .find(|p| p.name == plugin)
             .unwrap_or_else(|| PluginSnapshot {
                 name: plugin.to_owned(),
                 installed: true,
@@ -917,9 +1051,29 @@ impl RemoteNodes {
             });
         let kind = driver_override
             .and_then(|d| DriverKind::from_str(d).ok())
-            .or_else(|| snapshot.driver.as_deref().and_then(|d| DriverKind::from_str(d).ok()));
+            .or_else(|| {
+                snapshot
+                    .driver
+                    .as_deref()
+                    .and_then(|d| DriverKind::from_str(d).ok())
+            });
         let driver_info = Arc::new(SnapshotDriverInfo::new(snapshot));
         Ok(Arc::new(slot.remote.driver(plugin, kind, driver_info)))
+    }
+
+    async fn plugin_snapshots(&self, device_id: &str) -> Vec<PluginSnapshot> {
+        if let Some(snap) = self.snapshots.read().await.get(device_id)
+            && (snap.uploaded_plugins || !snap.plugins.is_empty())
+        {
+            return snap.plugins.clone();
+        }
+        self.slots
+            .read()
+            .await
+            .get(device_id)
+            .and_then(|slot| slot.remote.register())
+            .map(|r| r.plugins)
+            .unwrap_or_default()
     }
 
     /// Returns `PluginInfo` entries reported by a remote node (online or persisted offline snapshot).
@@ -940,24 +1094,7 @@ impl RemoteNodes {
         };
         let persisted = self.snapshots.read().await.get(&device_id).cloned();
 
-        // Prefer live uploaded snapshot (which includes account-reported models), else `Register`
-        // frame snapshot, else persisted offline snapshot.
-        let mut plugins: Option<Vec<PluginSnapshot>> = None;
-        if let Some(p) = &persisted
-            && !p.plugins.is_empty()
-        {
-            plugins = Some(p.plugins.clone());
-        }
-        if plugins.is_none()
-            && let Some(slot) = self.slots.read().await.get(&device_id).cloned()
-            && let Some(reg) = slot.remote.register()
-            && !reg.plugins.is_empty()
-        {
-            plugins = Some(reg.plugins);
-        }
-        let Some(plugins) = plugins else {
-            return Ok(Vec::new());
-        };
+        let plugins = self.plugin_snapshots(&device_id).await;
 
         let raw_os = online_info
             .as_ref()
@@ -1016,7 +1153,9 @@ impl RemoteNodes {
                 .map(|(id, n)| {
                     let mut info = n.info.clone();
                     if let Some(snap) = snaps.get(id) {
-                        if !snap.plugins.is_empty() && info.plugins.is_empty() {
+                        if snap.uploaded_plugins
+                            || (!snap.plugins.is_empty() && info.plugins.is_empty())
+                        {
                             info.plugins = snapshots_to_api(&snap.plugins);
                         }
                         if info.capabilities.is_empty() {
@@ -1030,6 +1169,7 @@ impl RemoteNodes {
                         }
                     }
                     if info.plugins.is_empty()
+                        && !snaps.get(id).is_some_and(|s| s.uploaded_plugins)
                         && let Some(slot) = slots.get(id)
                         && let Some(reg) = slot.remote.register()
                     {
@@ -1433,5 +1573,107 @@ fn local_node_info(
         plugins: local_plugins,
         plugins_updated_at: Some(started_at),
         accounts_updated_at: None,
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn revision_rejects_delayed_full_snapshots_and_resets_with_epoch() {
+        let nodes = RemoteNodes::new();
+        for (epoch, revision, name) in [
+            ("old", 3, "current"),
+            ("old", 2, "stale"),
+            ("new", 1, "updated"),
+        ] {
+            let plugin =
+                serde_json::from_value(serde_json::json!({"name": name, "installed": true}))
+                    .unwrap();
+            nodes
+                .apply_snapshot(
+                    "test",
+                    NodeSnapshotUpload {
+                        plugins: Some(vec![plugin]),
+                        ..Default::default()
+                    },
+                    None,
+                    Some((epoch.into(), revision)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                nodes.plugin_snapshots("test").await[0].name,
+                if epoch == "old" { "current" } else { "updated" }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plugin_deltas_have_independent_watermarks() {
+        let nodes = RemoteNodes::new();
+        let now = Utc::now();
+        for (name, t) in [("a", 2), ("b", 1), ("a", 0)] {
+            let plugin = serde_json::from_value(
+                serde_json::json!({"name": name, "installed": true, "models": [t.to_string()]}),
+            )
+            .unwrap();
+            nodes
+                .merge_snapshot(
+                    "test",
+                    NodeSnapshotUpload {
+                        observed_at: Some(now + chrono::Duration::seconds(t)),
+                        plugins: Some(vec![plugin]),
+                        ..Default::default()
+                    },
+                    Some(name),
+                )
+                .await
+                .unwrap();
+        }
+        let list = nodes.plugin_snapshots("test").await;
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().any(|p| p.name == "a" && p.models == ["2"]));
+        assert!(list.iter().any(|p| p.name == "b" && p.models == ["1"]));
+    }
+
+    #[tokio::test]
+    async fn stale_upload_cannot_resurrect_removed_models() {
+        let nodes = RemoteNodes::new();
+        for (version, age) in [("new", 0), ("stale", 60)] {
+            let plugin = NodePluginInfo {
+                name: "demo".into(),
+                installed: true,
+                version: None,
+                driver: None,
+                models: vec![version.into()],
+                efforts: vec![],
+                efforts_by_model: Default::default(),
+            };
+            nodes
+                .record_snapshot(
+                    "test",
+                    NodeSnapshotUpload {
+                        observed_at: Some(Utc::now() - chrono::Duration::seconds(age)),
+                        plugins: Some(vec![plugin]),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(nodes.plugin_snapshots("test").await[0].models, ["new"]);
+        nodes
+            .record_snapshot(
+                "test",
+                NodeSnapshotUpload {
+                    plugins: Some(vec![]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(nodes.plugin_snapshots("test").await.is_empty());
     }
 }

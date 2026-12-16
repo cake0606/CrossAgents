@@ -347,6 +347,8 @@ impl DriverSource for LocalRegistrySource {
 /// Shared execution-node runtime context backed by the machine's local store, accounts,
 /// plugins, terminals, and git workspace provider.
 struct NodeRuntime {
+    epoch: String,
+    revision: std::sync::atomic::AtomicU64,
     previews: crossagents_hub::preview::Previews,
     default_cwd: PathBuf,
     paths: Paths,
@@ -495,6 +497,7 @@ async fn collect_plugin_snapshots(
     for d in &drivers {
         let d = d.clone();
         handles.push(tokio::spawn(async move {
+            d.refresh_cli();
             let _ = tokio::time::timeout(Duration::from_secs(6), d.probe_cli()).await;
         }));
     }
@@ -803,7 +806,10 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
         .build()
         .context("cannot build HTTP client")?;
 
+    let mut register = RegisterInfo::local();
     let node_rt = Arc::new(NodeRuntime {
+        epoch: register.epoch.clone(),
+        revision: Default::default(),
         previews: Default::default(),
         default_cwd: default_cwd.clone(),
         paths: paths.clone(),
@@ -820,7 +826,6 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
         token: token.to_owned(),
     });
 
-    let mut register = RegisterInfo::local();
     register.hostname = hostname.clone();
     register.capabilities = node_capabilities();
     register.plugins = snapshots;
@@ -1061,20 +1066,27 @@ async fn run_daemon(hub: &str, token: &str, cwd: Option<PathBuf>) -> Result<()> 
 }
 
 async fn push_node_snapshot(rt: &NodeRuntime) {
+    let revision = rt
+        .revision
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    let observed_at = Utc::now();
+    let accounts = rt.accounts.quota_snapshots().await.ok();
     let snapshots = collect_plugin_snapshots(&rt.plugins, Some(&rt.accounts), None).await;
     let plugins = snapshots_to_node_plugins(&snapshots);
-    let accounts = rt.accounts.quota_snapshots().await.ok();
     let upload = NodeSnapshotUpload {
         capabilities: Some(node_capabilities()),
         plugins: Some(plugins),
         accounts,
-        observed_at: Some(Utc::now()),
+        observed_at: Some(observed_at),
     };
     let url = format!("{}/v1/node/snapshot", rt.hub_base);
     if let Err(err) = rt
         .http
         .post(url)
         .bearer_auth(&rt.token)
+        .header("x-node-epoch", &rt.epoch)
+        .header("x-node-revision", revision)
         .json(&upload)
         .send()
         .await

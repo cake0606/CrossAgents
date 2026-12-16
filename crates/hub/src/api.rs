@@ -2806,13 +2806,14 @@ async fn refresh_plugins(
             {
                 let _ = state_bg
                     .remote_nodes
-                    .record_snapshot(
+                    .merge_snapshot(
                         &node_id,
                         crossagents_api_types::NodeSnapshotUpload {
                             plugins: Some(plugins),
                             observed_at: Some(Utc::now()),
                             ..Default::default()
                         },
+                        plugin_filter.as_deref(),
                     )
                     .await;
                 if let Some(name) = plugin_filter {
