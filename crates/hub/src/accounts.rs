@@ -281,6 +281,15 @@ impl Accounts {
         Ok(account)
     }
 
+    /// Push notifications consume the status that triggered the event without probing the CLI.
+    pub(crate) fn cached_status(&self, id: &str) -> Option<AccountStatus> {
+        self.statuses
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|(_, status)| status.clone())
+    }
+
     /// Collects sanitized quota & model snapshots for all local accounts managed by this
     /// [`Accounts`] instance (reused by both the hub and remote execution nodes).
     pub async fn quota_snapshots(&self) -> Result<Vec<crossagents_api_types::AccountQuota>, CoreError> {

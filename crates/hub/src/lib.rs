@@ -455,7 +455,12 @@ pub async fn start(config: HubConfig) -> Result<RunningHub> {
     let services_task = extension_services.start(shutdown.clone());
     let agent_tokens = tokens.clone();
     let web_push = Arc::new(web_push::WebPushService::new(&paths.home));
-    web_push.clone().watch(bus.clone(), shutdown.clone());
+    web_push.clone().watch(
+        bus.clone(),
+        accounts.clone(),
+        remote_nodes.clone(),
+        shutdown.clone(),
+    );
     let webrtc = Arc::new(webrtc::WebRtcService::new());
     let jobs = Arc::new(jobs::SessionJobs::new(
         bus.clone(),
