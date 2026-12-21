@@ -183,8 +183,16 @@ export function HomeView({
   // 文件 → 新建 Chat / 新建 Work while this page is open (menubar.tsx `startNew`).
   useEffect(() => {
     const onMode = (e: Event) => {
-      const m = (e as CustomEvent<unknown>).detail;
-      if (m === "chat" || m === "run") setModeState(m);
+      const detail = (e as CustomEvent<unknown>).detail;
+      if (detail === "chat" || detail === "run") {
+        setModeState(detail);
+        return;
+      }
+      if (detail && typeof detail === "object") {
+        const { mode: m, worktree } = detail as { mode?: unknown; worktree?: unknown };
+        if (m === "chat" || m === "run") setModeState(m);
+        if (typeof worktree === "boolean") setChatWorktree(worktree);
+      }
     };
     window.addEventListener("crossagents:mode", onMode);
     return () => window.removeEventListener("crossagents:mode", onMode);
@@ -311,7 +319,15 @@ export function HomeView({
   );
   const [importAllDirs, setImportAllDirs] = useState(false);
   const [importShowAll, setImportShowAll] = useState(false);
-  const [chatWorktree, setChatWorktree] = useState(false);
+  const [chatWorktree, setChatWorktree] = useState(() => {
+    try {
+      const pending = sessionStorage.getItem("crossagents.pendingWorktree") === "1";
+      if (pending) sessionStorage.removeItem("crossagents.pendingWorktree");
+      return pending;
+    } catch {
+      return false;
+    }
+  });
   const [modelOpenSignal, setModelOpenSignal] = useState(0);
   const favorites = useModelFavorites();
   const importable = useHubData(

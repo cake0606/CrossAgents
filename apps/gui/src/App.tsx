@@ -10,7 +10,9 @@ import { TabDragLayer } from "./tabs";
 import { TerminalHydrate, TerminalProblem, TerminalScope, toggleTerminal, useTabShows } from "./terminal";
 import { BrowserHost } from "./browser";
 import { startNew } from "./menubar";
+import { CommandPalette, openCommandPalette, toggleCommandPalette } from "./CommandPalette";
 import { FocusBar } from "./FocusBar";
+import { isInTerminal } from "./focus";
 import { toggleRail } from "./rail";
 import { Sidebar, SidebarRail } from "./Sidebar";
 import { useSystemNotices } from "./notify";
@@ -258,13 +260,13 @@ export function App() {
         e.preventDefault();
         window.location.hash = "/settings";
       } else if (mod && e.key.toLowerCase() === "k") {
+        // Keep Ctrl+K inside xterm terminals on non-Mac (delete to end of line); Cmd+K or outside terminal opens the palette.
+        if (e.ctrlKey && !e.metaKey && isInTerminal(e.target)) return;
         e.preventDefault();
-        if (!sidebar.docked) toggleSidebar();
-        requestAnimationFrame(() => {
-          const search = document.querySelector<HTMLInputElement>(".sidebar .search input");
-          search?.focus();
-          search?.select();
-        });
+        toggleCommandPalette();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        openCommandPalette("> ");
       } else if (e.key === "F11") {
         e.preventDefault();
         getBridge()?.command?.("fullscreen");
@@ -451,6 +453,7 @@ title="拖动调整宽度，双击还原，拖到边上收起"
         />
       )}
       <FileViewerHost />
+      <CommandPalette onToggleTerminal={() => terminalKey.current()} />
       <TabDragLayer />
       <TerminalHydrate />
       <BrowserHost />
@@ -469,6 +472,7 @@ title="拖动调整宽度，双击还原，拖到边上收起"
     return (
       <div className="window window-classic">
         {mismatch ? <VersionMismatchView {...mismatch} /> : <ClassicWindow route={route} />}
+        <CommandPalette onToggleTerminal={() => terminalKey.current()} />
       </div>
     );
   }

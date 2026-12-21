@@ -4,6 +4,7 @@ import {
   addFocusId,
   cycleFocusPane,
   flipFocusPair,
+  mergeLegacyPinnedSessions,
   nextAttentionId,
   openFocusTarget,
   removeFocusId,
@@ -125,4 +126,20 @@ test("nextAttentionId (Alt+n) prioritizes highest urgency and cycles across ties
   assert.equal(nextAttentionId(ids, pri, "t2"), "t4");
   assert.equal(nextAttentionId(ids, pri, "t4"), "t2");
   assert.equal(nextAttentionId(ids, () => 0, "t1"), null);
+});
+
+test("mergeLegacyPinnedSessions migrates s: pins into ordered focus list and keeps run: pins", () => {
+  const res = mergeLegacyPinnedSessions(["a", "b"], ["s:b", "run:r1", "s:c", "s:a", "run:r2"]);
+  assert.deepEqual(res, {
+    ids: ["a", "b", "c"],
+    remainingLegacyPins: ["run:r1", "run:r2"],
+    migrated: true,
+  });
+
+  const noop = mergeLegacyPinnedSessions(["a"], ["run:r1"]);
+  assert.deepEqual(noop, {
+    ids: ["a"],
+    remainingLegacyPins: ["run:r1"],
+    migrated: false,
+  });
 });

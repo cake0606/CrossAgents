@@ -291,9 +291,9 @@ export function FocusBar({ route }: { route: string[] }) {
           <span>FOCUS</span>
         </button>
 
-        <div className="focus-tabs" role="tablist" aria-label="聚焦任务列表">
+        <div className="focus-tabs" role="tablist" aria-label="置顶聚焦会话列表">
           {focusedAgents.length === 0 && (
-            <span className="focus-empty-hint">还没有聚焦任务 · 点右侧 + 添加，或在任意会话按 Alt+A 加入</span>
+            <span className="focus-empty-hint">还没有置顶会话 · 点右侧 + 置顶，或在任意会话按 Alt+A 置顶</span>
           )}
           {focusedAgents.map((agent, idx) => {
             const isPrimary = agent.id === primaryId;
@@ -350,7 +350,7 @@ export function FocusBar({ route }: { route: string[] }) {
                 ]
                   .filter(Boolean)
                   .join(" ")}
-                title={`${idx < 9 ? `Alt+${idx + 1} · ` : ""}${label}\n单击：在当前栏打开（已显示则跳焦点）\nShift+单击：在另一栏打开\n中键：移出聚焦栏`}
+                title={`${idx < 9 ? `Alt+${idx + 1} · ` : ""}${label}\n单击：在当前栏打开（已显示则跳焦点）\nShift+单击：在另一栏打开\n中键：取消置顶`}
                 onClick={(e) => {
                   openFocusedId(agent.id, e.shiftKey || e.ctrlKey || e.metaKey);
                 }}
@@ -369,8 +369,8 @@ export function FocusBar({ route }: { route: string[] }) {
                 <button
                   type="button"
                   className="focus-tab-x"
-                  title="移出聚焦栏（不归档）"
-                  aria-label={`移出 ${label}`}
+                  title="取消置顶（移出聚焦栏，不归档）"
+                  aria-label={`取消置顶 ${label}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     removeFromFocus(agent.id);
@@ -393,7 +393,7 @@ export function FocusBar({ route }: { route: string[] }) {
                 setPickerOpen(false);
                 setHelpOpen(false);
               }}
-              title="聚焦列表之外还有会话在等你处理或出错"
+              title="未置顶的会话中还有等你处理或出错的项"
             >
               <AlertTriangle size={12} />
               <span>其他 {offFocusUrgent.length}</span>
@@ -409,8 +409,8 @@ export function FocusBar({ route }: { route: string[] }) {
               setUrgentOpen(false);
               setPickerQuery("");
             }}
-            title="管理聚焦任务（添加 / 移除）"
-            aria-label="管理聚焦任务"
+            title="管理置顶会话（添加 / 取消置顶）"
+            aria-label="管理置顶会话"
           >
             <Plus size={14} />
           </button>
@@ -477,14 +477,14 @@ export function FocusBar({ route }: { route: string[] }) {
       {pickerOpen && (
         <>
           <div className="focus-pop-scrim" onClick={() => setPickerOpen(false)} />
-          <div className="focus-popover focus-picker" role="dialog" aria-label="选择聚焦任务">
+          <div className="focus-popover focus-picker" role="dialog" aria-label="管理置顶会话">
             <div className="focus-picker-search">
               <Search size={13} />
               <input
                 ref={pickerInputRef}
                 value={pickerQuery}
                 onChange={(e) => setPickerQuery(e.target.value)}
-                placeholder="搜索会话加入 / 移出聚焦栏…"
+                placeholder="搜索会话置顶 / 取消置顶…"
               />
               {pickerQuery && (
                 <button type="button" className="focus-icon-btn" onClick={() => setPickerQuery("")} aria-label="清空">
@@ -532,9 +532,9 @@ export function FocusBar({ route }: { route: string[] }) {
       {urgentOpen && (
         <>
           <div className="focus-pop-scrim" onClick={() => setUrgentOpen(false)} />
-          <div className="focus-popover focus-urgent-pop" role="dialog" aria-label="聚焦外待处理会话">
+          <div className="focus-popover focus-urgent-pop" role="dialog" aria-label="未置顶待处理会话">
             <div className="focus-pop-head">
-              <strong>聚焦列表之外的待处理项</strong>
+              <strong>未置顶的待处理会话</strong>
               <span className="muted tiny">{offFocusUrgent.length} 项</span>
             </div>
             <div className="focus-picker-list">
@@ -565,7 +565,7 @@ export function FocusBar({ route }: { route: string[] }) {
                         setUrgentOpen(false);
                       }}
                     >
-                      加入并查看
+                      置顶并查看
                     </button>
                   </div>
                 );

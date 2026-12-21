@@ -211,6 +211,45 @@
   color: var(--accent-text, var(--accent));
 }
 
+/* Pinned section header focus trigger & Alt+1..9 slot hint */
+.pinned-group .group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.pinned-focus-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.pinned-focus-link:hover {
+  color: var(--accent-text, var(--accent));
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.pinned-group .pin-slot {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 4px;
+  color: var(--muted);
+  background: var(--hover);
+  margin-left: 4px;
+}
+.pinned-group .nav-row:hover .pin-slot {
+  opacity: 0;
+}
+
 .sidebar-rail .rail-btn.focus-on {
   color: var(--accent-text, var(--accent));
   background: color-mix(in srgb, var(--accent) 16%, transparent);

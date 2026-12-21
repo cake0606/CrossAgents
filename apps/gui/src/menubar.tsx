@@ -13,6 +13,7 @@ import { useMedia } from "./lib/media";
 import { isMac, shortcut, shortcutPlatform } from "./lib/shortcuts";
 import { MODES, setTheme, useTheme } from "./lib/theme";
 import { toggleRail, useRail } from "./rail";
+import { openCommandPalette } from "./CommandPalette";
 import { FOCUS_SHORTCUTS, toggleFocusMode, useFocus } from "./focus";
 import { COMPACT, toggleSidebar, useSidebarHidden } from "./titlebar";
 
@@ -23,13 +24,15 @@ type Entry = { label: string; keys?: string; on?: boolean; disabled?: boolean; r
 const REPO = "https://github.com/L1nkkkk/CrossAgents";
 
 /** Starts something new on the start page in `mode` (the page listens when already open). */
-export function startNew(mode: "chat" | "run") {
+export function startNew(mode: "chat" | "run", options?: { worktree?: boolean }) {
   try {
     localStorage.setItem("crossagents.mode", JSON.stringify(mode));
+    if (options?.worktree) sessionStorage.setItem("crossagents.pendingWorktree", "1");
+    else sessionStorage.removeItem("crossagents.pendingWorktree");
   } catch {
     // The start page then keeps its mode.
   }
-  window.dispatchEvent(new CustomEvent("crossagents:mode", { detail: mode }));
+  window.dispatchEvent(new CustomEvent("crossagents:mode", { detail: { mode, worktree: !!options?.worktree } }));
   window.location.hash = "/";
 }
 
@@ -89,7 +92,8 @@ export function MenuBar() {
         { label: "粘贴", keys: "Ctrl+V", run: edit("paste") },
         { label: "全选", keys: "Ctrl+A", run: edit("selectAll") },
         "-",
-        { label: "搜索会话", keys: "Ctrl+K", run: focusSearch },
+        { label: "命令面板", keys: "Ctrl+K", run: () => openCommandPalette() },
+        { label: "搜索侧栏消息", run: focusSearch },
       ],
     },
     {
@@ -207,7 +211,8 @@ function focusSearch() {
 
 const SHORTCUTS: [string, string][] = [
   ["Ctrl+N", "新建对话"],
-  ["Ctrl+K", "搜索会话"],
+  ["Ctrl+K", "打开全局命令面板（搜会话 / 命令 / 项目）"],
+  ["Ctrl+Shift+P", "打开命令面板（仅命令）"],
   ["Ctrl+B", "显示 / 隐藏侧栏"],
   ["Ctrl+I", "显示 / 隐藏对话右侧的信息栏"],
   ["Alt+← / Alt+→", "后退 / 前进"],

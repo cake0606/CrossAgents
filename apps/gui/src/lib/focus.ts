@@ -28,6 +28,40 @@ export function addFocusId(ids: readonly string[], id: string): string[] {
   return [...ids, clean];
 }
 
+/**
+ * Migrates legacy `crossagents.pinned` session keys (`s:<id>`) into the unified ordered
+ * pinned/focus session list while keeping non-session pins (such as `run:<id>`) untouched.
+ */
+export function mergeLegacyPinnedSessions(
+  focusIds: readonly string[],
+  legacyPinnedKeys: readonly string[],
+): { ids: string[]; remainingLegacyPins: string[]; migrated: boolean } {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of focusIds) {
+    const clean = raw.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      ids.push(clean);
+    }
+  }
+  const remainingLegacyPins: string[] = [];
+  let migrated = false;
+  for (const key of legacyPinnedKeys) {
+    if (key.startsWith("s:")) {
+      migrated = true;
+      const clean = key.slice(2).trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        ids.push(clean);
+      }
+    } else {
+      remainingLegacyPins.push(key);
+    }
+  }
+  return { ids, remainingLegacyPins, migrated };
+}
+
 /** Removes `id` from `ids`. */
 export function removeFocusId(ids: readonly string[], id: string): string[] {
   if (!ids.includes(id)) return [...ids];

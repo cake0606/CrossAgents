@@ -49,7 +49,8 @@ import { OsIcon } from "./osIcon";
 import "./sidebar.css";
 import { CHATS, homeOf, selectWorkspace, useWorkspaces, wsHref, wsKey } from "./workspace";
 import { encodeSessionDrag } from "./sessionRef";
-import { addManyToFocus, toggleFocusMode, toggleInFocus, useFocus } from "./focus";
+import { openCommandPalette } from "./CommandPalette";
+import { addManyToFocus, reorderFocus, toggleFocusMode, toggleInFocus, useFocus } from "./focus";
 
 const Confirmed = createContext(true);
 const Needs = createContext<readonly TodoItem[]>([]);
@@ -154,12 +155,9 @@ export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: ()
       <button
         type="button"
         className="rail-btn"
-        title="搜索会话 (Ctrl+K)"
-        aria-label="搜索会话"
-        onClick={() => {
-          onExpand();
-          requestAnimationFrame(() => document.querySelector<HTMLInputElement>(".sidebar .search input")?.focus());
-        }}
+        title="全局命令面板 / 搜索会话 (Ctrl+K)"
+        aria-label="全局命令面板"
+        onClick={() => openCommandPalette()}
       >
         <Icon name="search" size={15} />
       </button>
@@ -179,7 +177,7 @@ export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: ()
           const active = route[0] === "s" && isAgent(agent, route[1]);
           const dotClass = err ? "danger" : waiting ? "warn" : running ? "live" : "";
           const slotLabel = focusIdx !== undefined && focusIdx < 9 ? `[Alt+${focusIdx + 1}] ` : "";
-          const hint = `${slotLabel}${sessionHeading(agent)} · ${err ? "出错" : waiting ? "等你处理" : running ? "运行中" : focusIdx !== undefined ? "聚焦任务" : "有新回复"}`;
+          const hint = `${slotLabel}${sessionHeading(agent)} · ${err ? "出错" : waiting ? "等你处理" : running ? "运行中" : focusIdx !== undefined ? "置顶会话" : "有新回复"}`;
           return (
             <a key={agent.id} className={`rail-btn ${active ? "active" : ""} ${focusIdx !== undefined ? "rail-focused" : ""}`} href={sessionHref(agent)} title={hint} aria-label={hint}>
               <Avatar agent={agent} size={22} />
@@ -543,7 +541,13 @@ export function Sidebar({ route }: { route: string[] }) {
   const { list, tree, agents, loaded } = useWorkspaces();
   const nodes = useNodes();
   const questions = useQuestions();
-  const pinned = usePinned();
+  const runPins = usePinned();
+  const focus = useFocus();
+  const focusIdSet = useMemo(() => new Set(focus.ids), [focus.ids]);
+  const pinned = useMemo(
+    () => new Set([...runPins, ...focus.ids.map((id) => "s:" + id)]),
+    [runPins, focus.ids],
+  );
   const order = projectOrder.use();
   const unread = useUnread();
   // What this hub has, and what it refused (docs/TODO.md §二): entries it did not list are
@@ -653,8 +657,6 @@ export function Sidebar({ route }: { route: string[] }) {
     window.addEventListener("keydown", escape, true);
     return () => window.removeEventListener("keydown", escape, true);
   }, [workMenu, projectMenu, ctxMenu]);
-  const focus = useFocus();
-  const focusIdSet = useMemo(() => new Set(focus.ids), [focus.ids]);
   const hiddenProjectKeys = useHiddenProjects();
   const setWorkArchived = async (group: Work, archived: boolean) => {
     setWorkMenu(null);
@@ -962,26 +964,33 @@ export function Sidebar({ route }: { route: string[] }) {
     setWorkMenu(null);
     setCtxMenu({ agent, x: Math.min(e.clientX, window.innerWidth - 200), y: Math.min(e.clientY, window.innerHeight - 220) });
   };
-  const row = (member: SidebarMember, groupKey?: string, groupIds?: string[], nodeOffline?: boolean) => (
+  const row = (
+    member: SidebarMember,
+    groupKey?: string,
+    groupIds?: string[],
+    nodeOffline?: boolean,
+    pinSlot?: number,
+    onCustomReorder?: (fromId: string, toId: string, after: boolean) => void,
+  ) => (
     <SessionRow
       key={member.agent.id}
       member={member}
       active={isSession(member.agent)}
       nodeOffline={nodeOffline}
+      pinSlot={pinSlot}
       dragKey={groupKey ? { group: groupKey, id: member.agent.id } : undefined}
-      onReorder={groupKey && groupIds ? (fromId, toId, after) => reorderInGroup(groupKey, groupIds, fromId, toId, after) : undefined}
+      onReorder={
+        onCustomReorder ??
+        (groupKey && groupIds ? (fromId, toId, after) => reorderInGroup(groupKey, groupIds, fromId, toId, after) : undefined)
+      }
       onMenu={openRowMenu(member.agent)}
     />
   );
-  const pinnedMembers = [
-    ...new Map(
-      groups
-        .flatMap((g) => g.members)
-        .filter((m) => pinned.has(sessionKey(m.agent)))
-        .map((m) => [m.agent.id, m]),
-    ).values(),
-  ];
-  const pinnedRuns = runs.filter((d) => pinned.has("run:" + d.run.id));
+  const memberById = new Map(groups.flatMap((g) => g.members).map((m) => [m.agent.id, m] as const));
+  const pinnedMembers = focus.ids
+    .map((id) => memberById.get(id))
+    .filter((m): m is SidebarMember => !!m);
+  const pinnedRuns = runs.filter((d) => runPins.has("run:" + d.run.id));
   const done = Object.values(unread).filter((u) => u.kind === "done").length;
   return (
     <Confirmed.Provider value={loaded && !!questions.data && !agents.error && !tree.error && !questions.error}>
@@ -997,11 +1006,11 @@ export function Sidebar({ route }: { route: string[] }) {
               type="button"
               className={`brand-focus-btn ${focus.active ? "on" : ""}`}
               onClick={() => toggleFocusMode()}
-              title={focus.active ? "退出聚焦模式（Alt+F）" : "进入聚焦模式（Alt+F）"}
+              title={focus.active ? "退出聚焦模式（Alt+F）" : "进入聚焦模式，专注查看置顶会话（Alt+F）"}
               aria-pressed={focus.active}
             >
               <Crosshair size={12} />
-              <span>聚焦{focus.ids.length > 0 ? ` ${focus.ids.length}` : ""}</span>
+              <span>聚焦{pinnedMembers.length > 0 ? ` ${pinnedMembers.length}` : ""}</span>
             </button>
           </div>
           <label className="search">
@@ -1129,8 +1138,21 @@ export function Sidebar({ route }: { route: string[] }) {
               <section className="group pinned-group">
                 <div className="group-head static">
                   <span className="group-name">{t("sidebar.pinned")}</span>
+                  {pinnedMembers.length > 0 && (
+                    <button
+                      type="button"
+                      className="pinned-focus-link"
+                      onClick={() => toggleFocusMode()}
+                      title="进入聚焦模式，专注查看这些置顶会话（Alt+F）"
+                    >
+                      <Crosshair size={11} />
+                      <span>聚焦查看</span>
+                    </button>
+                  )}
                 </div>
-                {pinnedMembers.map((m) => row(m))}
+                {pinnedMembers.map((m, idx) =>
+                  row(m, "__pinned", undefined, undefined, idx < 9 ? idx + 1 : undefined, reorderFocus),
+                )}
                 {pinnedRuns.map((d) => (
                   <Row
                     key={d.run.id}
@@ -1349,12 +1371,12 @@ export function Sidebar({ route }: { route: string[] }) {
                       const added = addManyToFocus(ids);
                       const name = projectMenu.group.name;
                       setProjectMenu(null);
-                      flashToast(added > 0 ? `已将「${name}」的 ${added} 个会话加入聚焦栏` : `「${name}」的会话已在聚焦栏中`);
+                      flashToast(added > 0 ? `已置顶「${name}」的 ${added} 个会话（聚焦模式同步）` : `「${name}」的会话已全部置顶`);
                     }}
                   >
-                    <Crosshair size={13} />
+                    <Icon name="pin" size={13} />
                     <span className="menu-text">
-                      <span className="menu-label">将本项目会话加入聚焦栏</span>
+                      <span className="menu-label">置顶本项目会话（同步到聚焦）</span>
                     </span>
                   </button>
                 )}
@@ -1374,7 +1396,7 @@ export function Sidebar({ route }: { route: string[] }) {
                   }}
                 >
                   <span className="menu-text">
-                    <span className="menu-label">{focusIdSet.has(ctxMenu.agent.id) ? "移出聚焦栏" : "加入聚焦栏"}</span>
+                    <span className="menu-label">{focusIdSet.has(ctxMenu.agent.id) ? "取消置顶" : "置顶会话（同步到聚焦）"}</span>
                   </span>
                 </button>
                 <button
@@ -1387,18 +1409,6 @@ export function Sidebar({ route }: { route: string[] }) {
                 >
                   <span className="menu-text">
                     <span className="menu-label">重命名标题…</span>
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="menu-item"
-                  onClick={() => {
-                    togglePinned(sessionKey(ctxMenu.agent));
-                    setCtxMenu(null);
-                  }}
-                >
-                  <span className="menu-text">
-                    <span className="menu-label">{pinned.has(sessionKey(ctxMenu.agent)) ? "取消置顶" : "置顶会话"}</span>
                   </span>
                 </button>
                 <button
@@ -1740,6 +1750,7 @@ function SessionRow({
   member,
   active,
   nodeOffline,
+  pinSlot,
   dragKey,
   onReorder,
   onMenu,
@@ -1747,6 +1758,7 @@ function SessionRow({
   member: SidebarMember;
   active: boolean;
   nodeOffline?: boolean;
+  pinSlot?: number;
   dragKey?: { group: string; id: string };
   onReorder?: (fromId: string, toId: string, after: boolean) => void;
   onMenu?: (e: ReactMouseEvent) => void;
@@ -1870,6 +1882,13 @@ function SessionRow({
           {!uncertain && !needs && (error || failed) && <span className="face-badge danger">!</span>}
           {!uncertain && !needs && !error && fresh && <span className="face-badge fresh" />}
         </span>
+      }
+      after={
+        pinSlot !== undefined ? (
+          <span className="pin-slot" title={`Alt+${pinSlot} 快速切换`} aria-hidden="true">
+            {pinSlot}
+          </span>
+        ) : undefined
       }
       label={
         <span className="member-top">
@@ -2097,11 +2116,11 @@ function Row({
   /** The right-click menu of this row. */
   onMenu?: (e: ReactMouseEvent) => void;
 }) {
-  const pinned = usePinned();
+  const runPins = usePinned();
   const focus = useFocus();
   const archiveRow = useContext(Archiving);
-  const isPinned = !!pinKey && pinned.has(pinKey);
-  const isFocused = !!beside && focus.ids.includes(beside);
+  const sessionPinId = pinKey?.startsWith("s:") ? pinKey.slice(2) : null;
+  const isPinned = sessionPinId ? focus.ids.includes(sessionPinId) : !!pinKey && runPins.has(pinKey);
   const openAside = (e: ReactMouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -2215,20 +2234,6 @@ function Row({
       </a>
       {dot && <span className={`row-dot ${dot}`} aria-hidden="true" />}
       <span className="row-actions">
-        {beside && (
-          <button
-            className={`icon-btn ${isFocused ? "on" : ""}`}
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              toggleInFocus(beside, archive ? archive.topic?.trim() || displayName(archive) : undefined);
-            }}
-            title={isFocused ? "移出聚焦栏" : "加入聚焦栏"}
-            aria-label={isFocused ? "移出聚焦栏" : "加入聚焦栏"}
-          >
-            <Crosshair size={13} />
-          </button>
-        )}
         {beside && !active && (
           <button className="icon-btn" onClick={openAside} title={t("sidebar.openBeside")} aria-label={t("sidebar.openBeside")}>
             <Icon name="beside" size={13} />
@@ -2250,8 +2255,22 @@ function Row({
         {pinKey && (
           <button
             className={`icon-btn ${isPinned ? "on" : ""}`}
-            onClick={() => togglePinned(pinKey)}
-            title={t(isPinned ? "sidebar.unpin" : "sidebar.pin")}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (sessionPinId) {
+                toggleInFocus(sessionPinId, archive ? archive.topic?.trim() || displayName(archive) : undefined);
+              } else {
+                togglePinned(pinKey);
+              }
+            }}
+            title={
+              sessionPinId
+                ? isPinned
+                  ? "取消置顶（移出聚焦模式 · Alt+A）"
+                  : "置顶会话（同步到聚焦模式 · Alt+A）"
+                : t(isPinned ? "sidebar.unpin" : "sidebar.pin")
+            }
             aria-label={t(isPinned ? "sidebar.unpin" : "sidebar.pin")}
           >
             <Icon name="pin" size={13} />

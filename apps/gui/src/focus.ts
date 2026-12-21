@@ -6,6 +6,7 @@ import {
   cycleFocusPane,
   effectiveSide,
   flipFocusPair,
+  mergeLegacyPinnedSessions,
   nextAttentionId,
   openFocusTarget,
   removeFocusId,
@@ -25,6 +26,7 @@ import { focusSession, focusedOf, layoutNow, setBeside } from "./panes";
 import { isSidebarHidden, setSidebarHidden } from "./titlebar";
 
 const STORAGE_KEY = "crossagents.focus";
+const LEGACY_PINNED_KEY = "crossagents.pinned";
 
 export type FocusState = {
   active: boolean;
@@ -41,32 +43,55 @@ type PersistedFocus = {
 };
 
 export const FOCUS_SHORTCUTS: readonly [string, string][] = [
-  ["Alt+F", "进入 / 退出聚焦模式（自动收起/恢复侧栏）"],
-  ["Alt+A", "将当前会话加入 / 移出聚焦栏"],
+  ["Alt+F", "进入 / 退出聚焦模式（专注查看置顶会话）"],
+  ["Alt+A", "置顶 / 取消置顶当前会话（同步到聚焦栏）"],
   ["Alt+H / Alt+L", "焦点切到左栏 / 右栏并聚焦输入框"],
-  ["Alt+1 ~ Alt+9", "在当前栏打开第 N 个聚焦任务（已在另一栏则跳过去）"],
-  ["Alt+J / Alt+K", "当前栏轮换下一个 / 上一个屏外聚焦任务"],
+  ["Alt+1 ~ Alt+9", "在当前栏打开第 N 个置顶会话（已在另一栏则跳过去）"],
+  ["Alt+J / Alt+K", "当前栏轮换下一个 / 上一个屏外置顶会话"],
   ["Alt+Z", "放大当前焦点栏 ↔ 恢复双栏（tmux zoom）"],
   ["Alt+V", "开 / 关左右双栏"],
   ["Alt+S", "左右两栏互换位置"],
   ["Alt+W", "整对翻页（如 [1|2] ↔ [3|4]）"],
-  ["Alt+N", "跳到下一个等你处理 / 出错 / 新完成的聚焦任务"],
+  ["Alt+N", "跳到下一个等你处理 / 出错 / 新完成的置顶会话"],
 ];
 
 function loadPersisted(): PersistedFocus {
+  let active = false;
+  let ids: string[] = [];
+  let prevSidebarHidden: boolean | null = null;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as PersistedFocus;
-    if (!parsed || typeof parsed !== "object") return {};
-    return {
-      active: Boolean(parsed.active),
-      ids: Array.isArray(parsed.ids) ? parsed.ids.filter((x): x is string => typeof x === "string" && x.length > 0) : [],
-      prevSidebarHidden: typeof parsed.prevSidebarHidden === "boolean" ? parsed.prevSidebarHidden : null,
-    };
+    if (raw) {
+      const parsed = JSON.parse(raw) as PersistedFocus;
+      if (parsed && typeof parsed === "object") {
+        active = Boolean(parsed.active);
+        ids = Array.isArray(parsed.ids) ? parsed.ids.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+        prevSidebarHidden = typeof parsed.prevSidebarHidden === "boolean" ? parsed.prevSidebarHidden : null;
+      }
+    }
   } catch {
-    return {};
+    // Ignore storage read errors.
   }
+
+  try {
+    const rawLegacy = localStorage.getItem(LEGACY_PINNED_KEY);
+    if (rawLegacy) {
+      const parsedLegacy = JSON.parse(rawLegacy);
+      if (Array.isArray(parsedLegacy)) {
+        const legacyKeys = parsedLegacy.filter((x): x is string => typeof x === "string");
+        const merged = mergeLegacyPinnedSessions(ids, legacyKeys);
+        if (merged.migrated) {
+          ids = merged.ids;
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({ active, ids, prevSidebarHidden }));
+          localStorage.setItem(LEGACY_PINNED_KEY, JSON.stringify(merged.remainingLegacyPins));
+        }
+      }
+    }
+  } catch {
+    // Ignore legacy migration errors.
+  }
+
+  return { active, ids, prevSidebarHidden };
 }
 
 const initial = loadPersisted();
@@ -215,12 +240,12 @@ export function removeFromFocus(id: string) {
   emit({ ...state, ids });
 }
 
-/** Toggles an agent in/out of the focus list and shows brief status feedback. */
+/** Toggles an agent in/out of the unified pinned/focus list and shows brief status feedback. */
 export function toggleInFocus(id: string, label?: string): boolean {
   const res = toggleFocusId(state.ids, id);
   emit({ ...state, ids: res.ids });
   const who = label ? `「${label}」` : "当前会话";
-  flashFocusToast(res.added ? `已加入聚焦栏：${who}（${res.ids.length}）` : `已移出聚焦栏：${who}`);
+  flashFocusToast(res.added ? `已置顶：${who}（${res.ids.length}，聚焦模式同步）` : `已取消置顶：${who}`);
   return res.added;
 }
 
@@ -259,7 +284,7 @@ export function enterFocusMode(validIds?: ReadonlySet<string>) {
       focusComposerOn(effectiveSide(slot), !!slot.beside);
     }
   }
-  flashFocusToast(ids.length > 0 ? `聚焦模式已开启（${ids.length} 个任务 · Alt+H/L 切栏）` : "聚焦模式已开启 · 按 Alt+A 或点 + 加入任务");
+  flashFocusToast(ids.length > 0 ? `聚焦模式已开启（${ids.length} 个置顶会话 · Alt+H/L 切栏）` : "聚焦模式已开启 · 置顶会话或按 Alt+A 加入");
 }
 
 /** Exits Focus Mode and restores the sidebar to its state prior to entering Focus Mode. */
@@ -337,7 +362,7 @@ export function flipActivePair(validIds?: ReadonlySet<string>) {
   const ids = liveFocusIds(validIds);
   const next = flipFocusPair(ids, currentPaneSlot());
   if (!next) {
-    flashFocusToast("至少需要 2 个聚焦任务才能整对翻页");
+    flashFocusToast("至少需要 2 个置顶会话才能整对翻页");
     return;
   }
   applyTransition(next, true);
@@ -362,7 +387,7 @@ export function toggleVerticalSplit(validIds?: ReadonlySet<string>) {
   const slot = currentPaneSlot();
   const next = toggleSplitState(ids, slot);
   if (!next) {
-    flashFocusToast("需要至少 2 个聚焦任务才能开启双栏");
+    flashFocusToast("需要至少 2 个置顶会话才能开启双栏");
     return;
   }
   applyTransition(next, true);
@@ -384,7 +409,7 @@ export function jumpToNextAttention(priorityOf: (id: string) => number, validIds
   const active = currentFocusedSession();
   const target = nextAttentionId(ids, priorityOf, active);
   if (!target) {
-    flashFocusToast("聚焦任务目前没有待处理或新完成的通知");
+    flashFocusToast("置顶会话目前没有待处理或新完成的通知");
     return;
   }
   const next = openFocusTarget(target, currentPaneSlot());
