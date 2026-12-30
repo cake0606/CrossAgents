@@ -3,7 +3,8 @@ import { ChevronLeft, ChevronRight, Download, ExternalLink, Files, Maximize2, Mi
 import { api, errorText, getBridge, scopePath } from "./api";
 import { Prose } from "./components";
 import { previewKind, watchRevision } from "./lib/preview";
-import { loadAgentMedia, triggerDownload } from "./lib/mediaLoader";
+import { saveBlob } from "./lib/download";
+import { loadAgentMedia } from "./lib/mediaLoader";
 import { openTool } from "./panes";
 import { selectPreview, usePreviewChoice } from "./previewSelection";
 import "./preview.css";
@@ -128,7 +129,7 @@ function LiveFile({ agent, path }: Source) {
     try {
       const latest = probeError ? undefined : await api.agentPreview(agent, path);
       const media = await loadAgentMedia(agent, path, undefined, latest?.version);
-      triggerDownload(media.url, media.name);
+      await saveBlob(media.blob, media.name);
     } catch (e) { setSaveError(errorText(e)); }
     finally { setSaving(false); }
   }

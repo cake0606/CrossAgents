@@ -1,3 +1,5 @@
+import { interceptExternal, openExternal } from "./lib/external";
+import { saveNative } from "./lib/download";
 import { browserBusy, browserTabs } from "./browser";
 import { startUiUpdates } from "./lib/quietUpdate";
 import { startRestartHandoff } from "./lib/restart";
@@ -17,6 +19,9 @@ export function installTauriBridge() {
   const tauri = (window as Window & { __TAURI__?: { core?: TauriCore } }).__TAURI__?.core;
   if (!tauri || window.crossagents) return;
   const { Channel, invoke } = tauri;
+  const follow = (event: MouseEvent) => interceptExternal(event, openExternal);
+  document.addEventListener("click", follow, true);
+  document.addEventListener("auxclick", follow, true);
   const withHandoff = startRestartHandoff();
 
   const events = new Set<(data: string) => void>();
@@ -220,6 +225,7 @@ export function installTauriBridge() {
       return () => statuses.delete(listener);
     },
     pickFolder: (opts) => invoke<string | null>("pick_folder", { allowSelfNode: opts?.allowSelfNode ?? false }),
+    saveFile: (blob, name) => saveNative(invoke, blob, name),
     openPath: (scope, path) => invoke<{ copy: boolean }>("open_path", { scope, path }),
     writeClipboard: (text) => invoke<void>("write_clipboard", { text }),
     setTheme: ({ dark }) => { void invoke("set_theme", { dark }).catch(console.warn); },

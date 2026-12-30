@@ -314,6 +314,7 @@ export interface CrossAgentsBridge {
   useShippedHub?(): Promise<void>;
   /** Asks for a folder in the system dialog; null when cancelled. Allowed in remote mode when targeting this machine's node (`allowSelfNode: true`). */
   pickFolder?(opts?: { allowSelfNode?: boolean }): Promise<string | null>;
+  saveFile?(blob: Blob, name: string): Promise<void>;
   writeClipboard?(text: string): Promise<void>;
   /**
    * Opens a file of a scope (`scope` is its API prefix, e.g. `/v1/agents/Rex`; `path` is relative

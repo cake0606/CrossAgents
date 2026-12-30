@@ -18,6 +18,7 @@ mod browser;
 mod browser_bookmarks;
 mod chrome;
 mod desktop;
+mod download;
 mod extensions;
 mod file_preview;
 mod remote;
@@ -282,6 +283,9 @@ fn main() {
         hub_events,
         desktop::pick_folder,
         desktop::open_path,
+        download::download_begin,
+        download::download_write,
+        download::download_finish,
         desktop::write_clipboard,
         desktop::set_theme,
         desktop::window_command,
@@ -359,6 +363,7 @@ fn main() {
         .manage(desktop::Zoom::default())
         .manage(desktop::WindowModeState::default())
         .manage(desktop::OpenCopies::default())
+        .manage(download::Downloads::default())
         .manage(desktop::NoticeListener::default())
         .manage(ui_state.clone())
         .manage(browser::Tabs::default())
@@ -433,6 +438,7 @@ fn main() {
                 .on_page_load(|window, event| {
                     if event.event() == tauri::webview::PageLoadEvent::Started {
                         let handle = window.app_handle();
+                        handle.state::<download::Downloads>().clear();
                         if ui::preserve_tabs(handle) {
                             browser::hide_all(handle);
                         } else {

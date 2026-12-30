@@ -57,6 +57,8 @@ import type { TaskStatus } from "@bindings/TaskStatus";
 import { api, errorText } from "./api";
 import { cachedPlugin, usePlugins } from "./hub";
 import { parseBlocks, parseInline, softBreaks, type Block, type Inline, type InlineMediaKind } from "./lib/markdown";
+import { binaryPreview } from "./lib/preview";
+import { selectPreview } from "./previewSelection";
 import { MediaCard } from "./MediaCard";
 import { ImageLightbox } from "./ImageLightbox";
 import { codeFileTarget, docLinkPath } from "./lib/filelinks";
@@ -311,12 +313,17 @@ const DocLinksContext = createContext<{ dir: string; open: (path: string, line?:
 export const DocLinksProvider = DocLinksContext.Provider;
 
 /** A markdown link to a file: a button opening the viewer (plain text without a scope). */
-function FileLink({ path, line, children }: { path: string; line?: number; children: ReactNode }) {
+function FileLink({ path, line, children, resolved = false }: { path: string; line?: number; children: ReactNode; resolved?: boolean }) {
   const scope = useFileScope();
   const doc = useContext(DocLinksContext);
   if (!scope) return <>{children}</>;
+  const follow = () => {
+    if (doc) doc.open(resolved ? path : docLinkPath(doc.dir, path), line);
+    else if (scope.kind === "agent" && !line && binaryPreview(path)) selectPreview(scope.agent, path);
+    else openFile({ scope, path, line });
+  };
   return (
-    <button className="file-link" title={line ? `${path} 第 ${line} 行` : path} onClick={() => (doc ? doc.open(docLinkPath(doc.dir, path), line) : openFile({ scope, path, line }))}>
+    <button type="button" className={resolved ? "file-link code" : "file-link"} title={line ? `${path} 第 ${line} 行` : path} onClick={follow}>
       {children}
     </button>
   );
@@ -326,30 +333,30 @@ function FileLink({ path, line, children }: { path: string; line?: number; child
 function InlineCode({ text }: { text: string }) {
   const scope = useFileScope();
   const target = scope ? codeFileTarget(text) : undefined;
-  const doc = useContext(DocLinksContext);
   const found = useResolved(target ? scope : null, target?.path);
   if (!scope || !target || !found) return <code>{text}</code>;
-  return (
-    <button
-      className="file-link code"
-      title={target.line ? `打开 ${found} 第 ${target.line} 行` : `打开 ${found}`}
-      onClick={() => (doc ? doc.open(found, target.line) : openFile({ scope, path: found, line: target.line }))}
-    >
-      {text}
-    </button>
-  );
+  return <FileLink path={found} line={target.line} resolved>{text}</FileLink>;
 }
 
 /** A reply's headings sit inside a conversation, so they start small; a document's do not. */
 const REPLY_HEADINGS = ["h3", "h3", "h4", "h5", "h6", "h6"] as const;
 const DOC_HEADINGS = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
 
+function hasMedia(span: Inline): boolean {
+  return span.t === "media" || ("children" in span && span.children.some(hasMedia));
+}
+
 function renderBlocks(blocks: Block[], doc = false, headingIds?: string[], headings?: { n: number }): ReactNode[] {
   const flowing = (text: string) => renderInline(parseInline(doc ? softBreaks(text) : text));
   return blocks.map((b, i) => {
     switch (b.t) {
-      case "p":
-        return <p key={i}>{flowing(b.text)}</p>;
+      case "p": {
+        const spans = parseInline(doc ? softBreaks(b.text) : b.text);
+        // A media card contains block controls and cannot be a child of <p>.
+        return spans.some(hasMedia)
+          ? <div className="media-paragraph" key={i}>{renderInline(spans)}</div>
+          : <p key={i}>{renderInline(spans)}</p>;
+      }
       case "h": {
         const H = (doc ? DOC_HEADINGS : REPLY_HEADINGS)[b.level - 1];
         const heading = headingIds ? headings!.n++ : undefined;

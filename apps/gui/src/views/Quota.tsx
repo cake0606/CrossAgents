@@ -1,5 +1,6 @@
 // Account quota at a glance, with management and usage history on demand.
 
+import { openExternal } from "../lib/external";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { AccountProviderMeta } from "@bindings/AccountProviderMeta";
 import type { AccountQuota } from "@bindings/AccountQuota";
@@ -1129,7 +1130,7 @@ function AddAccount({
           return;
         }
         waitRef.current = null;
-        if (started.url) window.open(started.url, "_blank");
+        if (started.url) openExternal(started.url);
       }
       onDone();
     } catch (err) {

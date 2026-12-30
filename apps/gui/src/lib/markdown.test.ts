@@ -129,3 +129,20 @@ test("inline: audio, video, pdf and text embeds become media nodes", () => {
   assert.deepEqual(parseInline("![摘要](summary.txt)"), [{ t: "media", kind: "text", alt: "摘要", path: "summary.txt" }]);
   assert.deepEqual(parseInline("![打包](dist/out.zip)"), [{ t: "media", kind: "file", alt: "打包", path: "dist/out.zip" }]);
 });
+
+test("release URLs, balanced parentheses and remote files are browser links, never local media", () => {
+  const url = "https://github.com/cake0606/CrossAgents/releases/download/v1/test_(arm64).zip?a=1&b=2#asset";
+  const label = { t: "text", text: url };
+  const link = { t: "link", href: url, children: [label] };
+  assert.deepEqual(parseInline("[" + url + "](" + url + ")"), [link]);
+  assert.deepEqual(parseInline("下载：" + url + "。"), [{ t: "text", text: "下载：" }, link, { t: "text", text: "。" }]);
+  assert.deepEqual(parseInline("`" + url + "`"), [{ t: "code", text: url }]);
+  assert.equal(parseInline("[报告](https://example.org/1.pdf)")[0].t, "link");
+});
+
+test("archives get a download card; previewable documents and line references stay clickable", () => {
+  assert.deepEqual(parseInline("[下载](dist/test%201.zip)"), [{ t: "media", kind: "file", alt: "下载", path: "dist/test 1.zip" }]);
+  for (const path of ["a.pdf", "a.DOCX", "a.xlsx", "a.pptx", "a.png", "a.zip:42"]) {
+    assert.equal(parseInline("[文件](" + path + ")")[0].t, "file");
+  }
+});

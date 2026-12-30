@@ -29,6 +29,7 @@ import { setChatProfile, useChatProfile, type ChatProfile } from "../lib/chatPro
 import { requestRestart, useUiUpdate, useUpdateState } from "../lib/updates";
 import { groupModels, prettyModel, vendorLabel } from "../lib/models";
 import { cursorFamilies, usesVariantReasoning } from "../lib/reasoning";
+import { saveBlob } from "../lib/download";
 import { exportPreferences, importPreferences, PREFERENCES_MAX_BYTES } from "../lib/preferencesTransfer";
 import { FONTS, MODES, PAPERS, resolve, setTheme, useTheme } from "../lib/theme";
 import { AgentsPage } from "./Agents";
@@ -149,17 +150,13 @@ function AppearancePage() {
 function PreferencesTransfer() {
   const picker = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string>();
-  function download() {
+  async function download() {
     try {
-      const url = URL.createObjectURL(new Blob([exportPreferences(localStorage)], { type: "application/json" }));
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = "CrossAgents-个性化设置.json";
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const blob = new Blob([exportPreferences(localStorage)], { type: "application/json" });
+      await saveBlob(blob, "CrossAgents-个性化设置.json");
       setError(undefined);
-    } catch {
-      setError("无法导出这台设备的设置。");
+    } catch (err) {
+      setError(`无法导出这台设备的设置。${errorText(err)}`);
     }
   }
 

@@ -7,6 +7,7 @@
 // tool against the tab and posts the result. The person can take a tab over meanwhile; while it
 // is theirs, a request for it is answered `human_control` until they hand it back.
 
+import { openExternal as launchInBrowser } from "./lib/external";
 import { restoredTabs, tabsSaved, type BrowserTabs, type TabState } from "./lib/quietUpdate";
 import { writeClipboard } from "./lib/clipboard";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -1139,7 +1140,7 @@ function BrowserBar({ page }: { page: Page }) {
 
   const canExternal = /^https?:/i.test(page.url);
   const openExternal = () => {
-    if (canExternal) void getBridge()?.browser?.openExternal?.(page.url);
+    if (canExternal) launchInBrowser(page.url);
   };
 
   /** Opens `url` in this built-in tab, syncing cookies from the connected Chrome first if available. */

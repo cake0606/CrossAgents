@@ -5,6 +5,7 @@
 // markdown.test.ts.
 
 import { fileLinkTarget } from "./filelinks.ts";
+import { binaryPreview } from "./preview.ts";
 import { mediaKindOfPath } from "./attachments.ts";
 
 export type InlineMediaKind = "audio" | "video" | "pdf" | "text" | "file";
@@ -185,7 +186,7 @@ export function softBreaks(text: string): string {
   });
 }
 
-const INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|~~([\s\S]+?)~~|\*([^\s*](?:[\s\S]*?[^\s*])?)\*|(?<![\w])_([^\s_](?:[\s\S]*?[^\s_])?)_(?![\w])|!\[([^\]]*)\]\(([^)\s]+)\)|\[([^\]]+)\]\(([^)\s]+)\)|\n/;
+const INLINE = /(`+)([\s\S]*?[^`])\1(?!`)|\*\*([\s\S]+?)\*\*|__([\s\S]+?)__|~~([\s\S]+?)~~|\*([^\s*](?:[\s\S]*?[^\s*])?)\*|(?<![\w])_([^\s_](?:[\s\S]*?[^\s_])?)_(?![\w])|!\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)|(?<![\w/])(https?:\/\/(?:[^\s<>"\x60()，。！？；、（）【】“”]|\([^\s()]*\))+)|\n/i;
 
 /** An embedded media or image reference; web addresses stay links since the page loads no remote media. */
 function imageNode(alt: string, target: string, all: string): Inline {
@@ -199,7 +200,7 @@ function imageNode(alt: string, target: string, all: string): Inline {
 }
 
 /** Inline spans of `text`. Links keep only http(s) and mailto targets and local files; others stay text. */
-export function parseInline(text: string): Inline[] {
+export function parseInline(text: string, insideLink = false): Inline[] {
   const out: Inline[] = [];
   let rest = text;
   while (rest) {
@@ -209,25 +210,30 @@ export function parseInline(text: string): Inline[] {
       break;
     }
     if (m.index > 0) out.push({ t: "text", text: rest.slice(0, m.index) });
-    const [all, , code, strong, strong2, del, em, em2, imageAlt, imageTarget, label, href] = m;
+    const [all, , code, strong, strong2, del, em, em2, imageAlt, imageTarget, label, href, url] = m;
     if (imageTarget !== undefined) out.push(imageNode(imageAlt, imageTarget, all));
     else if (code !== undefined) out.push({ t: "code", text: code.trim() });
-    else if (strong !== undefined || strong2 !== undefined) out.push({ t: "strong", children: parseInline(strong ?? strong2) });
-    else if (del !== undefined) out.push({ t: "del", children: parseInline(del) });
-    else if (em !== undefined || em2 !== undefined) out.push({ t: "em", children: parseInline(em ?? em2) });
-    else if (label !== undefined) {
-      if (/^(https?:|mailto:)/i.test(href)) out.push({ t: "link", href, children: parseInline(label) });
+    else if (strong !== undefined || strong2 !== undefined) out.push({ t: "strong", children: parseInline(strong ?? strong2, insideLink) });
+    else if (del !== undefined) out.push({ t: "del", children: parseInline(del, insideLink) });
+    else if (em !== undefined || em2 !== undefined) out.push({ t: "em", children: parseInline(em ?? em2, insideLink) });
+    else if (url !== undefined) {
+      const target = url.replace(/[.,;:!?\]}]+$/, "");
+      const text: Inline = { t: "text", text: target };
+      out.push(insideLink ? text : { t: "link", href: target, children: [text] });
+      if (target.length < url.length) out.push({ t: "text", text: url.slice(target.length) });
+    } else if (label !== undefined) {
+      if (/^(https?:|mailto:)/i.test(href)) out.push({ t: "link", href, children: parseInline(label, true) });
       else {
         const file = fileLinkTarget(href);
         if (file) {
           const kind = !file.line ? mediaKindOfPath(file.path) : undefined;
-          if (kind === "audio" || kind === "video") {
+          if (kind === "audio" || kind === "video" || (kind === "file" && !binaryPreview(file.path))) {
             out.push({ t: "media", kind, alt: label, path: file.path });
           } else {
             out.push(
               file.line
-                ? { t: "file", path: file.path, line: file.line, children: parseInline(label) }
-                : { t: "file", path: file.path, children: parseInline(label) },
+                ? { t: "file", path: file.path, line: file.line, children: parseInline(label, true) }
+                : { t: "file", path: file.path, children: parseInline(label, true) },
             );
           }
         } else out.push({ t: "text", text: all });

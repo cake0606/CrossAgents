@@ -4,6 +4,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { Download, Eye, FileAudio, FileText, FileVideo, Film, File as FileIcon, Loader2, Play, X } from "lucide-react";
+import { saveBlob } from "./lib/download";
 import { selectPreview } from "./previewSelection";
 import { previewKind } from "./lib/preview";
 import { CopyButton } from "./components";
@@ -15,7 +16,6 @@ import {
   loadAttachmentBlob,
   mediaCacheKey,
   mediaErrorText,
-  triggerDownload,
   type LoadedMedia,
 } from "./lib/mediaLoader";
 
@@ -55,6 +55,7 @@ export function MediaCard({
       : attachmentCacheKey(source.agent, source.id);
 
   const [loaded, setLoaded] = useState<LoadedMedia | undefined>(() => getCachedMedia(cacheKey));
+  const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
   const [progress, setProgress] = useState<{ loaded: number; total: number } | undefined>();
   const [error, setError] = useState<string | undefined>();
@@ -108,11 +109,24 @@ export function MediaCard({
   }, [cacheKey, error, fetchMedia, loaded, loading, mediaKind, sizeHint]);
 
   const handleDownload = async () => {
-    const res = loaded ?? (await fetchMedia());
-    if (res) triggerDownload(res.url, res.name || displayName);
+    if (saving) return;
+    setSaving(true);
+    setError(undefined);
+    try {
+      const res = loaded ?? (await fetchMedia());
+      if (res) await saveBlob(res.blob, res.name || displayName);
+    } catch (e) {
+      setError(mediaErrorText(e));
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handlePreviewPdf = async () => {
+    if (source.kind === "agentMedia") {
+      selectPreview(source.agent, source.path);
+      return;
+    }
     const res = loaded ?? (await fetchMedia());
     if (res) setPdfOpen(true);
   };
@@ -150,7 +164,7 @@ export function MediaCard({
                 <span>加载</span>
               </button>
             )}
-            <button type="button" className="ghost icon" onClick={() => void handleDownload()} title="下载音频" aria-label="下载音频">
+            <button type="button" className="ghost icon" disabled={loading || saving} onClick={() => void handleDownload()} title="下载音频" aria-label="下载音频">
               <Download size={14} />
             </button>
           </div>
@@ -197,7 +211,7 @@ export function MediaCard({
                 <span>加载播放</span>
               </button>
             )}
-            <button type="button" className="ghost icon" onClick={() => void handleDownload()} title="下载视频" aria-label="下载视频">
+            <button type="button" className="ghost icon" disabled={loading || saving} onClick={() => void handleDownload()} title="下载视频" aria-label="下载视频">
               <Download size={14} />
             </button>
           </div>
@@ -240,7 +254,7 @@ export function MediaCard({
                 {loading ? <Loader2 size={13} className="spin" /> : <Eye size={13} />}
                 <span>预览</span>
               </button>
-              <button type="button" className="ghost icon" onClick={() => void handleDownload()} title="下载 PDF" aria-label="下载 PDF">
+              <button type="button" className="ghost icon" disabled={loading || saving} onClick={() => void handleDownload()} title="下载 PDF" aria-label="下载 PDF">
                 <Download size={14} />
               </button>
             </div>
@@ -261,7 +275,7 @@ export function MediaCard({
               <div className="media-modal-bar">
                 <span className="media-modal-title">{displayName}</span>
                 <div className="media-actions">
-                  <button type="button" className="ghost small" onClick={() => triggerDownload(loaded.url, loaded.name || displayName)}>
+                  <button type="button" className="ghost small" disabled={loading || saving} onClick={() => void handleDownload()}>
                     <Download size={13} />
                     <span>下载</span>
                   </button>
@@ -270,6 +284,7 @@ export function MediaCard({
                   </button>
                 </div>
               </div>
+              {error && <div className="media-error">{error}</div>}
               <iframe className="media-pdf-frame" src={loaded.url} title={displayName} />
             </div>
           </div>
@@ -297,7 +312,7 @@ export function MediaCard({
               {loading ? <Loader2 size={13} className="spin" /> : <Eye size={13} />}
               <span>{textOpen ? "收起" : "预览"}</span>
             </button>
-            <button type="button" className="ghost icon" onClick={() => void handleDownload()} title="下载文件" aria-label="下载文件">
+            <button type="button" className="ghost icon" disabled={loading || saving} onClick={() => void handleDownload()} title="下载文件" aria-label="下载文件">
               <Download size={14} />
             </button>
           </div>
@@ -341,7 +356,7 @@ export function MediaCard({
               <Eye size={13} />预览
             </button>
           )}
-          <button type="button" className="ghost small" onClick={() => void handleDownload()} disabled={loading}>
+          <button type="button" className="ghost small" disabled={loading || saving} onClick={() => void handleDownload()}>
             {loading ? <Loader2 size={13} className="spin" /> : <Download size={13} />}
             <span>下载</span>
           </button>

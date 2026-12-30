@@ -105,9 +105,10 @@ export async function loadAgentMedia(
       if (chunk.eof || decoded.byteLength === 0 || offset >= total) break;
     }
 
-    if (version && (offset !== total || (await api.agentPreview(agent, path)).version !== version)) {
+    if (version && (await api.agentPreview(agent, path)).version !== version) {
       throw new Error("文件已更新，请重新获取");
     }
+    if (offset !== total) throw new Error("文件未传输完整，请重试");
     const blob = new Blob(parts, { type: mime });
     const url = URL.createObjectURL(blob);
     let text: string | undefined;
@@ -164,6 +165,7 @@ export async function loadAttachmentBlob(
       if (chunk.eof !== false || decoded.byteLength === 0 || offset >= total) break;
     }
 
+    if (offset !== total) throw new Error("文件未传输完整，请重试");
     const blob = new Blob(parts, { type: mime });
     const url = URL.createObjectURL(blob);
     let text: string | undefined;
@@ -183,16 +185,6 @@ export async function loadAttachmentBlob(
 
   inFlight.set(key, task);
   return task;
-}
-
-export function triggerDownload(url: string, filename: string) {
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename || "download";
-  a.style.display = "none";
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
 }
 
 export function mediaErrorText(err: unknown): string {

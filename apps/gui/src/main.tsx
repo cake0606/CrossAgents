@@ -1,5 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { LinkError } from "./LinkError";
 import { App } from "./App";
 import { RestartDialog } from "./RestartDialog";
 import { startActivity } from "./activity";
@@ -36,6 +37,7 @@ if (start) {
     <StrictMode>
       <App />
       <RestartDialog />
+      <LinkError />
     </StrictMode>,
   );
 }

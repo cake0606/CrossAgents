@@ -8,6 +8,7 @@ import { api, getBridge } from "./api";
 import type { HubInfo } from "@bindings/HubInfo";
 import type { CrossAgentsBridge } from "./bridge";
 import { Icon } from "./components";
+import { openExternal } from "./lib/external";
 import { buildTag } from "./lib/build";
 import { useMedia } from "./lib/media";
 import { isMac, shortcut, shortcutPlatform } from "./lib/shortcuts";
@@ -22,7 +23,7 @@ type Command = Parameters<NonNullable<CrossAgentsBridge["command"]>>[0];
 
 type Entry = { label: string; keys?: string; on?: boolean; disabled?: boolean; run: () => void } | "-" | { heading: string };
 
-const REPO = "https://github.com/L1nkkkk/CrossAgents";
+const REPO = "https://github.com/cake0606/CrossAgents";
 
 /** Starts something new on the start page in `mode` (the page listens when already open). */
 export function startNew(mode: "chat" | "run", options?: { worktree?: boolean }) {
@@ -121,8 +122,8 @@ export function MenuBar() {
       entries: [
         { label: "键盘快捷键", keys: "Ctrl+/", run: () => setDialog("keys") },
         "-",
-        { label: "项目主页", run: () => window.open(REPO, "_blank") },
-        { label: "报告问题", run: () => window.open(`${REPO}/issues`, "_blank") },
+        { label: "项目主页", run: () => openExternal(REPO) },
+        { label: "报告问题", run: () => openExternal(`${REPO}/issues`) },
         "-",
         { label: "关于 CrossAgents", run: () => setDialog("about") },
       ],
