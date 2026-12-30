@@ -26,10 +26,10 @@ pub(super) fn requested(config: &Path) -> bool {
     )
 }
 
-fn wait_for_owner(owner: &File, timeout: Duration) -> Result<bool, String> {
+fn wait_for_lock(file: &File, timeout: Duration) -> Result<bool, String> {
     let deadline = Instant::now() + timeout;
     loop {
-        match owner.try_lock() {
+        match file.try_lock() {
             Ok(()) => return Ok(true),
             Err(std::fs::TryLockError::WouldBlock) => {
                 if Instant::now() >= deadline {
@@ -46,7 +46,7 @@ fn wait_for_owner(owner: &File, timeout: Duration) -> Result<bool, String> {
 // helper between the shutdown acknowledgement and destruction of the desktop.
 pub(super) fn stop(config: &Path) -> Result<File, String> {
     let owner = lock(config).map_err(|e| e.to_string())?;
-    if wait_for_owner(&owner, Duration::ZERO)? {
+    if wait_for_lock(&owner, Duration::ZERO)? {
         return Ok(owner);
     }
     let request = File::options()
@@ -56,8 +56,12 @@ pub(super) fn stop(config: &Path) -> Result<File, String> {
         .truncate(false)
         .open(config.with_file_name("node-service.quit"))
         .map_err(|e| e.to_string())?;
-    request.try_lock().map_err(|e| e.to_string())?;
-    if wait_for_owner(&owner, Duration::from_secs(4))? {
+    // The helper may be polling requested() with a shared lock just as we
+    // create the file. Let that probe finish before signalling a full quit.
+    if !wait_for_lock(&request, Duration::from_millis(400))? {
+        return Err("后台节点的退出请求正忙，请稍后重试。".into());
+    }
+    if wait_for_lock(&owner, Duration::from_secs(4))? {
         return Ok(owner);
     }
     // Older previews only understand the sharing preference. Do not change it
@@ -99,6 +103,32 @@ mod tests {
     }
 
     #[test]
+    fn quit_waits_for_a_concurrent_request_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("remote-v1.json");
+        let owner = lock(&config).unwrap();
+        owner.try_lock().unwrap();
+        let path = config.with_file_name("node-service.quit");
+        fs::write(&path, b"").unwrap();
+        let probe = File::open(path).unwrap();
+        probe.try_lock_shared().unwrap();
+        let file = config.clone();
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(probe);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !requested(&file) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(owner);
+        });
+        let _guard = stop(&config).unwrap();
+        child.join().unwrap();
+        assert!(!requested(&config));
+    }
+
+    #[test]
     fn idle_quit_needs_no_config_and_does_not_create_one() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("remote-v1.json");
@@ -112,6 +142,6 @@ mod tests {
         let config = dir.path().join("remote-v1.json");
         let owner = lock(&config).unwrap();
         owner.try_lock().unwrap();
-        assert!(!wait_for_owner(&lock(&config).unwrap(), Duration::from_millis(25)).unwrap());
+        assert!(!wait_for_lock(&lock(&config).unwrap(), Duration::from_millis(25)).unwrap());
     }
 }
