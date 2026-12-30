@@ -97,6 +97,7 @@ async fn pair_and_reconnect_without_inherited_proxy() {
         endpoint: endpoint.clone(),
         relay: Some(relay.clone()),
         custom_relay: false,
+        public_addr: None,
         addrs: vec![],
         secret: "fixture".into(),
         host: "test".into(),
