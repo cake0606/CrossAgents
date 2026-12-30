@@ -31,6 +31,7 @@ import { groupModels, prettyModel, vendorLabel } from "../lib/models";
 import { cursorFamilies, usesVariantReasoning } from "../lib/reasoning";
 import { saveBlob } from "../lib/download";
 import { exportPreferences, importPreferences, PREFERENCES_MAX_BYTES } from "../lib/preferencesTransfer";
+import { TERMINAL_FONTS, terminalFontFamily, terminalFontKey, type TerminalFont } from "../lib/terminals";
 import { FONTS, MODES, PAPERS, resolve, setTheme, useTheme } from "../lib/theme";
 import { AgentsPage } from "./Agents";
 import { AvatarGallery } from "./AvatarGallery";
@@ -140,10 +141,43 @@ function AppearancePage() {
             ))}
           </div>
         </div>
+        <TerminalFontSetting font={theme.terminalFont} />
       </div>
       <AvatarGallery />
       <PreferencesTransfer />
     </section>
+  );
+}
+
+// FontFaceSet.check also succeeds for unknown system families. With a
+// missing face the same sample measures differently across fallback fonts.
+function hasLocalFont(family: string) {
+  const ctx = document.createElement("canvas").getContext("2d");
+  if (!ctx) return true;
+  const width = (fallback: string) => {
+    ctx.font = `32px ${family}, ${fallback}`;
+    return ctx.measureText("Wi01l.").width;
+  };
+  return width("serif") === width("monospace");
+}
+
+function TerminalFontSetting({ font }: { font: TerminalFont }) {
+  const [consolas] = useState(() => hasLocalFont("Consolas"));
+  return (
+    <div className="setting-line terminal-font-setting">
+      <div>
+        <label className="setting-label" htmlFor="terminal-font">终端字体</label>
+        <div className="setting-hint" style={{ fontFamily: terminalFontFamily(font, "var(--font-mono)") }}>
+          {font !== "jetbrains" && " main · "}0O 1Il · 终端
+        </div>
+      </div>
+      <select id="terminal-font" value={font} onChange={e => setTheme({ terminalFont: terminalFontKey(e.target.value) })}>
+        {TERMINAL_FONTS.map(f => <option key={f.key} value={f.key}>{f.label}</option>)}
+      </select>
+      {font === "consolas" && !consolas && (
+        <div className="setting-hint" role="status">本机未检测到 Consolas，已使用 JetBrainsMono Nerd Font Mono。</div>
+      )}
+    </div>
   );
 }
 

@@ -2,6 +2,27 @@
 
 import { dockTabs, shownTab, type DockId, type Docks } from "./docks.ts";
 
+export const TERMINAL_FONTS = [
+  { key: "nerd", label: "JetBrainsMono Nerd Font Mono" },
+  { key: "consolas", label: "Consolas" },
+  { key: "jetbrains", label: "JetBrains Mono" },
+] as const;
+export type TerminalFont = typeof TERMINAL_FONTS[number]["key"];
+
+// The same patched face has a short family name on Windows. Keep the icon
+// glyphs available when Consolas supplies the ordinary characters.
+const NERD_MONO = '"JetBrainsMono Nerd Font Mono", "JetBrainsMono NFM"';
+
+export function terminalFontKey(value: unknown): TerminalFont {
+  return TERMINAL_FONTS.find(f => f.key === value)?.key ?? "nerd";
+}
+
+export function terminalFontFamily(key: TerminalFont, fallback: string): string {
+  const base = fallback || "monospace";
+  if (key === "jetbrains") return base;
+  return key === "consolas" ? `Consolas, ${NERD_MONO}, ${base}` : `${NERD_MONO}, ${base}`;
+}
+
 export const DEFAULT_TERMINAL_DOCK: DockId = "right";
 
 /** The panel the toggle should fold, if it is showing a terminal from this project. */

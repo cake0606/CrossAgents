@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_TERMINAL_DOCK, fromBase64, openTerminalDock, takeBatch, termLabels } from "./terminals.ts";
+import { DEFAULT_TERMINAL_DOCK, fromBase64, openTerminalDock, takeBatch, terminalFontFamily, terminalFontKey, termLabels } from "./terminals.ts";
 import type { Docks } from "./docks.ts";
 
 test("new terminals default to the right; the toggle folds only a visible terminal's dock", () => {
@@ -54,4 +54,18 @@ test("terminals are numbered within their project", () => {
     { id: "c", project: "p" },
   ]);
   assert.deepEqual([labels.get("a"), labels.get("b"), labels.get("c")], ["终端", "终端", "终端 2"]);
+});
+
+test("terminal font preferences preserve the existing fallback and Windows Nerd Font aliases", () => {
+  const base = '"JetBrains Mono", "CA CJK", monospace';
+  const nerd = terminalFontFamily("nerd", base);
+  assert.equal(nerd, `"JetBrainsMono Nerd Font Mono", "JetBrainsMono NFM", ${base}`);
+  assert.equal(terminalFontFamily("consolas", base), `Consolas, ${nerd}`);
+  assert.equal(terminalFontFamily("jetbrains", base), base);
+  assert.equal(terminalFontFamily("jetbrains", ""), "monospace");
+});
+
+test("an older or malformed theme cannot supply arbitrary font CSS", () => {
+  for (const key of [undefined, null, "Consolas; color:red", 3]) assert.equal(terminalFontKey(key), "nerd");
+  for (const key of ["consolas", "nerd", "jetbrains"]) assert.equal(terminalFontKey(key), key);
 });

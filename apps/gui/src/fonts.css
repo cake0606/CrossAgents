@@ -8,6 +8,19 @@
 @import "@fontsource/jetbrains-mono/400.css";
 @import "@fontsource/jetbrains-mono/500.css";
 
+/* WebKit can hide user-installed fonts. Use the bundled Nerd Fonts v3.4.0
+   faces in the terminal only; the license ships next to the fonts. */
+@font-face {
+  font-family: "JetBrainsMono Nerd Font Mono";
+  font-weight: 400;
+  src: url("/fonts/jetbrains-mono-nerd/JetBrainsMonoNerdFontMono-Regular.ttf") format("truetype");
+}
+@font-face {
+  font-family: "JetBrainsMono Nerd Font Mono";
+  font-weight: 700;
+  src: url("/fonts/jetbrains-mono-nerd/JetBrainsMonoNerdFontMono-Bold.ttf") format("truetype");
+}
+
 @font-face {
   font-family: "CA CJK";
   font-weight: 100 549;

@@ -6,11 +6,12 @@
 
 import { useSyncExternalStore } from "react";
 import { getBridge } from "../api";
+import { terminalFontKey, type TerminalFont } from "./terminals";
 
 export type Mode = "system" | "light" | "dark";
 export type Paper = "plain" | "paper" | "mist" | "ink";
 export type FontStyle = "sans" | "soft" | "serif";
-export type ThemeChoice = { mode: Mode; paper: Paper; font: FontStyle };
+export type ThemeChoice = { mode: Mode; paper: Paper; font: FontStyle; terminalFont: TerminalFont };
 export type Applied = "light" | "light-paper" | "light-mist" | "dark";
 
 export const FONTS: { key: FontStyle; label: string }[] = [
@@ -33,7 +34,7 @@ export const PAPERS: { key: Paper; label: string; hint: string; swatch: string; 
 ];
 
 const KEY = "crossagents.theme";
-const DEFAULT: ThemeChoice = { mode: "system", paper: "plain", font: "sans" };
+const DEFAULT: ThemeChoice = { mode: "system", paper: "plain", font: "sans", terminalFont: "nerd" };
 const listeners = new Set<() => void>();
 let choice: ThemeChoice = load();
 let started = false;
@@ -44,7 +45,7 @@ function load(): ThemeChoice {
     const mode = MODES.some((m) => m.key === saved?.mode) ? saved.mode : DEFAULT.mode;
     const paper = PAPERS.some((p) => p.key === saved?.paper) ? saved.paper : DEFAULT.paper;
     const font = FONTS.some((f) => f.key === saved?.font) ? saved.font : DEFAULT.font;
-    return { mode, paper, font };
+    return { mode, paper, font, terminalFont: terminalFontKey(saved?.terminalFont) };
   } catch {
     return DEFAULT;
   }

@@ -13,7 +13,8 @@ import type { TerminalInfo } from "@bindings/TerminalInfo";
 import { api, errorText, getBridge } from "./api";
 import { Icon, isAgent, useAgents } from "./components";
 import { useHubData } from "./hub";
-import { DEFAULT_TERMINAL_DOCK, fromBase64, takeBatch, termLabels } from "./lib/terminals";
+import { useTheme } from "./lib/theme";
+import { DEFAULT_TERMINAL_DOCK, fromBase64, takeBatch, terminalFontFamily, termLabels } from "./lib/terminals";
 import { closeBottom, closeTools, isTermTab, peekTab, placeTab, shutTab, termTab, useLayout, type DockTarget, type TabId, type TermTab } from "./panes";
 import { CHATS, homeOf, isChat, wsKey } from "./workspace";
 import { isRemoteNodeId } from "./nodes";
@@ -358,6 +359,7 @@ export function TerminalBody({ tab, dock }: { tab: TermTab; dock: DockTarget }) 
   const term = all.find((t) => termTab(t.info.id) === tab);
   const box = useRef<HTMLDivElement>(null);
   const id = term?.info.id;
+  const { terminalFont } = useTheme();
 
   useEffect(() => {
     const el = box.current;
@@ -388,6 +390,22 @@ export function TerminalBody({ tab, dock }: { tab: TermTab; dock: DockTarget }) 
       live.host.remove();
     };
   }, [id]);
+
+  // xterm measures cells when fontFamily changes. Wait for the face first,
+  // and keep the current screen and PTY attached even if the choice changes.
+  useEffect(() => {
+    if (!term) return;
+    let active = true;
+    const mono = getComputedStyle(document.documentElement).getPropertyValue("--font-mono").trim();
+    const family = terminalFontFamily(terminalFont, mono);
+    const apply = () => {
+      if (!active) return;
+      term.xterm.options.fontFamily = family;
+      fitTerm(term);
+    };
+    void document.fonts.load(`${term.xterm.options.fontSize}px ${family}`, "M").then(apply, apply);
+    return () => { active = false; };
+  }, [term, terminalFont]);
 
   if (!term) return <p className="muted small tool-blank">这个终端已经结束。</p>;
   return (

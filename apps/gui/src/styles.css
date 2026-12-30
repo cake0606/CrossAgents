@@ -1533,6 +1533,9 @@ body.tab-dragging, body.tab-dragging * { cursor: grabbing !important; user-selec
 .setting-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); }
 .setting-line { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 12px 16px; border-top: 1px solid var(--border); }
 .setting-card > .setting-line:first-child { border-top: 0; }
+.terminal-font-setting { row-gap: 8px; }
+.terminal-font-setting select { width: auto; max-width: 100%; }
+.terminal-font-setting [role="status"] { flex-basis: 100%; margin: 0; }
 .chat-profile-identity { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .chat-profile-actions { flex-wrap: wrap; }
 #chat-profile-name { width: min(100%, 240px); }
