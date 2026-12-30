@@ -10,6 +10,7 @@ import type { HubEvent } from "../../hub";
 import { useHubData } from "../../hub";
 import type { ProjectInfo } from "../../lib/expertise";
 import { shortId } from "../../lessons/lessons";
+import { PROJECTS_CHANGED } from "../../lessons/projects";
 
 const relevant = (e: HubEvent) => e.type === "run.created" || e.type === "lesson.created" || e.type === "lesson.updated";
 
@@ -118,6 +119,7 @@ export function ProjectsPanel() {
     setNotice(undefined);
     try {
       await work();
+      window.dispatchEvent(new Event(PROJECTS_CHANGED));
       setNotice(done);
       setTick((n) => n + 1);
     } catch (err) {

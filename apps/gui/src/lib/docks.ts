@@ -8,6 +8,17 @@ export type Docks<T extends string = string> = Record<DockId, Dock<T>>;
 
 export const dockOf = <T extends string>(docks: Docks<T>, tab: T): DockId | null => (docks.right.tabs.includes(tab) ? "right" : docks.bottom.tabs.includes(tab) ? "bottom" : null);
 
+/** A name follows the tab between docks, never its position. Clearing it restores the live title. */
+export function tabNamesFor(docks: Docks, names: unknown): Record<string, string> {
+  const kept: Record<string, string> = {};
+  if (!names || typeof names !== "object") return kept;
+  for (const tab of [...docks.right.tabs, ...docks.bottom.tabs]) {
+    const name = (names as Record<string, unknown>)[tab];
+    if (typeof name === "string" && name.trim()) kept[tab] = name.trim();
+  }
+  return kept;
+}
+
 /** The tab a dock shows: its active one if it still holds that, else its first. */
 export function shownTab<T extends string>(dock: Dock<T>): T | null {
   return dock.active !== null && dock.tabs.includes(dock.active) ? dock.active : (dock.tabs[0] ?? null);

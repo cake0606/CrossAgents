@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { RestartDialog } from "./RestartDialog";
 import { startActivity } from "./activity";
 import { startEventLog } from "./eventlog";
 import { startExtensionsUi } from "./extensions/wire";
@@ -34,6 +35,7 @@ if (start) {
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <App />
+      <RestartDialog />
     </StrictMode>,
   );
 }

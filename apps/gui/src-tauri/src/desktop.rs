@@ -13,6 +13,7 @@ use tauri::{
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::DialogExt;
+#[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
@@ -51,6 +52,12 @@ pub struct Notice {
     agent_id: Option<String>,
 }
 
+#[cfg(target_os = "macos")]
+#[path = "mac_notices.rs"]
+mod mac_notices;
+#[cfg(target_os = "macos")]
+pub use mac_notices::install_notice_actions;
+
 #[tauri::command]
 pub fn listen_for_notice(
     webview: Webview,
@@ -63,40 +70,59 @@ pub fn listen_for_notice(
 }
 
 #[tauri::command]
-pub fn notify(app: AppHandle, window: Window, notice: Notice) -> Result<(), String> {
+pub fn notify(app: AppHandle, window: Window, mut notice: Notice) -> Result<(), String> {
     if window.is_focused().unwrap_or(true) {
         return Ok(());
     }
+    notice.title = notice.title.chars().take(120).collect();
+    notice.body = notice.body.chars().take(300).collect();
+    #[cfg(target_os = "macos")]
+    return app
+        .run_on_main_thread(move || mac_notices::deliver(&notice))
+        .map_err(|err| err.to_string());
+    #[cfg(not(target_os = "macos"))]
+    send_notification(&app, notice)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn send_notification(app: &AppHandle, notice: Notice) -> Result<(), String> {
     let mut toast = app
         .notification()
         .builder()
-        .title(notice.title.chars().take(120).collect::<String>())
-        .body(notice.body.chars().take(300).collect::<String>());
+        .title(notice.title)
+        .body(notice.body);
     if let Some(agent) = notice.agent_id {
         toast = toast.extra("agentId", agent);
     }
     toast.show().map_err(|err| err.to_string())
 }
 
+fn open_notice(app: &AppHandle, agent: Option<String>) {
+    show_window(app);
+    if let Some(agent) = agent
+        && let Some(channel) = &*app
+            .state::<NoticeListener>()
+            .0
+            .lock()
+            .expect("notice listener")
+    {
+        let _ = channel.send(agent);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn install_notice_actions(app: &AppHandle) -> tauri_plugin_notification::Result<()> {
     let handle = app.clone();
     app.notification().on_action(move |action| {
         if action.action_id() != "tap" {
             return;
         }
-        show_window(&handle);
-        if let Some(agent) = action
+        let agent = action
             .notification()
             .and_then(|toast| toast.extra().get("agentId"))
             .and_then(serde_json::Value::as_str)
-            && let Some(channel) = &*handle
-                .state::<NoticeListener>()
-                .0
-                .lock()
-                .expect("notice listener")
-        {
-            let _ = channel.send(agent.to_owned());
-        }
+            .map(str::to_owned);
+        open_notice(&handle, agent);
     })
 }
 
@@ -114,6 +140,7 @@ pub enum WindowAction {
     ZoomOut,
     ZoomReset,
     Reload,
+    Restart,
     Devtools,
     Fullscreen,
     Quit,
@@ -150,6 +177,7 @@ pub fn window_command(
         }),
         WindowAction::Close => window.close(),
         WindowAction::Reload => webview.reload(),
+        WindowAction::Restart => return crate::updates::restart(&app),
         WindowAction::Fullscreen => window
             .is_fullscreen()
             .and_then(|full| window.set_fullscreen(!full)),
@@ -2025,6 +2053,7 @@ mod tests {
             "zoomOut",
             "zoomReset",
             "reload",
+            "restart",
             "devtools",
             "fullscreen",
             "quit",

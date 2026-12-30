@@ -1,6 +1,6 @@
 import type { Agent } from "@bindings/Agent";
 
-function recruiterOf(agent: Agent): string | null {
+export function recruiterOf(agent: Agent): string | null {
   const by = (agent.config as Record<string, unknown> | null)?.spawned_by_agent;
   return typeof by === "string" && by.length > 0 ? by : null;
 }

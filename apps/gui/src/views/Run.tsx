@@ -10,6 +10,7 @@ import type { UpdateRunPolicyRequest } from "@bindings/UpdateRunPolicyRequest";
 import { navigate } from "../App";
 import { ApplyButton } from "../apply";
 import { ApiError, api, errorText } from "../api";
+import { archiveAgent } from "../archive";
 import { DeleteRunDialog } from "../deleteRun";
 import { HandoffChain, OutcomeChip, freshLabel, isEscalated } from "../handoff";
 import { TaskRuns } from "../attempts";
@@ -248,12 +249,13 @@ export function RunView({
  */
 function Participants({ tasks, agents }: { tasks: Task[]; agents?: Agent[] }) {
   const [error, setError] = useState<string>();
+  const { pending } = useAgents();
   const worked = tasks.filter((t) => t.handoffs.length > 0);
   if (!worked.length) return null;
   async function restore(id: string) {
     setError(undefined);
     try {
-      await api.archiveAgent(id, false);
+      await archiveAgent(id, false);
     } catch (err) {
       setError(errorText(err));
     }
@@ -281,7 +283,7 @@ function Participants({ tasks, agents }: { tasks: Task[]; agents?: Agent[] }) {
                   {who?.archived_at && (
                     <>
                       <span className="chip">已归档</span>
-                      <button className="ghost small" onClick={() => void restore(h.to)} title="恢复后可以再被指定用本人（fresh: false）">
+                      <button className="ghost small" disabled={pending.has(h.to)} onClick={() => void restore(h.to)} title="恢复后可以再被指定用本人（fresh: false）">
                         恢复
                       </button>
                     </>

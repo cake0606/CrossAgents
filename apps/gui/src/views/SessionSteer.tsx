@@ -25,7 +25,7 @@ export function SteerItem({ item }: { item: TranscriptItem }) {
       {item.read ? (
         // Read: an ordinary message of yours, the same as Bubble's.
         <div className="bubble bubble-md">
-          <div className="bubble-text">
+          <div className="bubble-text" data-find-part="">
             <Prose text={item.text} />
           </div>
           <div className="bubble-foot">
@@ -35,7 +35,7 @@ export function SteerItem({ item }: { item: TranscriptItem }) {
       ) : (
         <div className="steer-inserted">
           <div className="bubble bubble-md steer-waiting">
-            <div className="bubble-text">
+            <div className="bubble-text" data-find-part="">
               <Prose text={item.text} />
             </div>
             {ended && (

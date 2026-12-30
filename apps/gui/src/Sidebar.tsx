@@ -12,11 +12,12 @@ import { Archive, Crosshair, Ellipsis, Eye, EyeOff } from "lucide-react";
 import { deliveryOf, lastError, markAllSeen, useActivity, useDelivery, useUnread } from "./activity";
 import { agentHasRunningJobs, useAgentRunningJobs, useRunningJobs } from "./jobs";
 import { api, errorText } from "./api";
+import { archiveAgent, archiveWork, useAgents, useWorks } from "./archive";
 import type { DevHub } from "./bridge";
 import { buildTag } from "./lib/build";
 import { footerIdentity } from "./lib/devices";
 import { sessionNumber } from "./lib/agentName";
-import { useUpdateState } from "./lib/updates";
+import { requestRestart, useUiUpdate, useUpdateState } from "./lib/updates";
 import { Avatar, BrandMark, Icon, ModelMark, VendorMark, ago, displayName, isAgent, relationText, sessionHref } from "./components";
 import { useConnectionStatus, onHubEvent, useHubData } from "./hub";
 import { ChatAvatar } from "./ChatAvatar";
@@ -33,11 +34,11 @@ import { SessionPeek, TaskSegments, type PeekFacts } from "./SessionPeek";
 import { CENTRE_MACHINE, agentMachine, buildMachineGroups, machineFoldKey, partitionHiddenProjects, projectFoldKey, reorderIds, searchMachineGroups, type SidebarMachine, capped, groupClosed, shortSince, summaryText, type SidebarGroup, type SidebarMember } from "./lib/sidebarTree";
 import { runBatchArchive, selectSafeIdleArchiveTargets, undoBatchArchive } from "./lib/projectArchive";
 import { agentMachineKey, cleanAccountLabel, groupAccountsByDevice, isThisMachineNode, normalizeNodeOs, selectNode, sortNodesDeviceFirst, useNodes } from "./nodes";
-import { todoItems, visibleTodos, type TodoItem } from "./lib/todos";
+import { todoItems, todoProject, visibleTodos, type TodoItem } from "./lib/todos";
 import { useUnsortedIssues } from "./lessons/unsorted";
 import { useUnboundProjects } from "./lessons/projects";
 import { FEATURE_LABELS, hiddenByHub, missingText, useFeatureSupport, useHubFeatures } from "./lib/features";
-import { useQuestions } from "./questions";
+import { revealQuestion, useQuestions } from "./questions";
 import { startNew } from "./menubar";
 import { level, resetText, tightest } from "./lib/quota";
 import { openBeside, usePanes } from "./panes";
@@ -112,7 +113,7 @@ const CRAWL_PX_PER_MS = 0.04;
 const CRAWL_MIN_PX = 8;
 /** Minimalist 44px collapsed icon rail: expand, new, search, focus, live/waiting session avatars, tools popover, settings. */
 export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: () => void }) {
-  const agents = useHubData(() => api.listAgents().then((r) => r.agents), [], (e) => e.type.startsWith("agent."));
+  const agents = useAgents();
   const questions = useQuestions();
   const unread = useUnread();
   const runningJobs = useRunningJobs();
@@ -234,8 +235,13 @@ export function SidebarRail({ route, onExpand }: { route: string[]; onExpand: ()
 
 /** How long a row's archive can be taken back from the sidebar. */
 const UNDO_WINDOW = 8000;
-const Archiving = createContext<(agent: Agent) => void>(() => {});
-const actionWord = (action: TodoItem["action"]) => t(action === "answer" ? "sidebar.answer" : action === "confirm" ? "sidebar.confirm" : "sidebar.view");
+const Archiving = createContext<{ archive: (agent: Agent) => void; pending: ReadonlySet<string> }>({ archive: () => {}, pending: new Set() });
+function actionWord(item: TodoItem) {
+  if (item.kind === "approval") return t("sidebar.approve");
+  if (item.kind === "acceptance") return t("sidebar.accept");
+  if (item.kind === "paused") return t("sidebar.paused");
+  return t(item.action === "answer" ? "sidebar.answer" : item.action === "confirm" ? "sidebar.confirm" : "sidebar.view");
+}
 
 /**
  * Moves a row's clipped line to its end while the row is hovered, past the hover actions that sit
@@ -266,27 +272,32 @@ function crawl(row: HTMLElement): () => void {
   };
 }
 
-/** Archives from a row, then offers it back for a moment; a failure stays until it is closed. */
+type ArchiveNote = { agent: Agent; pending?: string; error?: string };
+
+/** The row moves immediately. Only offer undo after the hub has finished cleanup. */
 function useArchiveNote() {
-  const [note, setNote] = useState<{ agent: Agent; error?: string } | null>(null);
+  const [note, setNote] = useState<ArchiveNote | null>(null);
+  const current = useRef<ArchiveNote | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
-  const show = (next: { agent: Agent; error?: string } | null) => {
+  useEffect(() => () => { clearTimeout(timer.current); current.current = null; }, []);
+  const show = (next: ArchiveNote | null) => {
     clearTimeout(timer.current);
+    current.current = next;
     setNote(next);
-    if (next && !next.error) timer.current = setTimeout(() => setNote(null), UNDO_WINDOW);
+    if (next && !next.error && !next.pending) timer.current = setTimeout(() => show(null), UNDO_WINDOW);
   };
-  const archive = (agent: Agent) => {
-    api.archiveAgent(agent.id, true).then(
-      () => show({ agent }),
-      (err) => show({ agent, error: t("sidebar.archiveFailed", { name: displayName(agent), reason: errorText(err) }) }),
-    );
+  const change = async (agent: Agent, archived: boolean) => {
+    const name = displayName(agent);
+    const request = { agent, pending: t(archived ? "sidebar.archiving" : "sidebar.restoring", { name }) };
+    show(request);
+    try {
+      await archiveAgent(agent.id, archived);
+      if (current.current === request) show(archived ? { agent } : null);
+    } catch (err) {
+      show({ agent, error: t(archived ? "sidebar.archiveFailed" : "sidebar.undoFailed", { name, reason: errorText(err) }) });
+    }
   };
-  const undo = (agent: Agent) => {
-    show(null);
-    api.archiveAgent(agent.id, false).catch((err) => show({ agent, error: t("sidebar.undoFailed", { name: displayName(agent), reason: errorText(err) }) }));
-  };
-  return { note, archive, undo, close: () => show(null) };
+  return { note, archive: (agent: Agent) => void change(agent, true), undo: (agent: Agent) => void change(agent, false), close: () => show(null) };
 }
 const sessionKey = (a: Agent) => "s:" + a.id;
 const sessionHeading = (agent: Agent, title = agent.topic?.trim() || t("session.untitled")) =>
@@ -302,25 +313,6 @@ type WorkArchiveActions = {
   pending: ReadonlySet<string>;
 };
 const WorkArchiving = createContext<WorkArchiveActions | null>(null);
-
-/**
- * The work groups (docs/tasks/G1.md §3.5): one row each, however many rounds they have had.
- * This is the list only — one request — so every group can be placed under its project without
- * reading each group's rounds. `WorkDetails` below reads those, and only for a row that opens.
- * `enabled` is false on a hub that does not have the page (an older hub, or one whose token may
- * not read it), which this then does not even ask.
- */
-function useWorks(enabled: boolean) {
-  return useHubData(
-    async () => {
-      if (!enabled) return [];
-      const { works } = await api.listWorks();
-      return works.slice().sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-    },
-    [enabled],
-    (e) => e.type.startsWith("work.") || e.type.startsWith("run."),
-  );
-}
 
 /** Work details are shared by the sidebar: read on a row's fold, refreshed while it stays open. */
 const workDetails = new WorkDetails();
@@ -622,7 +614,7 @@ export function Sidebar({ route }: { route: string[] }) {
     runs,
     now: Date.now(),
   });
-  const unsortedIssues = useUnsortedIssues(runs);
+  const unsortedIssues = useUnsortedIssues(runs.filter(({ run }) => runState(run.status).bucket !== "ended"));
   const unboundProjects = useUnboundProjects(runs);
   // Pages an extension registered (`ca.pages`): each is one row here, and only while it loaded.
   const extensionPages = [...useExtensions().pages.values()];
@@ -634,7 +626,7 @@ export function Sidebar({ route }: { route: string[] }) {
   const [ctxMenu, setCtxMenu] = useState<{ agent: Agent; x: number; y: number } | null>(null);
   const [workMenu, setWorkMenu] = useState<{ work: Work; x: number; y: number } | null>(null);
   const [projectMenu, setProjectMenu] = useState<{ group: SidebarGroup; machineKey: string; foldKey: string; x: number; y: number } | null>(null);
-  const [workPending, setWorkPending] = useState<ReadonlySet<string>>(new Set());
+  const workPending = works.pending;
   const [renameTarget, setRenameTarget] = useState<{ agent: Agent; value: string } | null>(null);
   const [toast, setToast] = useState<{ message: string; undo?: () => void } | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -660,19 +652,11 @@ export function Sidebar({ route }: { route: string[] }) {
   const hiddenProjectKeys = useHiddenProjects();
   const setWorkArchived = async (group: Work, archived: boolean) => {
     setWorkMenu(null);
-    setWorkPending((pending) => new Set(pending).add(group.id));
     try {
-      await api.archiveWork(group.id, archived);
-      works.reload();
+      await archiveWork(group.id, archived);
       flashToast(t(archived ? "sidebar.workArchived" : "sidebar.workRestored", { name: group.title }));
     } catch (err) {
       flashToast(t(archived ? "sidebar.archiveFailed" : "sidebar.undoFailed", { name: group.title, reason: errorText(err) }));
-    } finally {
-      setWorkPending((pending) => {
-        const next = new Set(pending);
-        next.delete(group.id);
-        return next;
-      });
     }
   };
   const workArchiveActions: WorkArchiveActions | null = workArchive.show ? {
@@ -738,8 +722,8 @@ export function Sidebar({ route }: { route: string[] }) {
       everyone,
       targets.map((a) => a.id),
       [],
-      (id, archived) => api.archiveAgent(id, archived, archived ? { onlyIfIdle: true } : undefined),
-      (id, archived) => api.archiveWork(id, archived),
+      (id, archived) => archiveAgent(id, archived, archived ? { onlyIfIdle: true } : undefined),
+      archiveWork,
     );
     if (result.succeededAgentIds.length === 0) {
       flashToast(`归档空闲会话失败（${result.failedAgentIds.length} 个失败）`);
@@ -750,8 +734,8 @@ export function Sidebar({ route }: { route: string[] }) {
       setToast(null);
       void undoBatchArchive(
         result,
-        (id, archived) => api.archiveAgent(id, archived),
-        (id, archived) => api.archiveWork(id, archived),
+        archiveAgent,
+        archiveWork,
       ).then(({ failedCount }) => {
         if (failedCount > 0) flashToast(`撤销部分失败（${failedCount} 项未恢复）`);
       });
@@ -768,6 +752,13 @@ export function Sidebar({ route }: { route: string[] }) {
   const archiveWholeProject = async (group: SidebarGroup, machineKey: string, foldKey: string) => {
     setProjectMenu(null);
     const isCentre = machineKey === CENTRE_MACHINE;
+    // Moving the last row optimistically must not let a second click hide
+    // the project while its previous archive can still fail.
+    if (everyone.some(a => agents.pending.has(a.id) && agentMachine(a) === machineKey && wsKey(homeOf(a)) === group.key) ||
+        (isCentre && allWorks.some(w => workPending.has(w.id) && workProject(w) === group.key))) {
+      flashToast("项目中有会话或工作组正在处理，请稍后重试");
+      return;
+    }
     const targetAgents = everyone.filter(
       (a) => !a.archived_at && agentMachine(a) === machineKey && wsKey(homeOf(a)) === group.key,
     );
@@ -780,10 +771,9 @@ export function Sidebar({ route }: { route: string[] }) {
       everyone,
       targetAgents.map((a) => a.id),
       targetWorks.map((w) => w.id),
-      (id, archived) => api.archiveAgent(id, archived),
-      (id, archived) => api.archiveWork(id, archived),
+      archiveAgent,
+      archiveWork,
     );
-    if (result.succeededWorkIds.length > 0) works.reload();
     const totalFailed = result.failedAgentIds.length + result.failedWorkIds.length;
     const totalSucceeded = result.succeededAgentIds.length + result.succeededWorkIds.length;
     if (totalTargets > 0 && totalSucceeded === 0) {
@@ -809,10 +799,9 @@ export function Sidebar({ route }: { route: string[] }) {
       if (didHide) hiddenProjects.remove(foldKey);
       void undoBatchArchive(
         result,
-        (id, archived) => api.archiveAgent(id, archived),
-        (id, archived) => api.archiveWork(id, archived),
+        archiveAgent,
+        archiveWork,
       ).then(({ failedCount }) => {
-        if (result.succeededWorkIds.length > 0) works.reload();
         if (failedCount > 0) flashToast(`撤销部分失败（${failedCount} 项未恢复）`);
       });
     });
@@ -832,14 +821,13 @@ export function Sidebar({ route }: { route: string[] }) {
         ? archivedWorks.filter((w) => workProject(w) === groupKey)
         : [];
     const [agentResults, workResults] = await Promise.all([
-      Promise.allSettled(archivedInProject.map((a) => api.archiveAgent(a.id, false))),
-      Promise.allSettled(archivedWorksInProject.map((w) => api.archiveWork(w.id, false))),
+      Promise.allSettled(archivedInProject.map((a) => archiveAgent(a.id, false))),
+      Promise.allSettled(archivedWorksInProject.map((w) => archiveWork(w.id, false))),
     ]);
     const restoredAgents = agentResults.filter((r) => r.status === "fulfilled").length;
     const restoredWorks = workResults.filter((r) => r.status === "fulfilled").length;
     const failed =
       agentResults.length - restoredAgents + (workResults.length - restoredWorks);
-    if (restoredWorks > 0) works.reload();
     const parts = [
       restoredAgents ? `${restoredAgents} 个会话` : "",
       restoredWorks ? `${restoredWorks} 个工作组` : "",
@@ -996,9 +984,9 @@ export function Sidebar({ route }: { route: string[] }) {
     <Confirmed.Provider value={loaded && !!questions.data && !agents.error && !tree.error && !questions.error}>
       <Needs.Provider value={todos}>
         <Runs.Provider value={runs}>
-        <Archiving.Provider value={archiving.archive}>
+        <Archiving.Provider value={{ archive: archiving.archive, pending: agents.pending }}>
         <WorkArchiving.Provider value={workArchiveActions}>
-        <nav className="sidebar flat-sidebar">
+        <nav className="sidebar flat-sidebar" data-ui-busy={agents.pending.size > 0 || workPending.size > 0}>
           <div className="brand">
             <BrandMark size={18} />
             <span className="brand-name">CrossAgents</span>
@@ -1226,7 +1214,7 @@ export function Sidebar({ route }: { route: string[] }) {
                 onRestore={(item, withSessions) => void restoreHiddenProject(item.foldKey, item.machineKey, item.groupKey, item.name, withSessions)}
               />
             )}
-            {archived.length > 0 && <div hidden={searching}><Archived agents={archived} isSession={isSession} /></div>}
+            {archived.length > 0 && <div hidden={searching}><Archived agents={archived} isSession={isSession} restore={archiving.undo} /></div>}
             {!searching && archivedWorks.length > 0 && <ArchivedWorks works={archivedWorks} runs={runs} agents={everyone} route={route} />}
             {searching && query.trim().length >= 2 && (contentSearching || contentHits.length > 0) && (
               <section className="sidebar-search-hits" aria-label="跨会话消息搜索结果">
@@ -1438,6 +1426,7 @@ export function Sidebar({ route }: { route: string[] }) {
                 <button
                   type="button"
                   className="menu-item"
+                  disabled={agents.pending.has(ctxMenu.agent.id)}
                   onClick={() => {
                     archiving.archive(ctxMenu.agent);
                     setCtxMenu(null);
@@ -1514,8 +1503,8 @@ export function Sidebar({ route }: { route: string[] }) {
           )}
           {archiving.note && (
             <div className={"archive-note " + (archiving.note.error ? "failed" : "")} role="status">
-              <span className="archive-note-text">{archiving.note.error ?? t("sidebar.archivedOne", { name: displayName(archiving.note.agent) })}</span>
-              {!archiving.note.error && (
+              <span className="archive-note-text">{archiving.note.error ?? archiving.note.pending ?? t("sidebar.archivedOne", { name: displayName(archiving.note.agent) })}</span>
+              {!archiving.note.error && !archiving.note.pending && (
                 <button className="link" onClick={() => archiving.undo(archiving.note!.agent)}>
                   {t("sidebar.undo")}
                 </button>
@@ -1559,20 +1548,34 @@ function NeedsYou({ items, agents }: { items: TodoItem[]; agents: Agent[] }) {
           {visible.items.map((item) => {
             const agent = agents.find((a) => a.id === item.agent);
             const reason = item.reason || (!agent && item.href?.startsWith("#/s/") ? t("sidebar.missingAgent") : undefined);
-            const who = agent ? displayName(agent) : t("sidebar.unknownAgent");
+            const who = agent ? displayName(agent) : item.agent ? t("sidebar.unknownAgent") : "";
+            const project = todoProject(item, agent);
+            const title = [[project, who].filter(Boolean).join(" · "), item.summary, item.context].filter(Boolean).join("\n");
             const body = (
               <>
-                {agent ? <Avatar agent={agent} size={20} /> : <strong className="todo-who">{who}</strong>}
-                <span className="todo-summary">{item.summary}</span>
-                <span className="todo-action">{actionWord(item.action)}</span>
+                {agent ? <Avatar agent={agent} size={22} /> : <Icon name="folder" size={18} />}
+                <span className="todo-body">
+                  <span className="todo-source">
+                    <strong className="todo-project">{project}</strong>
+                    {who && <span className="todo-who">{who}</span>}
+                    <span className="todo-action">{actionWord(item)}</span>
+                  </span>
+                  <span className="todo-summary">{item.summary}</span>
+                </span>
               </>
             );
             return item.href && !reason ? (
-              <a key={item.kind + item.id} className="todo-row" href={item.href} title={who + "：" + item.summary}>
+              <a
+                key={item.kind + item.id}
+                className="todo-row"
+                href={item.href}
+                title={title}
+                onClick={() => { if (location.hash === item.href) revealQuestion(item.id); }}
+              >
                 {body}
               </a>
             ) : (
-              <div key={item.kind + item.id} className="todo-row unavailable" title={who + "：" + item.summary}>
+              <div key={item.kind + item.id} className="todo-row unavailable" title={title}>
                 {body}
                 <span className="todo-reason">{reason || t("sidebar.unavailable")}</span>
               </div>
@@ -1896,7 +1899,7 @@ function SessionRow({
           {work.lead && <RunModeMark run={work.lead.run} className="row-mode" />}
           {plan.length > 0 && !running && !(!uncertain && needs > 0) && <span className="member-count">{plan.filter((task) => task.status === "merged").length}/{plan.length}</span>}
           {quiet && !plan.length && member.lastAt && <span className="member-time" title={ago(member.lastAt)}>{shortSince(member.lastAt, Date.now())}</span>}
-          {!uncertain && needs > 0 && <time className="member-time attention" title={ago(waitingOn[0].since)}>{[actionWord(waitingOn[0].action), shortSince(waitingOn[0].since, Date.now())].filter(Boolean).join(" · ")}</time>}
+          {!uncertain && needs > 0 && <time className="member-time attention" title={ago(waitingOn[0].since)}>{[actionWord(waitingOn[0]), shortSince(waitingOn[0].since, Date.now())].filter(Boolean).join(" · ")}</time>}
           {turnRunning && <RowElapsed agentId={agent.id} since={turn?.since} at={turn?.at} items={turn?.items ?? []} />}
           {!turnRunning && hasBgJob && <span className="member-status">后台</span>}
           {uncertain && <span className="member-status quiet">{status}</span>}
@@ -2016,9 +2019,10 @@ function HiddenProjects({
 }
 
 /** Archived conversations, folded at the bottom; each can be restored (with its recruits). */
-function Archived({ agents, isSession }: { agents: Agent[]; isSession: (a: Agent) => boolean }) {
+function Archived({ agents, isSession, restore }: { agents: Agent[]; isSession: (a: Agent) => boolean; restore: (a: Agent) => void }) {
+  const { pending } = useContext(Archiving);
   const [open, setOpen] = useState(false);
-  const sorted = agents.slice().sort((a, b) => (b.archived_at ?? "").localeCompare(a.archived_at ?? ""));
+  const sorted = open ? agents.slice().sort((a, b) => (b.archived_at ?? "").localeCompare(a.archived_at ?? "")) : [];
   return (
     <section className="group archived-group">
       <div className="group-head">
@@ -2051,7 +2055,8 @@ function Archived({ agents, isSession }: { agents: Agent[]; isSession: (a: Agent
             <span className="row-actions">
               <button
                 className="icon-btn"
-                onClick={() => void api.archiveAgent(a.id, false)}
+                disabled={pending.has(a.id)}
+                onClick={() => restore(a)}
                 title={t("sidebar.restore")}
                 aria-label={t("sidebar.restore")}
               >
@@ -2118,7 +2123,7 @@ function Row({
 }) {
   const runPins = usePinned();
   const focus = useFocus();
-  const archiveRow = useContext(Archiving);
+  const { archive: archiveRow, pending } = useContext(Archiving);
   const sessionPinId = pinKey?.startsWith("s:") ? pinKey.slice(2) : null;
   const isPinned = sessionPinId ? focus.ids.includes(sessionPinId) : !!pinKey && runPins.has(pinKey);
   const openAside = (e: ReactMouseEvent) => {
@@ -2242,6 +2247,7 @@ function Row({
         {archive && (
           <button
             className="icon-btn"
+            disabled={pending.has(archive.id)}
             onClick={(e) => {
               e.preventDefault();
               archiveRow(archive);
@@ -2760,24 +2766,24 @@ function Machine({
   );
 }
 
-/**
- * A downloaded update, offered where the person looks anyway: it installs by itself when the
- * GUI quits, but the tray keeps the GUI running for days. 稍后 hides it until the next version.
- */
+/** Keep the download available in Settings → About after the banner is dismissed. */
 function UpdateNotice() {
   const [state] = useUpdateState();
+  const ui = useUiUpdate();
   const [later, setLater] = useState<string>();
-  if (state?.state !== "ready" || later === state.version) return null;
+  const ready = state?.state === "ready";
+  const version = ready ? state.version : ui && `ui:${ui.id}`;
+  if (!version || later === version) return null;
   return (
-    <div className="update-ready" title="重启只换界面：后台的 hub 和 agent 不会中断，重新打开后自动换成新版本">
-      <Icon name="info" size={14} />
-      <span className="update-text">新版本 {state.version} 已下载</span>
-      <button className="link" onClick={() => setLater(state.version)}>
-        稍后
-      </button>
-      <button className="primary small" onClick={() => window.crossagents?.updates?.install()}>
-        重启更新
-      </button>
+    <div className="update-ready">
+      <span className="update-text">{ready ? `${state.version} 已下载` : "界面更新已就绪"}</span>
+      <div className="update-actions">
+        <button className="link" onClick={() => setLater(version)} title="稍后可在「设置 → 关于」中更新">稍后</button>
+        <button className="primary small" disabled={ui?.applying} onClick={ready ? requestRestart : ui?.apply}>
+          {ready ? "重启并安装" : ui?.applying ? "正在应用…" : "立即应用"}
+        </button>
+      </div>
+      {!ready && ui?.message && <span role="status">{ui.message}</span>}
     </div>
   );
 }

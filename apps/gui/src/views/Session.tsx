@@ -15,6 +15,7 @@ import type { ModelSwitch } from "@bindings/ModelSwitch";
 import type { TranscriptUsage } from "@bindings/TranscriptUsage";
 import { useDelivery, view } from "../activity";
 import { api, errorText } from "../api";
+import { archiveAgent } from "../archive";
 import { TurnFiles } from "../attach";
 import { HandoffLine } from "../handoff";
 import { dismiss as dismissMessage, retry as retryMessage, useOutbox, type Outgoing } from "../outbox";
@@ -53,7 +54,7 @@ import { PeerMessage, StateWord, useArmed } from "../parts";
 import { useSession, turnExtras, type TranscriptItem, type TranscriptTurn } from "../session";
 import { reasonText } from "../lib/delivery";
 import { dismissNotice, useNotices } from "../notices";
-import { QuestionCards, pending, useQuestions } from "../questions";
+import { QuestionCards, useQuestions } from "../questions";
 import { executorOf } from "../lib/projectView";
 import "./sessiontools.css";
 import "./session-polish.css";
@@ -66,8 +67,9 @@ import { OsIcon } from "../osIcon";
 import { ContextUsageButton, hasContextWindow, useCompact } from "../contextusage";
 import { homeOf, isChat, wsKey } from "../workspace";
 import { ProfileEditor } from "./Agents";
-import { Composer, QueuePanel } from "./SessionComposer";
+import { Composer, QueuePanel, type ComposerHandle } from "./SessionComposer";
 import { AgentText, Bubble, CiteContext, fromPerson, MessageAppearance, PersonMessage } from "./SessionMessage";
+import { findTitle, useSessionFind, type FindHandle } from "./SessionFind";
 import { SteerItem, TurnEnded } from "./SessionSteer";
 import { SessionModeration } from "./SessionModeration";
 import { TurnSessionRefs } from "../sessionRef";
@@ -160,17 +162,30 @@ export function SessionView({
   previewActive?: boolean;
 }) {
   const { transcript, error, reload } = useSession(name);
+  const find = useRef<FindHandle>(null);
+  const conversation = useMemo(() => transcript?.turns.filter(inConversation) ?? [], [transcript?.turns]);
   usePreviewFollow(transcript, previewActive);
   const tree = useRunTree();
   const agents = useAgents();
-  const [draft, setDraft] = useState("");
-  const [councilOpen, setCouncilOpen] = useState(false);
+  const composer = useRef<ComposerHandle>(null);
+  const [restoreError, setRestoreError] = useState<string>();
+  const [councilQuestion, setCouncilQuestion] = useState<string>();
+  const citeText = useCallback((raw: string) => {
+    const quoted = raw
+      .trim()
+      .split(/\r?\n/)
+      .map((l) => `> ${l}`)
+      .join("\n");
+    if (!quoted) return;
+    composer.current?.setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${quoted}\n\n` : `${quoted}\n\n`));
+    composer.current?.focus();
+  }, []);
   const agentId = transcript?.agent.id;
   useEffect(() => {
     if (!previewActive || !agentId) return;
     const quote = (event: Event) => {
       const { agent, text } = (event as CustomEvent<{ agent: string; text: string }>).detail;
-      if (agent === agentId || agent === name) setDraft(prev => (prev ? prev + "\n" : "") + text);
+      if (agent === agentId || agent === name) composer.current?.setDraft(prev => (prev ? prev + "\n" : "") + text);
     };
     window.addEventListener("preview-quote", quote);
     return () => window.removeEventListener("preview-quote", quote);
@@ -182,34 +197,6 @@ export function SessionView({
     (e) => ["agent.updated", "agent.status_changed", "task.status_changed", "task.handed_off", "run.status_changed"].includes(e.type),
   );
   const questions = useQuestions();
-  const questionArea = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!questionId || !questions.data || !agentId) return;
-    const index = pending(questions.data.items).findIndex((item) => item.id === questionId && item.from === agentId);
-    if (index < 0) return;
-    const area = questionArea.current;
-    if (!area) return;
-    let done = false;
-    const locate = () => {
-      if (done) return;
-      const card = area.querySelectorAll<HTMLElement>(".asks > .ask")[index];
-      if (!card) {
-        // 3 is questions.tsx's FIT; update both if its visible-card limit changes.
-        if (index >= 3) area.querySelector<HTMLButtonElement>(".tools-more")?.click();
-        return;
-      }
-      done = true;
-      card.id = `human-item-${questionId}`;
-      card.scrollIntoView({ block: "nearest" });
-      const input = card.querySelector<HTMLElement>("input, textarea");
-      if (!input) card.tabIndex = -1;
-      (input ?? card).focus();
-    };
-    const observer = new MutationObserver(locate);
-    observer.observe(area, { childList: true, subtree: true });
-    locate();
-    return () => observer.disconnect();
-  }, [questionId, questions.data, agentId]);
   const outgoing = useOutbox(agentId, transcript?.turns);
   const { hidden: railOff } = useRail();
   // The run's side slot: a rail beside the conversation while it has room, else a drawer the
@@ -321,27 +308,18 @@ export function SessionView({
     ...(isChat(agent) ? [] : everyone.filter((a) => a.id !== agent.id && !a.archived_at && !recruits.includes(a) && wsKey(homeOf(a)) === wsKey(homeOf(agent)))),
   ];
 
-  const citeText = (raw: string) => {
-    const quoted = raw
-      .trim()
-      .split(/\r?\n/)
-      .map((l) => `> ${l}`)
-      .join("\n");
-    if (!quoted) return;
-    setDraft((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${quoted}\n\n` : `${quoted}\n\n`));
-    document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
-  };
-
   return (
     <CiteContext.Provider value={agent.archived_at ? undefined : citeText}>
     <SideSlot.Provider value={{ narrow: !rail, open: drawer, toggle: () => setDrawer((d) => !d) }}>
       <section className={`pane ${rail ? "with-rail" : ""} ${side ? "run-side" : ""}`} ref={measure} onPointerDownCapture={() => focusSession(name)} onFocusCapture={() => focusSession(name)}>
-        {header ?? <Header agent={agent} capabilities={capabilities} usage={usage} driver={transcript.driver} tasks={tasks} rail={rail} onOpenCouncil={() => setCouncilOpen(true)} onClose={onClose ?? onClosePane} />}
+        {header ?? <Header agent={agent} capabilities={capabilities} usage={usage} driver={transcript.driver} tasks={tasks} rail={rail}
+          compactHeader={width < 560} onFind={() => find.current?.open()} onOpenCouncil={() => setCouncilQuestion(composer.current?.draft ?? "")} onClose={onClose ?? onClosePane} />}
         <WorkContext name={name} agent={agent} tasks={tasks} led={led} agents={everyone} execution={execution.data?.execution} />
         <ExecutionBar agent={agent} execution={execution.data?.execution} reload={execution.reload} />
         <NoticeBar agent={agent} />
         <LiveInfo.Provider value={live}>
-        <Conversation key={agent.id} agent={agent} turns={turns.filter(inConversation)} switches={transcript.switches ?? []} handoffs={handoffsOf(ledRuns.data ?? [])} works={workDecisions(questions.data?.items ?? [], agent.id)} agents={everyone} tree={runs} top={top} rounds={rounds} focusMessageId={focusMessageId}>
+        <Conversation key={agent.id} agent={agent} turns={conversation} find={find} active={previewActive || (!onClose && !onClosePane)}
+          switches={transcript.switches ?? []} handoffs={handoffsOf(ledRuns.data ?? [])} works={workDecisions(questions.data?.items ?? [], agent.id)} agents={everyone} tree={runs} top={top} rounds={rounds} focusMessageId={focusMessageId}>
           {outgoing.map((m) => (
             <Sending key={m.key} message={m} agent={agent} />
           ))}
@@ -374,7 +352,18 @@ export function SessionView({
           {/* One strip is enough: the pane beside leaves it to the main one. A run page passes its
               own strip (`top`), scoped to that run, so the dock's list would add every other run's
               「告诉你」 (docs/tasks/SELF.md B3). */}
-          {!onClose && !side && <div className="dock-asks" ref={questionArea}><QuestionCards agents={everyone} />{questionId && !questions.loading && (!questions.data || !pending(questions.data.items).some((item) => item.id === questionId && item.from === agent.id)) && <p role="alert" className="question-missing">找不到这条待办：它可能已处理、已过期或不属于此会话。{questions.error && ` ${questions.error}`}</p>}</div>}
+          {!onClose && !side && (
+            <div className="dock-asks">
+              <QuestionCards
+                agents={everyone}
+                items={questions.data?.items ?? []}
+                runs={runs}
+                session={agent.id}
+                questionId={questions.loading || tree.loading ? undefined : questionId}
+              />
+              {questionId && <ErrorBox error={questions.error || tree.error} />}
+            </div>
+          )}
           {!onClose && !sidebar.docked && <NeedsYouStrip agents={everyone} tree={runs} />}
           {!side && <RunStrip runs={liveRuns} agents={everyone} />}
           <BackgroundJobsBar agent={agent} />
@@ -390,18 +379,22 @@ export function SessionView({
             <div className="archived-bar">
               <Icon name="archive" size={14} />
               <span>这个对话已归档，它招来的队友也一起停下了。恢复后可以继续。</span>
-              <button onClick={() => void api.archiveAgent(agent.id, false)}>恢复对话</button>
+              <button disabled={agents.pending.has(agent.id)} onClick={() => {
+                setRestoreError(undefined);
+                void archiveAgent(agent.id, false).catch(err => setRestoreError(errorText(err)));
+              }}>{agents.pending.has(agent.id) ? "处理中…" : "恢复对话"}</button>
+              {restoreError && <span role="alert">{restoreError}</span>}
             </div>
           ) : (
-            <Composer agent={agent} capabilities={capabilities} driver={transcript.driver} delivery={transcript.delivery} draft={draft} setDraft={setDraft} plans={pendingPlans} onPlanDone={reload} mates={mates} />
+            <Composer agent={agent} capabilities={capabilities} driver={transcript.driver} delivery={transcript.delivery} handle={composer} plans={pendingPlans} onPlanDone={reload} mates={mates} />
           )}
         </div>
-        {councilOpen && (
+        {councilQuestion !== undefined && (
           <CouncilModal
             agent={agent}
-            initialQuestion={draft}
-            onClose={() => setCouncilOpen(false)}
-            onSendDigest={(md) => setDraft(md)}
+            initialQuestion={councilQuestion}
+            onClose={() => setCouncilQuestion(undefined)}
+            onSendDigest={(md) => composer.current?.setDraft(md)}
           />
         )}
       </section>
@@ -653,6 +646,8 @@ function Header({
   driver,
   tasks,
   rail,
+  compactHeader,
+  onFind,
   onOpenCouncil,
   onClose,
 }: {
@@ -663,6 +658,8 @@ function Header({
   tasks: { run: Run; task: RunDetail["tasks"][number] }[];
   /** The info rail is showing the model, context and tasks: the header leaves them out. */
   rail: boolean;
+  compactHeader: boolean;
+  onFind: () => void;
   onOpenCouncil?: () => void;
   onClose?: () => void;
 }) {
@@ -693,7 +690,7 @@ function Header({
 
   return (
     <>
-      <div className="topbar">
+      <div className={compactHeader ? "topbar session-topbar compact-header" : "topbar session-topbar"}>
         {agent.plugin === "external" ? (
           <Avatar agent={agent} size={26} />
         ) : (
@@ -769,6 +766,9 @@ function Header({
             </span>
           </button>
         )}
+        <button type="button" className="ghost icon" title={findTitle} aria-label="在当前会话中查找" onClick={onFind}>
+          <Icon name="search" size={15} />
+        </button>
         <ToolsToggle />
         <MoreMenu
           busy={busy}
@@ -1061,6 +1061,8 @@ const findTurn = (element: HTMLElement, id: string) =>
 function Conversation({
   agent,
   turns,
+  find,
+  active,
   switches,
   handoffs,
   works = [],
@@ -1073,6 +1075,8 @@ function Conversation({
 }: {
   agent: Agent;
   turns: TranscriptTurn[];
+  find: RefObject<FindHandle | null>;
+  active: boolean;
   switches: ModelSwitch[];
   /** The handoffs of the tasks in every run this agent leads. */
   handoffs: Handoff[];
@@ -1093,11 +1097,29 @@ function Conversation({
     return saved && turns.some(t => t.message_id === saved.id) ? saved : undefined;
   });
   const stick = useRef(!anchor);
+  // Typing no longer renders the transcript. Keep following the end when
+  // the composer grows by a line, without measuring on every keystroke.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      if (stick.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const { bar, hit } = useSessionFind(turns, ref, find, active);
   const [firstTurn, setFirstTurn] = useState<string | undefined>(anchor?.id);
   const pendingScroll = useRef<{ id: string; offset?: number } | null>(anchor ?? null);
   useEffect(() => clearAnchor(agent.id), [agent.id]);
   const remembered = firstTurn ? turns.findIndex((turn) => turn.message_id === firstTurn) : -1;
   const first = remembered >= 0 ? remembered : Math.max(0, turns.length - HISTORY_PAGE);
+  useLayoutEffect(() => {
+    if (!hit) return;
+    stick.current = false;
+    const target = turns.findIndex(turn => turn.message_id === hit.turn);
+    if (target >= 0 && target < first) setFirstTurn(turns[Math.max(0, target - 10)].message_id);
+  }, [hit?.turn, first, turns]);
   const visible = first ? turns.slice(first) : turns;
   const follow = useMemo(() => ({ el: ref, stick }), []);
   const chatProfile = useChatProfile();
@@ -1169,13 +1191,14 @@ function Conversation({
   return (
     <MessageAppearance.Provider value={chatProfile}>
     <div className="convo-wrap">
+      {bar}
       <div
         className="convo"
         data-agent={agent.id}
         ref={ref}
         onScroll={(e) => {
           const el = e.currentTarget;
-          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+          stick.current = !hit && el.scrollHeight - el.scrollTop - el.clientHeight < 60;
           if (!stick.current && el.scrollTop < 24) loadEarlier();
         }}
       >
@@ -1201,7 +1224,8 @@ function Conversation({
           <Follow.Provider value={follow}>
             {byTime(visible, first ? notes.filter((note) => note.at >= visible[0].sent_at) : notes).map((x) =>
               "message_id" in x ? (
-                <Turn key={x.message_id} turn={x} agent={agent} agents={agents} tree={tree} />
+                <Turn key={x.message_id} turn={x} agent={agent} agents={agents} tree={tree}
+                  revealInput={hit?.turn === x.message_id && hit.part === 0 && !!x.input} />
               ) : "round_id" in x ? (
                 <RoundDivider key={x.round_id} round={x} />
               ) : "task_key" in x ? (
@@ -1304,7 +1328,7 @@ function SwitchNote({ change }: { change: ModelSwitch }) {
   );
 }
 
-const Turn = memo(function Turn({ turn, agent, agents, tree }: { turn: TranscriptTurn; agent: Agent; agents: Agent[]; tree: RunDetail[] }) {
+const Turn = memo(function Turn({ turn, agent, agents, tree, revealInput }: { turn: TranscriptTurn; agent: Agent; agents: Agent[]; tree: RunDetail[]; revealInput: boolean }) {
   const running = !!turn.started_at && !turn.completed_at;
   const { showAvatars } = useContext(MessageAppearance);
   // Which step the conversation shows live, as Steps reports it: the live line leaves that step's
@@ -1319,13 +1343,13 @@ const Turn = memo(function Turn({ turn, agent, agents, tree }: { turn: Transcrip
         <>
           <PersonMessage>
             <TurnSessionRefs refs={turn.session_refs} />
-            {(turn.input || (!turn.attachments?.length && !turn.session_refs?.length)) && <Bubble turn={turn} tree={tree} />}
+            {(turn.input || (!turn.attachments?.length && !turn.session_refs?.length)) && <Bubble turn={turn} tree={tree} reveal={revealInput} />}
             <TurnFiles agent={agent.id} files={turn.attachments ?? []} />
           </PersonMessage>
           {!turn.started_at && <WaitingTurn turn={turn} agent={agent} />}
         </>
       ) : (
-        <PeerMessage turn={turn} agents={agents} tree={tree} showAvatars={showAvatars} />
+        <PeerMessage turn={turn} agents={agents} tree={tree} showAvatars={showAvatars} reveal={revealInput} />
       )}
       {turn.items.length > 0 && (
         <div className="author">

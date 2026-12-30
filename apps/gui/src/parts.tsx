@@ -1,7 +1,7 @@
 // Pieces shared by the conversation, the run view and the strips above the composer: state
 // words, task cards, compact orchestration / agent message rows, two-click confirm.
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { Agent } from "@bindings/Agent";
 import type { RunDetail } from "@bindings/RunDetail";
 import type { Run } from "@bindings/Run";
@@ -260,15 +260,16 @@ function preview(text: string): string {
  * `↙ 编排 · #a 已合并  first line ›`, or `↙ 来自 [avatar] Rex  first line ›`. Only a person's own
  * messages are bubbles on the right.
  */
-export function PeerMessage({ turn, agents, tree, showAvatars }: { turn: TranscriptTurn; agents: Agent[]; tree?: RunDetail[]; showAvatars: boolean }) {
+export function PeerMessage({ turn, agents, tree, showAvatars, reveal }: { turn: TranscriptTurn; agents: Agent[]; tree?: RunDetail[]; showAvatars: boolean; reveal: boolean }) {
   const [open, setOpen] = useState(false);
+  useLayoutEffect(() => { if (reveal) setOpen(true); }, [reveal]);
   const from = turn.from!;
   const sender = from.kind === "agent" ? agents.find((a) => a.id === from.agent_id) : undefined;
   const found = from.kind === "orchestrator" ? findTask(tree, from.task_id) : undefined;
   const run = from.kind === "orchestrator" ? (found?.run ?? tree?.find((d) => d.run.id === from.run_id)?.run) : undefined;
 
   return (
-    <div className={`peer ${open ? "open" : ""}`}>
+    <div className={`peer ${open ? "open" : ""}`} data-find-part={turn.input ? "" : undefined}>
       <button className="peer-line" onClick={() => setOpen(!open)} aria-expanded={open}>
         <span className="peer-arrow" aria-hidden="true">
           ↙

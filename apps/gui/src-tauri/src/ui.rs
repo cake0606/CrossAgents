@@ -122,6 +122,7 @@ struct Store {
     pin: &'static str,
     channel: &'static str,
     shell: String,
+    bundled: u64,
 }
 impl Store {
     fn new(app: &tauri::AppHandle) -> Option<Self> {
@@ -140,6 +141,9 @@ impl Store {
             pin,
             channel,
             shell,
+            bundled: option_env!("CROSSAGENTS_UI_REVISION")
+                .and_then(|id| id.parse().ok())
+                .unwrap_or(0),
         })
     }
     fn path(&self, key: &str) -> PathBuf {
@@ -149,7 +153,9 @@ impl Store {
         self.path(&format!("{id}.bin"))
     }
     fn open(&self, id: u64) -> Option<Files> {
-        if id == 0 {
+        // A same-version shell repair can ship a newer UI than the last
+        // confirmed overlay. Don't mask it on startup or on a failed trial.
+        if id <= self.bundled {
             return None;
         }
         let bytes = read_limited(&self.archive(id), LIMIT).ok()?;
@@ -162,7 +168,9 @@ impl Store {
         number(&self.path("current"))
     }
     fn floor(&self) -> u64 {
-        self.current().max(number(&self.path("attempted")))
+        self.bundled
+            .max(self.current())
+            .max(number(&self.path("attempted")))
     }
     async fn fetch(&self, ext: &str, limit: usize) -> Result<Vec<u8>, String> {
         let name = format!("{}.{ext}", self.prefix);
@@ -400,6 +408,7 @@ mod tests {
             pin: "",
             channel: "preview",
             shell: "1".into(),
+            bundled: 0,
         };
         s.record("current", 3).unwrap();
         s.record("attempted", 4).unwrap();
@@ -412,15 +421,22 @@ mod tests {
         if let Ok(path) = std::env::var("UI_TEST_BUNDLE") {
             let bytes = read_limited(Path::new(&path), LIMIT).unwrap();
             let id = number(&Path::new(&path).with_extension("rev"));
-            let files = verify(
-                &bytes,
-                option_env!("CROSSAGENTS_UI_PUBKEY").unwrap(),
-                "preview",
-                &std::env::var("UI_TEST_SHELL").unwrap(),
-                id,
-            )
-            .unwrap();
-            assert!(files["/index.html"].len() > 100);
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store {
+                dir: dir.path().to_owned(),
+                prefix: "test".into(),
+                pin: option_env!("CROSSAGENTS_UI_PUBKEY").unwrap(),
+                channel: "preview",
+                shell: std::env::var("UI_TEST_SHELL").unwrap(),
+                bundled: 0,
+            };
+            fs::write(store.archive(id), bytes).unwrap();
+            store.record("current", id).unwrap();
+            assert!(store.open(id).unwrap()["/index.html"].len() > 100);
+            store.bundled = id + 1;
+            assert!(store.open(store.current()).is_none());
+            assert_eq!(store.floor(), id + 1);
+            assert_eq!(store.current(), id); // keep recovery files for the old shell
         }
     }
 }

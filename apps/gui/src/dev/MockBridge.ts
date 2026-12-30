@@ -329,7 +329,8 @@ export class MockBridge implements CrossAgentsBridge {
       this.setUpdate({ state: "ready", current, version: "9.9.9" });
       return this.update;
     },
-    install: () => this.setUpdate({ state: "error", current: __BUILD__.version, message: "mock: 不会真的安装", checked_at: new Date().toISOString() }),
+    install: async () => { throw new Error("mock: 不会真的安装"); },
+    restart: async () => { throw new Error("mock: 不会真的重启"); },
     onState: (listener: (state: UpdateState) => void) => {
       this.updateListeners.add(listener);
       return () => {
@@ -1010,60 +1011,7 @@ export class MockBridge implements CrossAgentsBridge {
         const repo = url.searchParams.get("repo");
         return json(200, { history: historyOf(s).filter((h) => !repo || h.repo === repo) });
       }
-      // The mock's projects are the owners its project entries and records already have, plus
-      // the ones a scene names (a checkout whose remote nobody confirmed yet). A bind or a
-      // merge changes the preview's copy.
-      const writes = (method as string) === "POST";
-      if ((m = p.match(/^\/v1\/projects\/([^/]+)\/bind$/)) && writes) {
-        const project = this.projects().find((x) => x.id === decodeURIComponent(m![1]));
-        if (!project) return notFound("project");
-        const req = (body ?? {}) as { remote?: string; path?: string; split?: boolean };
-        const remote = req.remote?.trim();
-        const path = req.path?.trim();
-        if (!remote && !path) return json(400, { error: "name a remote or a path" });
-        if (path && req.split) {
-          // The directory is another repository: it leaves with the remote that was waiting.
-          const peeled: ProjectInfo = {
-            id: `p-${path}`,
-            name: path.split(/[\\/]/).pop() || path,
-            remotes: project.unconfirmed_remote ? [project.unconfirmed_remote] : [],
-            paths: [{ node: "local", path }],
-          };
-          project.paths = project.paths.filter((at) => at.path !== path);
-          project.unconfirmed_remote = undefined;
-          this.projects().push(peeled);
-          return json(200, peeled);
-        }
-        if (remote) {
-          if (!project.remotes.includes(remote)) project.remotes.push(remote);
-          if (project.unconfirmed_remote === remote) project.unconfirmed_remote = undefined;
-        }
-        if (path) {
-          // A checkout is bound to one project: take it from wherever else it was.
-          for (const other of this.projects()) {
-            if (other.id !== project.id) other.paths = other.paths.filter((at) => at.path !== path);
-          }
-          if (!project.paths.some((at) => at.path === path)) project.paths.push({ node: "local", path });
-          project.unconfirmed_remote = undefined;
-        }
-        return json(200, project);
-      }
-      if (p === "/v1/projects/merge" && writes) {
-        const req = (body ?? {}) as { from: string; into: string };
-        const list = this.projects();
-        const source = list.find((x) => x.id === req.from);
-        const target = list.find((x) => x.id === req.into);
-        if (!source) return notFound("project");
-        if (!target) return notFound("project");
-        if (source.id === target.id) return json(400, { error: "a project cannot be merged into itself" });
-        for (const l of s.lessons?.lessons ?? []) if (l.project_id === source.id) l.project_id = target.id;
-        for (const at of source.paths) if (!target.paths.some((t) => t.path === at.path)) target.paths.push(at);
-        for (const r of source.remotes) if (!target.remotes.includes(r)) target.remotes.push(r);
-        source.paths = [];
-        source.remotes = [];
-        return json(200, target);
-      }
-      if (p === "/v1/projects" && method === "GET") {
+      if (p === "/v1/projects") {
         return json(200, { projects: this.projects() });
       }
       if ((m = p.match(/^\/v1\/projects\/([^/]+)\/lessons(\/export)?$/))) {
@@ -1239,6 +1187,58 @@ export class MockBridge implements CrossAgentsBridge {
     }
 
     if (method === "POST") {
+      // The mock's projects are the owners its project entries and records already have, plus
+      // the ones a scene names (a checkout whose remote nobody confirmed yet). A bind or a
+      // merge changes the preview's copy.
+      if ((m = p.match(/^\/v1\/projects\/([^/]+)\/bind$/))) {
+        const project = this.projects().find((x) => x.id === decodeURIComponent(m![1]));
+        if (!project) return notFound("project");
+        const req = (body ?? {}) as { remote?: string; path?: string; split?: boolean };
+        const remote = req.remote?.trim();
+        const path = req.path?.trim();
+        if (!remote && !path) return json(400, { error: "name a remote or a path" });
+        if (path && req.split) {
+          // The directory is another repository: it leaves with the remote that was waiting.
+          const peeled: ProjectInfo = {
+            id: `p-${path}`,
+            name: path.split(/[\\/]/).pop() || path,
+            remotes: project.unconfirmed_remote ? [project.unconfirmed_remote] : [],
+            paths: [{ node: "local", path }],
+          };
+          project.paths = project.paths.filter((at) => at.path !== path);
+          project.unconfirmed_remote = undefined;
+          this.projects().push(peeled);
+          return json(200, peeled);
+        }
+        if (remote) {
+          if (!project.remotes.includes(remote)) project.remotes.push(remote);
+          if (project.unconfirmed_remote === remote) project.unconfirmed_remote = undefined;
+        }
+        if (path) {
+          // A checkout is bound to one project: take it from wherever else it was.
+          for (const other of this.projects()) {
+            if (other.id !== project.id) other.paths = other.paths.filter((at) => at.path !== path);
+          }
+          if (!project.paths.some((at) => at.path === path)) project.paths.push({ node: "local", path });
+          project.unconfirmed_remote = undefined;
+        }
+        return json(200, project);
+      }
+      if (p === "/v1/projects/merge") {
+        const req = (body ?? {}) as { from: string; into: string };
+        const list = this.projects();
+        const source = list.find((x) => x.id === req.from);
+        const target = list.find((x) => x.id === req.into);
+        if (!source) return notFound("project");
+        if (!target) return notFound("project");
+        if (source.id === target.id) return json(400, { error: "a project cannot be merged into itself" });
+        for (const l of s.lessons?.lessons ?? []) if (l.project_id === source.id) l.project_id = target.id;
+        for (const at of source.paths) if (!target.paths.some((t) => t.path === at.path)) target.paths.push(at);
+        for (const r of source.remotes) if (!target.remotes.includes(r)) target.remotes.push(r);
+        source.paths = [];
+        source.remotes = [];
+        return json(200, target);
+      }
       if ((m = p.match(/^\/v1\/works\/([^/]+)\/archive$/))) {
         const work = s.works?.find((w) => w.id === decodeURIComponent(m![1]));
         if (!work) return notFound("work");

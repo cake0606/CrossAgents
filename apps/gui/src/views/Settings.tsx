@@ -26,7 +26,7 @@ import { OsIcon } from "../osIcon";
 import { useFeatureSupport } from "../lib/features";
 import { buildTag } from "../lib/build";
 import { setChatProfile, useChatProfile, type ChatProfile } from "../lib/chatProfile";
-import { useUpdateState } from "../lib/updates";
+import { requestRestart, useUiUpdate, useUpdateState } from "../lib/updates";
 import { groupModels, prettyModel, vendorLabel } from "../lib/models";
 import { cursorFamilies, usesVariantReasoning } from "../lib/reasoning";
 import { exportPreferences, importPreferences, PREFERENCES_MAX_BYTES } from "../lib/preferencesTransfer";
@@ -488,6 +488,18 @@ function HubUpdateCard({ hub, onReconnected }: { hub?: HubInfo; onReconnected: (
 function UpdateCard() {
   const bridge = window.crossagents?.updates;
   const [state, setState] = useUpdateState();
+  const ui = useUiUpdate();
+  const [uiCheck, setUiCheck] = useState<"idle" | "checking" | "latest" | "error">("idle");
+  async function checkUi() {
+    if (!bridge?.ui || uiCheck === "checking") return;
+    setUiCheck("checking");
+    try {
+      await bridge.ui.check();
+      setUiCheck(bridge.ui.get() ? "idle" : "latest");
+    } catch {
+      setUiCheck("error");
+    }
+  }
   const revision = document.querySelector<HTMLMetaElement>('meta[name="ui-revision"]')?.content;
   if (state === undefined) return null;
   const at = (iso: string) => new Date(iso).toLocaleString("zh-CN", { hour12: false });
@@ -516,11 +528,11 @@ function UpdateCard() {
       text = `发现 ${state.version}，正在后台下载（${state.percent}%）…`;
       break;
     case "ready":
-      text = state.message ?? `${state.version} 已下载。重启界面后安装，独立执行节点会继续运行。`;
-      action = { label: "重启并安装", run: () => bridge?.install() };
+      text = state.message ?? `${state.version} 已下载，重启客户端即可安装。`;
+      action = { label: "重启并安装", run: requestRestart };
       break;
     case "error":
-      text = `检查更新失败（${at(state.checked_at)}）：${state.message}`;
+      text = `更新失败（${at(state.checked_at)}）：${state.message}`;
       action = { label: "重试", run: check.run };
       break;
   }
@@ -533,12 +545,41 @@ function UpdateCard() {
           {revision && <div className="setting-hint">已应用签名界面更新 · {revision}</div>}
           {state && state.state !== "manual" && <div className="setting-hint">每 4 小时自动检查一次；托盘菜单里也可以检查。</div>}
         </div>
-        {action && (
-          <button className={state?.state === "ready" ? "primary small" : "ghost small"} onClick={action.run}>
-            {action.label}
-          </button>
-        )}
+        <div className="update-actions">
+          {bridge?.restart && state?.state !== "ready" && (
+            <button className="ghost small" disabled={state?.state === "checking" || state?.state === "downloading" || ui?.applying} onClick={requestRestart}>
+              重启 CrossAgents
+            </button>
+          )}
+          {action && (
+            <button className={state?.state === "ready" ? "primary small" : "ghost small"} disabled={ui?.applying} onClick={action.run}>
+              {action.label}
+            </button>
+          )}
+        </div>
       </div>
+      {bridge?.ui && state?.state !== "ready" && (
+        <div className="setting-line">
+          <div>
+            <div className="setting-label">{ui ? "界面更新已就绪" : "界面热更新"}</div>
+            <div className="setting-hint" role="status">
+              {ui ? ui.message ?? "可以立即刷新界面，或等窗口空闲时自动更新。"
+                : uiCheck === "latest" ? "暂无新的界面更新。"
+                : uiCheck === "error" ? "检查失败，请稍后重试。"
+                : "只更新界面，无需重启客户端。"}
+            </div>
+          </div>
+          {ui ? (
+            <button className="primary small" disabled={ui.applying} onClick={ui.apply}>
+              {ui.applying ? "正在应用…" : "立即应用"}
+            </button>
+          ) : (
+            <button className="ghost small" disabled={uiCheck === "checking"} onClick={checkUi}>
+              {uiCheck === "checking" ? "正在检查…" : "检查界面更新"}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

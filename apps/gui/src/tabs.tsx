@@ -7,7 +7,9 @@ import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent as
 import { Icon } from "./components";
 import { browserAvailable, closeBrowserTab, newBrowserTab, useBrowserLabel } from "./browser";
 import { dropTarget, type DockId, type Drop, type Rect, type Strip } from "./lib/docks";
-import { closedExtTabs, closedKinds, dropTab, isTermTab, isWebTab, openExtTab, openTool, paneLabel, pickTab, shutTab, useLayout, type TabId } from "./panes";
+import { isImeEvent } from "./lib/ime";
+import { closedExtTabs, closedKinds, dropTab, isTermTab, isWebTab, openExtTab, openTool, paneLabel, pickTab, renameTab, shutTab, useLayout, type TabId } from "./panes";
+import { ScrollThumb } from "./scrollthumb";
 import { closeTerminal, newTerminal, terminalsAvailable, useTabLabel, useTerminalScope } from "./terminal";
 
 /** Pixels a pointer moves before a press on a tab becomes a drag. */
@@ -90,21 +92,81 @@ function startDrag(e: ReactPointerEvent, tab: TabId, onDragged: () => void) {
 }
 
 /** What a tab is called. */
-function useLabel() {
+function useLabels() {
   const termLabel = useTabLabel();
   const webLabel = useBrowserLabel();
-  return (tab: TabId) => (isTermTab(tab) ? termLabel(tab) : isWebTab(tab) ? webLabel(tab) : paneLabel(tab));
+  const { state } = useLayout();
+  return (tab: TabId) => {
+    const original = isTermTab(tab) ? termLabel(tab) : isWebTab(tab) ? webLabel(tab) : paneLabel(tab);
+    return { original, name: state.tabNames[tab] ?? original };
+  };
+}
+
+function TabLabel({ tab, name, original, active, onPick }: { tab: TabId; name: string; original: string; active: boolean; onPick: () => void }) {
+  // Freeze the initial text while editing, even if the website updates its title.
+  const [initial, setInitial] = useState<string | null>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  if (initial !== null) return (
+    <input
+      className="dock-tab-name"
+      aria-label="重命名标签页"
+      placeholder="留空恢复原标题"
+      title="回车保存，Esc 取消，留空恢复原标题"
+      autoFocus
+      defaultValue={initial}
+      onFocus={(e) => e.currentTarget.select()}
+      onBlur={(e) => {
+        if (e.currentTarget.value !== initial) renameTab(tab, e.currentTarget.value);
+        setInitial(null);
+      }}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (isImeEvent(e) || (e.key !== "Enter" && e.key !== "Escape")) return;
+        e.preventDefault();
+        if (e.key === "Escape") e.currentTarget.value = initial;
+        e.currentTarget.blur();
+        requestAnimationFrame(() => button.current?.focus());
+      }}
+    />
+  );
+  return (
+    <button
+      ref={button}
+      type="button"
+      role="tab"
+      className="dock-tab-pick"
+      aria-selected={active}
+      aria-keyshortcuts="F2"
+      title={`${name}${name === original ? "" : " · " + original}\n双击或右键重命名，留空恢复原标题`}
+      onClick={onPick}
+      onDoubleClick={() => setInitial(name)}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setInitial(name);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "F2") {
+          e.preventDefault();
+          setInitial(name);
+        }
+      }}
+    >
+      {isTermTab(tab) && <Icon name="terminal" size={13} />}
+      {isWebTab(tab) && <Icon name="globe" size={13} />}
+      <span>{name}</span>
+    </button>
+  );
 }
 
 export function TabRow({ dock, tabs, active, narrow, onCloseTask }: { dock: DockId; tabs: TabId[]; active: TabId | null; narrow: boolean; onCloseTask?: () => void }) {
   const dragging = useDrag();
-  const label = useLabel();
+  const labels = useLabels();
   const row = useRef<HTMLDivElement>(null);
   // A drag ends in a click on whatever it let go over: that click is not a pick.
   const dragged = useRef(false);
   // A page's title arrives after its tab does and widens it; the active tab keeps the row scrolled
   // to it then too, not only when it changed.
-  const activeName = active ? label(active) : "";
+  const activeName = active ? labels(active).name : "";
   // The row scrolls sideways; with more tabs than fit, the active one can end up out of sight
   // (the right dock's own tabs fill it before a browser tab opens). Bring it back on a change.
   useEffect(() => {
@@ -113,47 +175,66 @@ export function TabRow({ dock, tabs, active, narrow, onCloseTask }: { dock: Dock
     const el = [...strip.querySelectorAll<HTMLElement>("[data-tab]")].find((t) => t.dataset.tab === active);
     el?.scrollIntoView({ inline: "nearest", block: "nearest" });
   }, [active, activeName, tabs.length]);
+  // A mouse with only a vertical wheel can still reach every tab. Leave trackpad swipes
+  // and browser zoom alone.
+  useEffect(() => {
+    const el = row.current;
+    if (!el) return;
+    const wheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.deltaX || !e.deltaY || el.scrollWidth <= el.clientWidth) return;
+      e.preventDefault();
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientWidth : 1;
+      el.scrollLeft += e.deltaY * unit;
+    };
+    el.addEventListener("wheel", wheel, { passive: false });
+    return () => el.removeEventListener("wheel", wheel);
+  }, []);
   const shut = (tab: TabId) => {
     if (isTermTab(tab)) return closeTerminal(tab);
     if (isWebTab(tab)) return closeBrowserTab(tab);
     shutTab(tab);
     if (tab === "task") onCloseTask?.();
   };
+  const items = tabs.map((tab) => {
+    const { name, original } = labels(tab);
+    return (
+      <div
+        key={tab}
+        data-tab={tab}
+        className={`dock-tab ${tab === active ? "active" : ""} ${dragging?.tab === tab ? "dragged" : ""}`}
+        onPointerDown={(e) => {
+          dragged.current = false;
+          if (!narrow && !(e.target as Element).closest(".dock-tab-x, input")) startDrag(e, tab, () => (dragged.current = true));
+        }}
+        onAuxClick={(e) => {
+          if (e.button === 1 && !(e.target instanceof HTMLInputElement)) shut(tab);
+        }}
+      >
+        <TabLabel
+          tab={tab}
+          name={name}
+          original={original}
+          active={tab === active}
+          onPick={() => {
+            if (!dragged.current) pickTab(dock, tab);
+          }}
+        />
+        <button type="button" className="dock-tab-x" onClick={() => shut(tab)} title={`关闭${name}`} aria-label={`关闭${name}`}>
+          <Icon name="close" size={12} />
+        </button>
+      </div>
+    );
+  });
   return (
-    <div className="tab-row" role="tablist" data-tabstrip={narrow ? undefined : dock} ref={row}>
-      {tabs.map((tab) => (
-        <div
-          key={tab}
-          data-tab={tab}
-          className={`dock-tab ${tab === active ? "active" : ""} ${dragging?.tab === tab ? "dragged" : ""}`}
-          onPointerDown={(e) => {
-            dragged.current = false;
-            if (!narrow && !(e.target as Element).closest(".dock-tab-x")) startDrag(e, tab, () => (dragged.current = true));
-          }}
-          onAuxClick={(e) => {
-            if (e.button === 1) shut(tab);
-          }}
-        >
-          <button
-            type="button"
-            role="tab"
-            className="dock-tab-pick"
-            aria-selected={tab === active}
-            onClick={() => {
-              if (!dragged.current) pickTab(dock, tab);
-            }}
-          >
-            {isTermTab(tab) && <Icon name="terminal" size={13} />}
-            {isWebTab(tab) && <Icon name="globe" size={13} />}
-            {label(tab)}
-          </button>
-          <button type="button" className="dock-tab-x" onClick={() => shut(tab)} title={`关闭${label(tab)}`} aria-label={`关闭${label(tab)}`}>
-            <Icon name="close" size={12} />
-          </button>
+    <>
+      <div className="tab-strip">
+        <div className="tab-row" role="tablist" data-tabstrip={narrow ? undefined : dock} ref={row}>
+          <div className="dock-tabs">{items}</div>
         </div>
-      ))}
+        <ScrollThumb scroller={row} horizontal />
+      </div>
       <AddTab dock={dock} />
-    </div>
+    </>
   );
 }
 
@@ -184,7 +265,6 @@ function AddTab({ dock }: { dock: DockId }) {
         aria-expanded={!!at}
         onClick={(e) => {
           if (at) return setAt(null);
-          // The row scrolls sideways, which would clip a menu inside it.
           const box = e.currentTarget.getBoundingClientRect();
           setAt({ left: Math.min(box.left, window.innerWidth - 160), top: dock === "bottom" ? box.top - 8 - 36 * rows : box.bottom + 4 });
         }}
@@ -275,7 +355,7 @@ function AddTab({ dock }: { dock: DockId }) {
 /** While a tab is dragged: where it would land, and the tab under the pointer. */
 export function TabDragLayer() {
   const d = useDrag();
-  const label = useLabel();
+  const labels = useLabels();
   if (!d) return null;
   const zone = d.drop?.zone;
   return (
@@ -283,7 +363,7 @@ export function TabDragLayer() {
       {zone && d.drop?.marker === undefined && <div className="drop-zone" style={{ left: zone.left, top: zone.top, width: zone.right - zone.left, height: zone.bottom - zone.top }} />}
       {zone && d.drop?.marker !== undefined && <div className="drop-marker" style={{ left: d.drop.marker - 1, top: zone.top + 6, height: zone.bottom - zone.top - 12 }} />}
       <div className="tab-ghost" style={{ left: d.x, top: d.y }}>
-        {label(d.tab)}
+        {labels(d.tab).name}
       </div>
     </>
   );

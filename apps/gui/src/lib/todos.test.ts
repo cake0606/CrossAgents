@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { Agent } from "@bindings/Agent";
 import type { HumanItem } from "@bindings/HumanItem";
 import type { Run } from "@bindings/Run";
 import type { Task } from "@bindings/Task";
 import { DEFAULT_POLICY, presetPolicy } from "./policy.ts";
-import { todoCount, todoItems, visibleTodos, type TodoRun } from "./todos.ts";
+import { sidebarRuns, todoCount, todoItems, todoProject, visibleTodos, type TodoRun } from "./todos.ts";
 
 const now = Date.parse("2026-11-01T12:00:00Z");
 const at = (hour: number) => `2026-11-01T${String(hour).padStart(2, "0")}:00:00Z`;
@@ -26,19 +27,20 @@ const derive = (items: HumanItem[] = [], runs: TodoRun[] = []) => todoItems({ it
 
 test("two items from one agent survive deduplication and count as two", () => {
   const first = human("one");
-  const second = human("two", { kind: "notice" });
+  const second = human("two");
   const items = derive([first, second, first]);
   assert.deepEqual(items.map((item) => item.id), ["one", "two"]);
   assert.equal(todoCount(items), 2);
-  assert.deepEqual(items.map((item) => item.action), ["answer", "view"]);
+  assert.deepEqual(items.map((item) => item.action), ["answer", "answer"]);
   assert.equal(items[0].href, "#/s/leo/questions/one");
   assert.equal(derive([{ ...first, status: "answered" }, second]).length, 1);
   assert.equal(derive([first, second]).length, 2); // opening a session supplies no dismissal
 });
 
-test("completed unread, idle, ordinary work and recent defaults are not human work", () => {
+test("informational notices, completed unread, ordinary work and recent defaults are not human work", () => {
   const finished = { run: run({ status: "completed" }), tasks: [task({ status: "merged" })], unread: { leo: { kind: "done", at: now } } };
   assert.deepEqual(derive([], [finished, { run: run({ id: "active" }), tasks: [] }]), []);
+  assert.deepEqual(derive([human("info", { kind: "notice" })]), []);
   assert.deepEqual(derive([human("default", { status: "defaulted", answered_at: at(11) }), human("dismissed", { status: "dismissed" })]), []);
 });
 
@@ -61,7 +63,7 @@ test("oldest wait comes first; activity timestamps and input order do not change
   const r = { ...run({ status: "awaiting_approval" }), pending_since: at(8) };
   const t = { ...task(), pending_since: at(3) };
   const inputs = [human("late", { created_at: at(9) }), human("early", { created_at: at(2), timeout_at: at(1) })];
-  const details = [{ run: r, tasks: [t] }];
+  const details = [{ run: r, tasks: [] }, { run: run({ id: "in-progress" }), tasks: [{ ...t, run_id: "in-progress" }] }];
   const result = derive(inputs, details);
   assert.deepEqual(result.map((item) => item.id), ["early", "task", "run", "late"]);
   r.updated_at = at(0);
@@ -99,14 +101,13 @@ test("latest handoff determines task waiting order ahead of creation time", () =
   assert.equal(derive([], [{ run: run(), tasks: [task({ handoffs: [] })] }])[0].since, at(2));
 });
 
-test("unavailable runs and missing tasks retain the todo and explain the missing target", () => {
-  const missingRun = derive([human("lost-run", { action: "approval", run_id: "deleted" })])[0];
-  assert.equal(missingRun.href, undefined);
-  assert.match(missingRun.reason!, /工作.*删除/);
-  const missingTask = derive([human("lost-task", { action: "approval", run_id: "run", task_id: "deleted" })], [{ run: run(), tasks: [] }])[0];
-  assert.equal(missingTask.href, undefined);
-  assert.match(missingTask.reason!, /任务找不到/);
-  assert.equal(missingTask.id, "lost-task");
+test("deleted runs, deleted tasks and ended tasks cannot supply actionable approvals", () => {
+  assert.deepEqual(derive([human("lost-run", { action: "approval", run_id: "deleted" })]), []);
+  const approval = human("lost-task", { action: "approval", run_id: "run", task_id: "task" });
+  assert.deepEqual(derive([approval], [{ run: run(), tasks: [] }]), []);
+  for (const status of ["merged", "cancelled", "failed"] as const) {
+    assert.deepEqual(derive([approval], [{ run: run(), tasks: [task({ status })] }]), []);
+  }
 });
 
 test("task approval and acceptance use persistent task destinations with escaped IDs", () => {
@@ -119,13 +120,41 @@ test("task approval and acceptance use persistent task destinations with escaped
   assert.equal(items.find((item) => item.kind === "acceptance")?.action, "confirm");
 });
 
-test("failures managed by a running issuer are quiet; paused or failed work needs intervention", () => {
+test("ended runs are history, even with an old open question, a passed task or a failure note", () => {
   assert.deepEqual(derive([], [{ run: run(), tasks: [task({ status: "failed" })] }]), []);
-  for (const status of ["paused", "failed"] as const) {
-    const items = derive([], [{ run: run({ status, note: "Needs recovery" }), tasks: [task({ status: "failed" })] }]);
-    assert.equal(items.length, 1);
-    assert.equal(items[0].kind, "failure");
-    assert.equal(items[0].summary, "Needs recovery");
-    assert.equal(items[0].href, "#/runs/run");
+  for (const status of ["failed", "completed", "cancelled"] as const) {
+    const old = run({ status, note: "10 of 10 tasks did not merge" });
+    assert.deepEqual(derive([human("obsolete", { run_id: old.id })], [{ run: old, tasks: [task()] }]), []);
   }
+});
+
+test("a paused run shows its title, not a raw note, and counts a budget decision only once", () => {
+  const paused = run({ status: "paused", note: "time budget used up" });
+  const detail = { run: paused, tasks: [] };
+  const [wait] = derive([], [detail]);
+  assert.equal(wait.kind, "paused");
+  assert.equal(wait.summary, paused.title);
+  assert.equal(wait.href, "#/runs/run");
+  const budget = human("budget", { run_id: paused.id, action: "budget" });
+  assert.deepEqual(derive([budget], [detail]).map((item) => item.id), ["budget"]);
+  assert.deepEqual(derive([budget], [{ run: run(), tasks: [] }]), []);
+});
+
+test("a long-running request stays addressable beyond the recent run window", () => {
+  const live = run({ created_at: at(1) });
+  const old = run({ id: "old", status: "failed", created_at: at(2) });
+  const newer = run({ id: "new", status: "completed", created_at: at(3) });
+  const runs = sidebarRuns([old, live, newer], 1);
+  assert.deepEqual(runs.map((r) => r.id), ["new", live.id]);
+  assert.equal(derive([human("wait", { run_id: live.id })], runs.map((run) => ({ run, tasks: [] })))[0].href, "#/s/leo/questions/wait");
+});
+
+test("project labels follow the run repo before the agent's home, never a temporary worktree", () => {
+  const agent = { name: "Leo", home: "/work/notes/", cwd: "/tmp/worker-3" } as Agent;
+  const work = run({ repo: "C:\\work\\shop\\" });
+  const items = derive([human("question", { run_id: work.id })], [{ run: work, tasks: [task()] }]);
+  assert.deepEqual(items.map((item) => todoProject(item, agent)), ["shop", "shop"]);
+  const [standalone] = derive([human("local")]);
+  assert.equal(todoProject(standalone, agent), "notes");
+  assert.equal(todoProject(standalone, { ...agent, home: "/home/me/.crossagents/chats/leo" }), "独立会话");
 });

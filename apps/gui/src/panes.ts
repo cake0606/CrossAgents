@@ -17,7 +17,7 @@
 // it, and a saved layout that still names it loses just that tab.
 
 import { useSyncExternalStore } from "react";
-import { closeTab, dockOf, moveTab, restoreDocks, showTab, type DockId, type Docks } from "./lib/docks.ts";
+import { closeTab, dockOf, moveTab, restoreDocks, showTab, tabNamesFor, type DockId, type Docks } from "./lib/docks.ts";
 import { extensionOfTab, filterDockTabs, isExtTab, type ExtTab } from "./extensions/tabs.ts";
 
 export type PaneKind = "changes" | "files" | "preview" | "task" | "activity" | "events" | "graph" | "background";
@@ -45,7 +45,7 @@ export const PANE_KINDS: { kind: PaneKind; label: string }[] = (Object.keys(LABE
 /** What a pane was opened for: an agent's turn (and file), or a task. */
 export type Target = { agent?: string; turn?: string; file?: string; run?: string; task?: string };
 
-type Panes = { beside: string | null; ratio: number; docks: Docks<TabId>; web: Record<string, string> };
+type Panes = { beside: string | null; ratio: number; docks: Docks<TabId>; web: Record<string, string>; tabNames: Record<string, string> };
 
 const KEY = "crossagents.panes";
 const clamp = (r: number) => Math.min(0.75, Math.max(0.25, r));
@@ -95,12 +95,14 @@ function readWeb(raw: unknown): Record<string, string> {
 function load(): Panes {
   try {
     const saved = JSON.parse(localStorage.getItem(KEY) ?? "null");
-    if (saved && typeof saved.ratio === "number")
-      return { beside: saved.beside ?? null, ratio: clamp(saved.ratio), docks: restoreDocks(saved, isTab, FRESH), web: readWeb(saved.web) };
+    if (saved && typeof saved.ratio === "number") {
+      const docks = restoreDocks(saved, isTab, FRESH);
+      return { beside: saved.beside ?? null, ratio: clamp(saved.ratio), docks, web: readWeb(saved.web), tabNames: tabNamesFor(docks, saved.tabNames) };
+    }
   } catch {
     // Fall through to the default.
   }
-  return { beside: null, ratio: 0.5, docks: restoreDocks(null, isTab, FRESH), web: {} };
+  return { beside: null, ratio: 0.5, docks: restoreDocks(null, isTab, FRESH), web: {}, tabNames: {} };
 }
 
 function changed() {
@@ -147,7 +149,8 @@ export function syncExtensionTabs(enabled: ReadonlySet<string>) {
   const right = filterDockTabs(state.docks.right, keep);
   const bottom = filterDockTabs(state.docks.bottom, keep);
   if (right === state.docks.right && bottom === state.docks.bottom) return;
-  setDocks({ right, bottom });
+  const docks = { right, bottom };
+  set({ ...state, docks, tabNames: tabNamesFor(docks, state.tabNames) });
 }
 
 /** Extension tabs the host already put in a dock; kept in localStorage so closing one sticks. */
@@ -305,17 +308,21 @@ export function rememberWebUrl(tab: WebTab, url: string) {
   set({ ...state, web: { ...state.web, [tab]: url } });
 }
 
+/** A local display name only: page titles, terminal identities and extension labels stay live. */
+export function renameTab(tab: TabId, name: string) {
+  set({ ...state, tabNames: tabNamesFor(state.docks, { ...state.tabNames, [tab]: name }) });
+}
+
 export function shutTab(tab: TabId) {
   if (isExtTab(tab)) {
     offeredExtTabs.add(tab);
     saveOffered();
   }
   if (floatTab === tab) floatTab = null;
-  if (!isWebTab(tab)) return setDocks(closeTab(state.docks, tab));
-  // A browser page goes with its tab: a reload does not bring back one that was closed.
+  const docks = closeTab(state.docks, tab);
   const web = { ...state.web };
-  delete web[tab];
-  set({ ...state, docks: closeTab(state.docks, tab), web });
+  if (isWebTab(tab)) delete web[tab];
+  set({ ...state, docks, web, tabNames: tabNamesFor(docks, state.tabNames) });
 }
 
 /** Kinds with no tab now, for a dock's + menu. */

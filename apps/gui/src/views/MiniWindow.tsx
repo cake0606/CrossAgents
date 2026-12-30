@@ -12,7 +12,7 @@ import { agentHasRunningJobs, useAgentRunningJobs, useRunningJobs } from "../job
 import { navigate, useRunTree } from "../App";
 import { Avatar, BrandMark, ModelMark, displayName, useAgents } from "../components";
 import { CENTRE_MACHINE, agentMachine, shortSince, summaryText } from "../lib/sidebarTree";
-import { todoItems } from "../lib/todos";
+import { todoItems, todoProject } from "../lib/todos";
 import { stepLine } from "../lib/workGroups";
 import { RowElapsed, useRowLive } from "../liveTurn";
 import { normalizeNodeOs, useNodes } from "../nodes";
@@ -242,13 +242,19 @@ export function MiniWindow() {
               key={item.kind + item.id}
               type="button"
               className="mini-item warn"
-              onClick={() => openInClassic(target?.id)}
+              title={`${todoProject(item, target)} · ${item.summary}`}
+              onClick={() => {
+                if (!item.href) return;
+                window.location.hash = item.href;
+                void setWindowMode(item.href.startsWith("#/s/") ? "classic" : "efficiency");
+              }}
             >
               <span className="mini-badge warn">等你</span>
               <span className="mini-item-body">
                 <span className="mini-item-head">
                   <strong className="mini-item-name">
-                    {target ? <ScopedNameLabel name={target.name} /> : "待办"}
+                    {todoProject(item, target)}
+                    {target && <> · <ScopedNameLabel name={target.name} /></>}
                   </strong>
                   {nm && (
                     <span className={`mini-node-chip ${nm.online ? "" : "offline"}`}>

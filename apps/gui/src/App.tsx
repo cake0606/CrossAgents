@@ -5,6 +5,7 @@ import { api, getBridge } from "./api";
 import { useHubData, useVersionMismatch, type VersionMismatch } from "./hub";
 import { closeBeside, closeBottom, closeTools, focusSession, focusedOf, openTool, routeTool, setRatio, useLayout, usePanes } from "./panes";
 import { openTerminalDock } from "./lib/terminals";
+import { sidebarRuns } from "./lib/todos";
 import { FileViewerHost } from "./FileViewer";
 import { TabDragLayer } from "./tabs";
 import { TerminalHydrate, TerminalProblem, TerminalScope, toggleTerminal, useTabShows } from "./terminal";
@@ -58,18 +59,15 @@ export function navigate(...parts: string[]) {
   window.location.hash = "/" + parts.map(encodeURIComponent).join("/");
 }
 
-/** Runs shown in the sidebar, newest first. */
-const SIDEBAR_RUNS = 12;
 /** Runs whose sessions stay listed under them; finished runs fold theirs away. */
 export const ACTIVE_RUN = ["planning", "awaiting_approval", "running", "paused"];
 
-/** Recent runs with their tasks, for grouping sessions by run. */
+/** Recent and still-active runs with their tasks, for grouping sessions and resolving requests. */
 export function useRunTree() {
   return useHubData(
     async () => {
       const { runs } = await api.listRuns();
-      const recent = runs.slice().sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, SIDEBAR_RUNS);
-      return Promise.all(recent.map((r) => api.getRun(r.id)));
+      return Promise.all(sidebarRuns(runs).map((r) => api.getRun(r.id)));
     },
     [],
     (e) => e.type.startsWith("run.") || e.type === "task.status_changed" || e.type === "task.handed_off",

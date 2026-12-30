@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Dispatch, type KeyboardEvent, type RefObject, type SetStateAction } from "react";
 import { shortcutPlatform } from "../lib/shortcuts";
 import type { Agent } from "@bindings/Agent";
 import type { Capabilities } from "@bindings/Capabilities";
@@ -31,6 +31,7 @@ import { isKickoff } from "../lib/messageText";
 import { refusedTasks } from "../lib/unusable";
 
 const QUEUE_OPEN = "crossagents.queueOpen";
+const ComposerModel = memo(ModelEffortPicks);
 
 /**
  * "接下来": messages from the orchestrator waiting for their turn, on the composer's top edge.
@@ -80,13 +81,20 @@ export function QueuePanel({ agent, queued, delivery }: { agent: Agent; queued: 
   );
 }
 
+// Quotes and the council need access to the draft, not a subscription to
+// every keystroke. Keep typing local to the composer, away from the transcript.
+export type ComposerHandle = {
+  draft: string;
+  setDraft: Dispatch<SetStateAction<string>>;
+  focus: () => void;
+};
+
 export function Composer({
   agent,
   capabilities,
   driver,
   delivery,
-  draft,
-  setDraft,
+  handle,
   plans,
   onPlanDone,
   mates,
@@ -96,25 +104,27 @@ export function Composer({
   driver: string | null;
   /** The hub's delivery state: the one word on whether a message would wait (P1-4). */
   delivery: DeliveryStatus;
-  draft: string;
-  setDraft: (text: string) => void;
+  handle: RefObject<ComposerHandle | null>;
   plans: RunDetail[];
   onPlanDone: () => void;
   /** Agents @ offers, besides the models. */
   mates: Agent[];
 }) {
+  const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [deferred, setDeferred] = useState<string[]>([]);
   const [keepNote, setKeepNote] = useState<string>();
   const ref = useRef<HTMLTextAreaElement>(null);
+  useImperativeHandle(handle, () => ({ draft, setDraft, focus: () => ref.current?.focus() }), [draft]);
   const plugins = useNodePlugins(agent.node);
   const allAgents = useAgents();
   const sessionRefs = useSessionRefs(setError);
-  const mention = useMention(ref, setDraft, [
+  const makeMentions = useCallback(() => [
     ...sessionMentionsFor(allAgents.data ?? [], sessionRefs.add, agent.id),
     ...mentionsFor(mates, (plugins.data ?? []).filter((p) => p.models.length > 0)),
-  ]);
+  ], [allAgents.data, sessionRefs.add, agent.id, mates, plugins.data]);
+  const mention = useMention(ref, setDraft, makeMentions);
   const compact = useCompact(agent);
   const agentCommands = useHubData(() => api.agentCommands(agent.id), [agent.id],
     (e) => (e.type === "agent.status_changed" && e.data.id === agent.id) || (e.type === "agent.updated" && e.data.agent.id === agent.id));
@@ -317,7 +327,7 @@ export function Composer({
               <Vendor plugin={agent.plugin} model={agent.model} />
             </span>
           ) : (
-            <ModelEffortPicks agent={agent} />
+            <ComposerModel agent={agent} />
           )}
           {capabilities?.resume && (
             <span className="chip" tabIndex={0} title="可恢复：这个会话的进程停了或 hub 重启后，下次发消息会用同一个 session id 接着聊，上下文还在" aria-label="可恢复：进程停止后，下次发消息会接着同一个会话，上下文还在">

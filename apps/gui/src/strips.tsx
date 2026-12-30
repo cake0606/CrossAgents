@@ -7,7 +7,7 @@ import type { AgentExit } from "@bindings/AgentExit";
 import type { RunDetail } from "@bindings/RunDetail";
 import { lastError, lastExit, markSeen, useUnread, useViewing } from "./activity";
 import { api } from "./api";
-import { Avatar, displayName, sessionHref } from "./components";
+import { Avatar, Icon, displayName, sessionHref } from "./components";
 import { errorHint } from "./lib/errors";
 import { BUCKET_LABEL, groupTasks, progress, runState } from "./lib/taskState";
 import { planWaitsForPerson } from "./lib/policy";
@@ -53,8 +53,28 @@ export function NeedsYouStrip({ agents, tree }: { agents: Agent[]; tree: RunDeta
   const viewing = useViewing();
   const [, refresh] = useState(0);
   const [menu, setMenu] = useState<"done" | "more" | null>(null);
+  const [folded, setFolded] = useState(() => {
+    try { return localStorage.getItem("crossagents.foldedStrip") === "1"; } catch { return false; }
+  });
   const chips = attention(agents, tree, unread, viewing).filter((c) => !dismissed.has(c.key));
   if (!chips.length) return null;
+  const toggle = (
+    <button
+      className="ghost need-toggle"
+      aria-expanded={!folded}
+      title={folded ? t("strip.reminders", { n: chips.length }) : t("strip.fold")}
+      aria-label={folded ? undefined : t("strip.fold")}
+      onClick={() => {
+        setMenu(null);
+        setFolded(!folded);
+        try { localStorage.setItem("crossagents.foldedStrip", folded ? "0" : "1"); } catch { /* This session only. */ }
+      }}
+    >
+      <Icon name={folded ? "chevronRight" : "chevron"} size={14} />
+      {folded && t("strip.reminders", { n: chips.length })}
+    </button>
+  );
+  if (folded) return <div className="needs-you">{toggle}</div>;
 
   const done = chips.filter((c) => c.done);
   const rest = chips.filter((c) => !c.done);
@@ -72,6 +92,7 @@ export function NeedsYouStrip({ agents, tree }: { agents: Agent[]; tree: RunDeta
 
   return (
     <div className="needs-you" role="region" aria-label={t("strip.needsYou")}>
+      {toggle}
       {shown.map((c) => (
         <NeedChip key={c.agent.id} chip={c} onDismiss={() => dismiss(c)} />
       ))}

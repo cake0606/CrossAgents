@@ -12,6 +12,7 @@ import { buildTag } from "./lib/build";
 import { useMedia } from "./lib/media";
 import { isMac, shortcut, shortcutPlatform } from "./lib/shortcuts";
 import { MODES, setTheme, useTheme } from "./lib/theme";
+import { requestRestart } from "./lib/updates";
 import { toggleRail, useRail } from "./rail";
 import { openCommandPalette } from "./CommandPalette";
 import { FOCUS_SHORTCUTS, toggleFocusMode, useFocus } from "./focus";
@@ -78,6 +79,7 @@ export function MenuBar() {
         "-",
         { label: "设置", keys: "Ctrl+,", run: () => (window.location.hash = "/settings") },
         "-",
+        ...(getBridge()?.updates?.restart ? [{ label: "重启 CrossAgents…", run: requestRestart }] : []),
         { label: "退出", keys: isMac ? "Ctrl+Q" : "Alt+F4", run: () => command("quit") },
       ],
     },

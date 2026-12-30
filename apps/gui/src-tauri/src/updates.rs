@@ -2,7 +2,10 @@ use std::sync::Mutex;
 
 use reqwest::Url;
 use serde_json::{Value, json};
-use tauri::{AppHandle, Manager, State, ipc::Channel};
+use tauri::{
+    AppHandle, Manager, State, Webview,
+    ipc::{Channel, JavaScriptChannelId},
+};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 fn normalize_proxy(raw: &str) -> Option<Url> {
@@ -135,6 +138,8 @@ pub struct Updates {
     current: Mutex<Value>,
     ready: Mutex<Option<(Update, Vec<u8>)>>,
     operation: tokio::sync::Mutex<()>,
+    // Tray checks have no calling webview; send their progress to the open desktop too.
+    listener: Mutex<Option<Channel<Value>>>,
 }
 
 // Stable NSIS packages replace the custom preview shell and its independent node support.
@@ -193,14 +198,42 @@ fn publish(
     *updates.current.lock().expect("update state") = value.clone();
     if let Some(channel) = events {
         let _ = channel.send(value.clone());
+    } else if let Some(channel) = updates.listener.lock().expect("update listener").as_ref() {
+        let _ = channel.send(value.clone());
     }
     crate::desktop::refresh_tray(app);
     value
 }
 
 #[tauri::command]
-pub fn updates_get(app: AppHandle, updates: State<'_, Updates>) -> Value {
-    state(&app, &updates)
+pub fn updates_get(
+    app: AppHandle,
+    webview: Webview,
+    updates: State<'_, Updates>,
+    events: Option<JavaScriptChannelId>,
+) -> Value {
+    if let Some(events) = events {
+        *updates.listener.lock().expect("update listener") = Some(events.channel_on(webview));
+    }
+    // Signed UI packages can also run on shells without the restart action.
+    let mut snapshot = state(&app, &updates);
+    snapshot["can_restart"] = json!(true);
+    snapshot
+}
+
+// For a manually replaced desktop bundle. Do not discard an in-memory download
+// or interrupt an install if the tray started one while the prompt was open.
+pub fn restart(app: &AppHandle) -> Result<(), String> {
+    let updates = app.state::<Updates>();
+    let _operation = updates
+        .operation
+        .try_lock()
+        .map_err(|_| "正在处理更新，请稍后重试")?;
+    if updates.ready.lock().expect("downloaded update").is_some() {
+        return Err("新版本已下载，请选择重启并安装".into());
+    }
+    app.request_restart();
+    Ok(())
 }
 
 async fn run_check(app: &AppHandle, updates: &Updates, events: Option<&Channel<Value>>) -> Value {

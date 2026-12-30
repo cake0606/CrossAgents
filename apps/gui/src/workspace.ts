@@ -2,7 +2,7 @@
 // are derived from what it records: each run's `repo`, and each agent's `home` — the workspace
 // it belongs to (docs/DESIGN.md §4.7), wherever it works now (a task's worktree, say).
 
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import type { Agent } from "@bindings/Agent";
 import type { RunDetail } from "@bindings/RunDetail";
 import { ACTIVE_RUN, useRunTree } from "./App";
@@ -26,8 +26,13 @@ export const wsHref = (key: string) => `#/w/${encodeURIComponent(key)}`;
 export function useWorkspaces() {
   const tree = useRunTree();
   const agents = useAgents();
-  const runs = tree.data ?? [];
-  const all = agents.data ?? [];
+  // The home and sidebar inputs render as the person types. Grouping the
+  // entire roster against past tasks only depends on the two hub snapshots.
+  const lists = useMemo(() => workspaceLists(tree.data ?? [], agents.data ?? []), [tree.data, agents.data]);
+  return { ...lists, loaded: !!tree.data && !!agents.data, tree, agents };
+}
+
+function workspaceLists(runs: RunDetail[], all: Agent[]) {
   const map = new Map<string, Workspace>();
   const get = (path: string) => {
     const key = wsKey(path);
@@ -47,7 +52,7 @@ export function useWorkspaces() {
     if (ws) ws.agents = rows.map((row) => row.agent);
   }
   const list = [...map.values()].sort((a, b) => a.key.localeCompare(b.key));
-  return { list, standalone: standaloneSessions(all), loaded: !!tree.data && !!agents.data, tree, agents };
+  return { list, standalone: standaloneSessions(all) };
 }
 
 /** All project runs, including old runs and those without a source or plan. */

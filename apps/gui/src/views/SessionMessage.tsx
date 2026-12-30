@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { RunDetail } from "@bindings/RunDetail";
 import { ChatAvatar } from "../ChatAvatar";
@@ -46,8 +46,9 @@ export function RideAlong({ notices }: { notices?: string[] }) {
   );
 }
 
-export function Bubble({ turn, tree }: { turn: TranscriptTurn; tree: RunDetail[] }) {
+export function Bubble({ turn, tree, reveal }: { turn: TranscriptTurn; tree: RunDetail[]; reveal: boolean }) {
   const [open, setOpen] = useState(false);
+  useLayoutEffect(() => { if (reveal) setOpen(true); }, [reveal]);
   // Still the raw input: the fold below is what gets cut, never this.
   const request = tree.find(({ run }) => turn.input.startsWith(run.request.trim() + KICKOFF_SEPARATOR))?.run.request.trim();
   const visible = request === undefined || open ? turn.input : request;
@@ -56,7 +57,7 @@ export function Bubble({ turn, tree }: { turn: TranscriptTurn; tree: RunDetail[]
   const shown = long && !open ? foldText(turn.input) : visible;
   return (
     <div className="bubble bubble-md" title={time(turn.sent_at)}>
-      <div className="bubble-text">
+      <div className="bubble-text" data-find-part={turn.input ? "" : undefined}>
         <Prose text={shown} />
       </div>
       <RideAlong notices={turn.notices} />
@@ -117,7 +118,7 @@ export function AgentText({ text }: { text: string }) {
   };
 
   return (
-    <div className="agent-text" ref={boxRef} onMouseUp={onMouseUp}>
+    <div className="agent-text" ref={boxRef} onMouseUp={onMouseUp} data-find-part="">
       <Prose text={text} />
       <div className="copy-row">
         {cite && (

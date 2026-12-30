@@ -1,80 +1,86 @@
-// The conversation's scrollbar, drawn by the page: the thumb's length is the share of the whole
-// conversation in view and its place is how far down you are, both read from the scroller itself
-// and kept current as the conversation grows, so it lines up with the content and stops at the
-// end. Drag the thumb, or click the track to jump there.
-
+// A scrollbar drawn by the page, even on systems that hide native scrollbars. Both the
+// conversation and the dock tabs keep the real scroll position in the native scroller.
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 
 const MIN_THUMB = 28;
+const X = { viewport: "clientWidth", length: "scrollWidth", offset: "scrollLeft", pointer: "clientX", start: "left" } as const;
+const Y = { viewport: "clientHeight", length: "scrollHeight", offset: "scrollTop", pointer: "clientY", start: "top" } as const;
 
-export function ScrollThumb({ scroller }: { scroller: RefObject<HTMLDivElement | null> }) {
+export function ScrollThumb({ scroller, horizontal = false }: { scroller: RefObject<HTMLDivElement | null>; horizontal?: boolean }) {
+  const axis = horizontal ? X : Y;
   const track = useRef<HTMLDivElement>(null);
-  const [geo, setGeo] = useState({ top: 0, size: 0, show: false });
+  const [geo, setGeo] = useState({ offset: 0, size: 0 });
   const [dragging, setDragging] = useState(false);
 
   useEffect(() => {
     const el = scroller.current;
     if (!el) return;
     const update = () => {
-      const h = track.current?.clientHeight ?? el.clientHeight;
-      const range = el.scrollHeight - el.clientHeight;
-      if (range <= 1) return setGeo({ top: 0, size: 0, show: false });
-      const size = Math.max(MIN_THUMB, (el.clientHeight / el.scrollHeight) * h);
-      const top = (Math.min(Math.max(el.scrollTop, 0), range) / range) * (h - size);
-      setGeo({ top, size, show: true });
+      const length = track.current?.[axis.viewport] ?? el[axis.viewport];
+      const range = el[axis.length] - el[axis.viewport];
+      if (range <= 1) return setGeo({ offset: 0, size: 0 });
+      const size = Math.min(length, Math.max(MIN_THUMB, (el[axis.viewport] / el[axis.length]) * length));
+      const offset = (Math.min(Math.max(el[axis.offset], 0), range) / range) * (length - size);
+      setGeo({ offset, size });
     };
     update();
     el.addEventListener("scroll", update, { passive: true });
     const ro = new ResizeObserver(update);
     ro.observe(el);
-    // The content growing (a reply streaming in) changes the length too.
+    // Both a streaming reply and a page title arriving late can change the content length.
     if (el.firstElementChild) ro.observe(el.firstElementChild);
     return () => {
       el.removeEventListener("scroll", update);
       ro.disconnect();
     };
-  }, [scroller]);
+  }, [scroller, axis]);
 
-  /** Moving the thumb by `dy` pixels moves the content by this much. */
+  /** Distance the content moves per pixel of thumb movement. */
   const ratio = () => {
     const el = scroller.current!;
-    const h = track.current!.clientHeight;
-    return (el.scrollHeight - el.clientHeight) / Math.max(1, h - geo.size);
+    const length = track.current![axis.viewport];
+    return (el[axis.length] - el[axis.viewport]) / Math.max(1, length - geo.size);
   };
 
   const drag = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     const el = scroller.current;
     if (!el) return;
-    const startY = e.clientY;
-    const startTop = el.scrollTop;
+    const start = e[axis.pointer];
+    const initial = el[axis.offset];
     const k = ratio();
     setDragging(true);
     const move = (ev: PointerEvent) => {
-      el.scrollTop = startTop + (ev.clientY - startY) * k;
+      el[axis.offset] = initial + (ev[axis.pointer] - start) * k;
     };
     const up = () => {
       setDragging(false);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
   };
 
   // A click on the track centres the thumb there.
   const jump = (e: ReactPointerEvent<HTMLDivElement>) => {
     const el = scroller.current;
     const box = track.current?.getBoundingClientRect();
-    if (!el || !box) return;
-    el.scrollTop = (e.clientY - box.top - geo.size / 2) * ratio();
+    if (!el || !box || e.button !== 0) return;
+    el[axis.offset] = (e[axis.pointer] - box[axis.start] - geo.size / 2) * ratio();
   };
 
+  const prefix = horizontal ? "tab-scroll" : "scroll";
+  const style = horizontal
+    ? { width: geo.size, transform: `translateX(${geo.offset}px)` }
+    : { height: geo.size, transform: `translateY(${geo.offset}px)` };
   return (
-    // Always laid out (its height is the scale), shown only when there is something to scroll.
-    <div className={`scroll-track ${geo.show ? "" : "off"} ${dragging ? "dragging" : ""}`} ref={track} onPointerDown={jump} aria-hidden="true">
-      <div className="scroll-thumb" style={{ height: geo.size, transform: `translateY(${geo.top}px)` }} onPointerDown={drag} />
+    <div className={`${prefix}-track ${geo.size ? "" : "off"} ${dragging ? "dragging" : ""}`} ref={track} onPointerDown={jump} aria-hidden="true">
+      <div className={`${prefix}-thumb`} style={style} onPointerDown={drag} />
     </div>
   );
 }

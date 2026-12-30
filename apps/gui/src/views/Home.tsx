@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Agent } from "@bindings/Agent";
 import type { ImportableSession } from "@bindings/ImportableSession";
 import type { PluginInfo } from "@bindings/PluginInfo";
@@ -47,7 +47,7 @@ import { ChipMenu, type MenuItem } from "../menu";
 import { codexModelId } from "../lib/menuSearch";
 import { mentionsFor, sessionMentionsFor, useMention } from "../mention";
 import { HeldSessionRefs, useSessionRefs } from "../sessionRef";
-import { QuestionCards } from "../questions";
+import { QuestionCards, useQuestions } from "../questions";
 import { RemoteDirPicker } from "../RemoteDirPicker";
 import { CHATS, homeOf, isChat, selectWorkspace, useSelectedWorkspace, useWorkspaces, wsKey, wsName } from "../workspace";
 
@@ -135,12 +135,14 @@ export function HomeView({
   const remoteSupportsWorkspaces = !isRemoteNode || nodeHasCapability(activeRemote, "workspaces");
   const plugins = useNodePlugins(activeNodeId);
   const scope = useSelectedWorkspace();
-  const { list: all } = useWorkspaces();
+  const { list: all, tree } = useWorkspaces();
+  const questions = useQuestions();
   const targetMachineKey = activeNodeId || CENTRE_MACHINE;
-  const everyoneAll = (agents.data ?? []).filter((a) => !a.archived_at);
-  const machineAgents = everyoneAll.filter((a) => agentMachineKey(a) === targetMachineKey);
+  const machineAgents = useMemo(() => (agents.data ?? []).filter(
+    (a) => !a.archived_at && agentMachineKey(a) === targetMachineKey,
+  ), [agents.data, targetMachineKey]);
   // Projects scoped to the currently selected execution machine (centre or remote node).
-  const list = (() => {
+  const list = useMemo(() => {
     const map = new Map<string, { key: string; path: string; name: string }>();
     if (!isRemoteNode) {
       for (const w of all) {
@@ -158,7 +160,7 @@ export function HomeView({
       if (!map.has(k)) map.set(k, { key: k, path: h, name: wsName(h) });
     }
     return [...map.values()].sort((a, b) => a.key.localeCompare(b.key));
-  })();
+  }, [all, machineAgents, isRemoteNode]);
   const current = list.find((w) => w.key === scope);
   const [folder, setFolder] = useState<string>();
   // A remote hub or another remote execution node has its folders on that machine: only when
@@ -227,10 +229,13 @@ export function HomeView({
   // Archived conversations are not picked again.
   const everyone = machineAgents;
   // In a workspace, offer only its agents (a run works in its planner's directory).
-  const here = everyone.filter((a) => !cwd || wsKey(a.cwd) === wsKey(cwd));
+  const here = useMemo(() => everyone.filter((a) => !cwd || wsKey(a.cwd) === wsKey(cwd)), [everyone, cwd]);
   // What was typed last time this page was open: leaving it unmounts the composer, and a
   // half-written request with its screenshots should not go with it (lib/draft.ts).
-  const kept = useRef(draft.read(DRAFT));
+  // null = not read yet; undefined = absent or already restored. Reading and
+  // decoding a stored screenshot is mount-time work, not typing-time work.
+  const kept = useRef<draft.Draft | null | undefined>(null);
+  if (kept.current === null) kept.current = draft.read(DRAFT);
   const [request, setRequest] = useState(kept.current?.text ?? "");
   const [title, setTitle] = useState(kept.current?.title ?? "");
   const [draftNote, setDraftNote] = useState<string>();
@@ -298,7 +303,7 @@ export function HomeView({
   };
 
   const planners = here.filter((a) => a.role === "planner");
-  const offered = (plugins.data ?? []).filter((p) => p.models.length > 0);
+  const offered = useMemo(() => (plugins.data ?? []).filter((p) => p.models.length > 0), [plugins.data]);
   const canPick = (c: Choice) => offered.some((p) =>
     p.name === c.plugin && (p.models.includes(c.model) ||
       (p.name === "codex" && !p.models_pinned && c.manualNode === targetMachineKey &&
@@ -868,7 +873,7 @@ export function HomeView({
   };
   const same = (a: Choice | undefined, b: Choice) => !!a && a.plugin === b.plugin && a.model === b.model && (a.account ?? "") === (b.account ?? "");
 
-  const leadItems: MenuItem[] = [
+  const leadItems = (): MenuItem[] => [
     ...modelMenu(
       (c) => lead?.kind === "model" && same(lead, c),
       (c) => choose({ kind: "model", ...c }),
@@ -891,7 +896,6 @@ export function HomeView({
     setChatPick(c);
     save(CHAT_MODEL_KEY, c);
   };
-  const chatItems = modelMenu((c) => same(chatModel, c), pickChat);
   const codexSearch = (query: string): MenuItem[] => {
     const model = codexModelId(query);
     const p = offered.find((p) => p.name === "codex");
@@ -1079,10 +1083,11 @@ export function HomeView({
 
   const wsLabel = folder ? wsName(folder) : current?.name;
   // @ references a past session or names a helper / model to recruit one on.
-  const mention = useMention(ref, setRequest, [
+  const makeMentions = useCallback(() => [
     ...(mode === "chat" ? sessionMentionsFor(agents.data ?? [], sessionRefs.add) : []),
     ...mentionsFor(cwd ? here.filter((a) => !a.config || !(a.config as Record<string, unknown>).spawned_by_agent) : [], offered),
-  ]);
+  ], [mode, agents.data, sessionRefs.add, cwd, here, offered]);
+  const mention = useMention(ref, setRequest, makeMentions);
   const missing =
     !agents.data || !plugins.data
       ? undefined
@@ -1123,7 +1128,7 @@ export function HomeView({
           </div>
         </div>
 
-        <QuestionCards agents={everyone} />
+        <QuestionCards agents={everyone} items={questions.data?.items ?? []} runs={tree.data ?? []} />
         <div
           className={`composer home-composer ${sessionRefs.dragOver ? "drop-session-over" : ""}`}
           onDrop={(e) => {
@@ -1264,7 +1269,7 @@ export function HomeView({
                   icon={<VendorMark plugin={chatModel.plugin} size={14} />}
                   label={reasoningTag ? `${chipLabel(chatModel)} · ${reasoningTag}` : chipLabel(chatModel)}
                   title={`${t("home.model")} · ${choiceLabel(chatModel)}${reasoningTag ? ` · ${reasoningTag}` : ""}（Ctrl+Shift+M）`}
-                  items={chatItems}
+                  items={modelMenu((c) => same(chatModel, c), pickChat)}
                   onOpen={plugins.ensure}
                   unmatched={codexSearch}
                   searchPlaceholder="搜索模型、账号或输入 GPT 模型 ID…"
@@ -1280,7 +1285,7 @@ export function HomeView({
                   icon={leadAgent ? <Avatar agent={leadAgent} size={16} /> : <VendorMark plugin={leadPlugin!} size={14} />}
                   label={leadAgent ? displayName(leadAgent) : lead.kind === "model" ? (reasoningTag ? `${chipLabel(lead)} · ${reasoningTag}` : chipLabel(lead)) : ""}
                   title={leadAgent ? t("home.lead") : lead.kind === "model" ? `${t("home.lead")} · ${choiceLabel(lead)}${reasoningTag ? ` · ${reasoningTag}` : ""}（Ctrl+Shift+M）` : t("home.lead")}
-                  items={leadItems}
+                  items={leadItems()}
                   onOpen={plugins.ensure}
                   unmatched={codexSearch}
                   searchPlaceholder="搜索模型、账号或输入 GPT 模型 ID…"

@@ -22,6 +22,7 @@ import {
   PanelRight,
   Pin,
   Puzzle,
+  RotateCw,
   Search,
   Settings,
   Sparkles,
@@ -62,6 +63,7 @@ import { isImeEvent } from "./lib/ime";
 import { shortcut, shortcutPlatform } from "./lib/shortcuts";
 import { MODES, setTheme, useTheme } from "./lib/theme";
 import { todoItems } from "./lib/todos";
+import { requestRestart } from "./lib/updates";
 import { startNew } from "./menubar";
 import { openBeside } from "./panes";
 import { useQuestions } from "./questions";
@@ -726,6 +728,20 @@ function CommandPaletteDialog({
       },
     );
 
+    if (window.crossagents?.updates?.restart) {
+      out.push({
+        id: "app:restart",
+        group: "commands",
+        title: "重启 CrossAgents…",
+        keywords: ["restart", "relaunch", "update", "重启", "更新", "重新启动"],
+        hiddenWhenEmpty: true,
+        icon: <RotateCw size={15} />,
+        run: () => {
+          closeCommandPalette();
+          requestRestart();
+        },
+      });
+    }
     return out;
   }, [
     activeAgents,

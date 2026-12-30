@@ -51,71 +51,110 @@ function saveScroll(tabs: BrowserTabs) {
 }
 
 type Invoke = <T>(command: string, args: Record<string, unknown>) => Promise<T>;
+type Pending = { id: number; applying?: boolean; message?: string };
+
 export function startUiUpdates(invoke: Invoke, busy: () => boolean, tabs: () => BrowserTabs) {
   if (__BUILD__.dev) return;
+  let pending: Pending | undefined;
+  const listeners = new Set<() => void>();
+  function publish(update?: Pending) {
+    pending = update;
+    listeners.forEach(listener => listener());
+  }
   let activity = Date.now();
   const touch = () => { activity = Date.now(); };
   for (const event of ["keydown","pointerdown","wheel","input","focus","hashchange","compositionstart","drop"]) {
     window.addEventListener(event, touch, { capture: true, passive: true });
   }
-  function safe() {
-    // Reading is activity too. A focused window never refreshes under the user.
-    if (!maySwap(Date.now() - activity, document.hasFocus(), busy())) return false;
-    if (document.querySelector('.web-pane,[role=dialog],dialog[open],.held-files,.xterm,[contenteditable=true],[data-ui-busy=true],.browser-host.active')) return false;
-    return ![...document.querySelectorAll("input,textarea")].some(el =>
+  function blocked(manual: boolean) {
+    // An explicit click bypasses only the inactivity and window focus requirements.
+    if (!manual && !maySwap(Date.now() - activity, document.hasFocus(), busy())) return "请等窗口空闲后再试。";
+    if (document.querySelector(".web-pane,.browser-host.active")) return "请先收起浏览器，再应用更新。";
+    if ((manual && busy()) || document.querySelector(".xterm")) return "终端或浏览器仍在使用中，空闲后会自动更新。";
+    if (document.querySelector("[role=dialog],dialog[open],[data-ui-busy=true]")) return "请先完成当前操作，再应用更新。";
+    if (document.querySelector(".held-files,[contenteditable=true]") || [...document.querySelectorAll("input,textarea")].some(el =>
       el instanceof HTMLTextAreaElement ? !!el.value :
       el instanceof HTMLInputElement && (el.type === "file" ? !!el.files?.length :
-        ["checkbox","radio"].includes(el.type) ? el.checked !== el.defaultChecked : el.value !== el.defaultValue));
+        ["checkbox","radio"].includes(el.type) ? el.checked !== el.defaultChecked : el.value !== el.defaultValue))) {
+      return "请先保存输入的内容和附件，再应用更新。";
+    }
   }
   let next = Date.now() + 15_000;
-  let pending = 0;
+  async function apply(id: number, manual: boolean) {
+    if (pending?.id !== id || pending.applying) return;
+    try {
+      const reason = blocked(manual);
+      if (reason) {
+        if (manual) publish({ id, message: reason });
+        return;
+      }
+      publish({ id, applying: true });
+      const before = tabs();
+      const lastActivity = activity;
+      saveScroll(before);
+      const changed = await invoke<string | null>("ui_apply", { id });
+      if (changed === null) {
+        sessionStorage.removeItem(marker);
+        publish();
+        return;
+      }
+      if (lastActivity !== activity || blocked(manual) || JSON.stringify(before) !== JSON.stringify(tabs())) {
+        sessionStorage.removeItem(marker);
+        await invoke("ui_cancel", {});
+        publish({ id, message: manual ? "窗口状态已变化，请稍后重试。" : undefined });
+        return;
+      }
+      // A single new stylesheet with byte-identical scripts needs no React reload.
+      const old = document.querySelector<HTMLLinkElement>('link[rel="stylesheet"]');
+      if (changed && old) {
+        const link = old.cloneNode() as HTMLLinkElement;
+        link.href = "." + changed;
+        link.onload = () => {
+          old.remove();
+          sessionStorage.removeItem(marker);
+          const meta = document.querySelector<HTMLMetaElement>('meta[name="ui-revision"]');
+          if (meta) meta.content = String(id);
+          void invoke("ui_ready", { id }).then(() => publish()).catch(console.warn);
+        };
+        link.onerror = () => location.reload();
+        old.after(link);
+      } else {
+        location.reload();
+      }
+    } catch (error) {
+      publish({ id, message: manual ? "无法应用界面更新，请稍后重试。" : undefined });
+      console.warn("UI update postponed", error);
+    }
+  }
+  // Manual checks and the idle timer share one download and one retry timer.
+  let checking: Promise<void> | undefined;
+  function check() {
+    if (!checking && !pending?.applying) {
+      next = Date.now() + POLL_MS;
+      checking = invoke<number>("ui_check", {}).then(id => {
+        if (id && !pending?.applying && id !== pending?.id) publish({ id });
+      }).finally(() => { checking = undefined; });
+    }
+    return checking;
+  }
+  let timer = setTimeout(tick, 16_000);
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(tick, pending ? 15_000 : Math.max(15_000, next - Date.now()));
+  }
   async function tick() {
     try {
-      if (Date.now() >= next) {
-        next = Date.now() + POLL_MS;
-        pending = await invoke<number>("ui_check", {}) || pending;
-      }
-      if (pending && safe()) {
-        const before = tabs();
-        saveScroll(before);
-        const id = pending;
-        const changed = await invoke<string | null>("ui_apply", { id });
-        pending = 0;
-        if (changed !== null && safe() && JSON.stringify(before) === JSON.stringify(tabs())) {
-          // A single new stylesheet with byte-identical scripts needs no React reload.
-          const old = document.querySelector<HTMLLinkElement>('link[rel="stylesheet"]');
-          if (changed && old) {
-            const link = old.cloneNode() as HTMLLinkElement;
-            link.href = "." + changed;
-            link.onload = () => {
-              old.remove();
-              sessionStorage.removeItem(marker);
-              void invoke("ui_ready", { id }).catch(console.warn);
-            };
-            link.onerror = () => location.reload();
-            old.after(link);
-            setTimeout(tick, POLL_MS);
-            return;
-          }
-          location.reload();
-          return;
-        }
-        sessionStorage.removeItem(marker);
-        if (changed !== null) {
-          await invoke("ui_cancel", {});
-          pending = id;
-        }
-      }
+      if (Date.now() >= next) await check();
+      if (pending) await apply(pending.id, false);
     } catch (e) { console.warn("UI update postponed", e); }
-    setTimeout(tick, pending ? 15_000 : Math.max(15_000,next-Date.now()));
+    schedule();
   }
-  setTimeout(tick, 16_000);
   // Only the rendered, matching bundle may commit a trial. Background tabs can throttle timers.
   const revision = Number(document.querySelector<HTMLMetaElement>('meta[name="ui-revision"]')?.content);
   if (revision) {
     const root = document.getElementById("root");
     const ready = () => {
-      if (!root?.querySelector(".app, .window-mini")) return;
+      if (!root?.querySelector(".app, .window-mini, .window-classic")) return;
       observer.disconnect();
       void invoke("ui_ready", { id: revision }).then(() => sessionStorage.removeItem(marker)).catch(console.warn);
     };
@@ -123,4 +162,16 @@ export function startUiUpdates(invoke: Invoke, busy: () => boolean, tabs: () => 
     if (root) observer.observe(root, { childList: true, subtree: true });
     setTimeout(() => observer.disconnect(), 25_000);
   }
+  return {
+    get: () => pending,
+    async check() {
+      await check();
+      if (pending) schedule();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    apply: (id: number) => apply(id, true),
+  };
 }

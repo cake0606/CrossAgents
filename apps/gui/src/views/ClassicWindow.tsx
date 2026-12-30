@@ -41,7 +41,7 @@ import { useConnectionStatus } from "../hub";
 import { useChatProfile } from "../lib/chatProfile";
 import { isMac } from "../lib/shortcuts";
 import { CENTRE_MACHINE, agentMachine, shortSince, summaryText } from "../lib/sidebarTree";
-import { todoItems } from "../lib/todos";
+import { todoItems, todoProject } from "../lib/todos";
 import { stepLine } from "../lib/workGroups";
 import { RowElapsed, useRowLive } from "../liveTurn";
 import { isRemoteHubMode, isThisMachineNode, normalizeNodeOs, selectNode, sortNodesDeviceFirst, useNodes } from "../nodes";
@@ -634,7 +634,11 @@ export function ClassicWindow({ route }: { route: string[] }) {
             </button>
           </div>
           <div className="classic-chat-body">
-            <SessionView key={openSessionId} name={openSessionId} />
+            <SessionView
+              key={openSessionId}
+              name={openSessionId}
+              questionId={route[1] === openSessionId && route[2] === "questions" ? route[3] : undefined}
+            />
           </div>
         </div>
       ) : (
@@ -826,19 +830,18 @@ export function ClassicWindow({ route }: { route: string[] }) {
                           key={item.kind + item.id}
                           type="button"
                           className="classic-todo-row"
+                          title={`${todoProject(item, target)} · ${item.summary}`}
                           onClick={() => {
-                            if (target) {
-                              setOpenSessionId(target.id);
-                              navigate("s", target.id);
-                            } else if (item.href) {
-                              window.location.hash = item.href.replace(/^#/, "");
-                              void setWindowMode("efficiency");
-                            }
+                            if (!item.href) return;
+                            window.location.hash = item.href;
+                            if (item.href.startsWith("#/s/")) setOpenSessionId(item.agent);
+                            else void setWindowMode("efficiency");
                           }}
                         >
                           <span className="classic-todo-tag">等你</span>
                           <span className="classic-todo-text">
-                            <strong>{target ? displayName(target) : "待办"}</strong>
+                            <strong>{todoProject(item, target)}</strong>
+                            {target && ` · ${displayName(target)}`}
                             {tm?.remote && <span className="classic-todo-node">@{tm.label}</span>}
                             {" · "}
                             {item.summary}

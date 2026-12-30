@@ -1,5 +1,6 @@
 import { browserBusy, browserTabs } from "./browser";
 import { startUiUpdates } from "./lib/quietUpdate";
+import { startRestartHandoff } from "./lib/restart";
 import type { ConnectionState, CrossAgentsBridge, DockEdge, HubResponse, NativeBrowserEvent, PairStep, UpdateState, WindowMode, WindowModeSnapshot } from "./bridge";
 
 type StreamFrame =
@@ -16,6 +17,7 @@ export function installTauriBridge() {
   const tauri = (window as Window & { __TAURI__?: { core?: TauriCore } }).__TAURI__?.core;
   if (!tauri || window.crossagents) return;
   const { Channel, invoke } = tauri;
+  const withHandoff = startRestartHandoff();
 
   const events = new Set<(data: string) => void>();
   const statuses = new Set<(status: string) => void>();
@@ -48,7 +50,13 @@ export function installTauriBridge() {
   const browserLinks = new Set<(url: string) => void>();
   const updateListeners = new Set<(state: UpdateState) => void>();
   const updateEvents = () => new Channel<UpdateState>((state) => updateListeners.forEach((listener) => listener(state)));
-  const getUpdate = () => invoke<UpdateState>("updates_get", {});
+  const restart = () => withHandoff(() => invoke<void>("window_command", { action: "restart" }));
+  async function getUpdate(subscribe = false) {
+    const state = await invoke<UpdateState & { can_restart?: boolean }>("updates_get", subscribe ? { events: updateEvents() } : {});
+    // A UI-only update cannot add commands to an already installed shell.
+    if (state.can_restart === true && bridge.updates) bridge.updates.restart = restart;
+    return state;
+  }
   const checkUpdate = () => invoke<UpdateState>("updates_check", { events: updateEvents() });
   function browserAction<T>(id: number, action: Record<string, unknown>) {
     return invoke<T>("browser_action", { id, action });
@@ -83,7 +91,8 @@ export function installTauriBridge() {
     updates: {
       get: getUpdate,
       check: checkUpdate,
-      install() { void invoke("updates_install", { events: updateEvents() }).catch(console.warn); },
+      install: () => withHandoff(() => invoke("updates_install", { events: updateEvents() })),
+      ui: startUiUpdates(invoke, () => terminalStarts.size > 0 || unsafeViews.size > 0 || browserBusy(), browserTabs),
       onState(listener) {
         updateListeners.add(listener);
         return () => updateListeners.delete(listener);
@@ -274,8 +283,7 @@ export function installTauriBridge() {
     },
   };
   window.crossagents = bridge;
-  startUiUpdates(invoke, () => terminalStarts.size > 0 || unsafeViews.size > 0 || browserBusy(), browserTabs);
-  void getUpdate().then((state) => {
+  void getUpdate(true).then((state) => {
     if (state.state !== "manual") {
       setTimeout(() => void checkUpdate().catch(console.warn), 20_000);
       setInterval(() => void checkUpdate().catch(console.warn), 4 * 60 * 60 * 1000);

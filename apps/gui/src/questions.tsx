@@ -5,9 +5,10 @@ import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "re
 import type { Agent } from "@bindings/Agent";
 import type { HumanItem } from "@bindings/HumanItem";
 import { api, errorText } from "./api";
-import { Avatar, ErrorBox, displayName, sessionHref } from "./components";
+import { Avatar, ErrorBox, Icon, displayName, sessionHref } from "./components";
 import { useHubData } from "./hub";
 import { remaining } from "./lib/policy";
+import { openRequests, type TodoRun } from "./lib/todos";
 import { navigate } from "./App";
 
 /** Defaults taken within this long stay visible, so you can still decide otherwise. */
@@ -19,34 +20,75 @@ export function useQuestions() {
   return useHubData(() => api.questions(true), [], (e) => e.type.startsWith("human."));
 }
 
-/** Open questions and notices, newest first, then recent defaults. */
-export function pending(items: HumanItem[], now = Date.now()): HumanItem[] {
-  const open = items.filter((i) => i.status === "open");
-  const defaulted = items.filter((i) => i.status === "defaulted" && now - new Date(i.answered_at ?? i.created_at).getTime() < RECENT_MS);
-  return [...open, ...defaulted];
+/** A link can target a card past the initial limit, or the same card again after folding. */
+export function revealQuestion(id: string) {
+  const card = document.getElementById(`human-item-${id}`);
+  if (!card) return;
+  const group = card.closest("details");
+  if (group) group.open = true;
+  card.scrollIntoView({ block: "nearest" });
+  (card.querySelector<HTMLElement>("input, textarea") ?? card).focus({ preventScroll: true });
 }
 
-export function QuestionCards({ agents }: { agents: Agent[] }) {
-  const questions = useQuestions();
-  const [all, setAll] = useState(false);
-  const items = pending(questions.data?.items ?? []);
-  if (!items.length) return null;
-  const shown = all ? items : items.slice(0, FIT);
+type CardsProps = {
+  agents: Agent[];
+  items: HumanItem[];
+  runs: readonly TodoRun[];
+  session?: string;
+  questionId?: string;
+};
+
+export function QuestionCards({ agents, items, runs, session, questionId }: CardsProps) {
+  const requests = openRequests(items, runs);
+  const notices = items.filter((i) => i.kind === "notice" && i.status === "open");
+  const recent = items.filter((i) => i.status === "defaulted" && Date.now() - Date.parse(i.answered_at ?? i.created_at) < RECENT_MS);
+  const pending = [...requests, ...notices, ...recent];
+  const here = session ? pending.filter((item) => item.from === session) : pending;
+  const elsewhere = session ? pending.filter((item) => item.from !== session) : [];
+  const target = here.find((item) => item.id === questionId)?.id;
+  useLayoutEffect(() => {
+    if (target) revealQuestion(target);
+  }, [target]);
+
+  if (!pending.length && !questionId) return null;
   return (
-    <div className="asks" role="region" aria-label="等你回答">
-      {shown.map((item) => (
-        <AskCard key={item.id} item={item} agent={agents.find((a) => a.id === item.from)} />
-      ))}
-      {items.length > shown.length && (
-        <button className="tools-more" onClick={() => setAll(true)}>
-          还有 {items.length - shown.length} 个
-        </button>
-      )}
+    <div className="asks" role="region" aria-label="会话提醒">
+      {questionId && !target && <p role="status" className="question-missing">这条待办已处理、已过期或不属于此会话。</p>}
+      {here.length > 0 && <QuestionGroup agents={agents} items={here} target={target} />}
+      {elsewhere.length > 0 && <QuestionGroup agents={agents} items={elsewhere} other />}
     </div>
   );
 }
 
+/** Native disclosure keeps a partially typed answer mounted while the group is folded. */
+function QuestionGroup({ agents, items, target, other }: Pick<CardsProps, "agents" | "items"> & { target?: string; other?: boolean }) {
+  const [all, setAll] = useState(false);
+  const count = items.filter((item) => item.kind === "question" && item.status === "open").length;
+  const summary = [count && `${count} 条待回答`, items.length > count && `${items.length - count} 条通知`].filter(Boolean).join(" · ");
+  const showAll = all || items.findIndex((item) => item.id === target) >= FIT;
+  return (
+    <details className="ask-group" open={!other}>
+      <summary>
+        <Icon name="chevronRight" size={14} />
+        {other && <span>其他会话</span>}
+        <span className={count ? "ask-waiting" : ""}>{summary}</span>
+      </summary>
+      <div className="ask-list">
+        {(showAll ? items : items.slice(0, FIT)).map((item) => (
+          <AskCard key={item.id} item={item} agent={agents.find((a) => a.id === item.from)} />
+        ))}
+        {!showAll && items.length > FIT && (
+          <button type="button" className="tools-more" onClick={() => setAll(true)}>
+            还有 {items.length - FIT} 个
+          </button>
+        )}
+      </div>
+    </details>
+  );
+}
+
 function AskCard({ item, agent }: { item: HumanItem; agent?: Agent }) {
+  const card = { id: `human-item-${item.id}`, tabIndex: -1 };
   const [text, setText] = useState("");
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -63,6 +105,10 @@ function AskCard({ item, agent }: { item: HumanItem; agent?: Agent }) {
     setError(undefined);
     try {
       await action();
+      // A successful answer is not a broken link. Leave a newly opened Work alone.
+      if (location.hash === `#/s/${encodeURIComponent(item.from)}/questions/${encodeURIComponent(item.id)}`) {
+        navigate("s", item.from);
+      }
       setText("");
       setChanging(false);
     } catch (err) {
@@ -92,7 +138,7 @@ function AskCard({ item, agent }: { item: HumanItem; agent?: Agent }) {
 
   if (item.kind === "notice") {
     return (
-      <div className="ask ask-notice">
+      <div {...card} className="ask ask-notice">
         <div className="ask-head">
           {who}
           <span className="muted small">告诉你</span>
@@ -109,7 +155,7 @@ function AskCard({ item, agent }: { item: HumanItem; agent?: Agent }) {
 
   if (item.status === "defaulted" && !changing) {
     return (
-      <div className="ask defaulted">
+      <div {...card} className="ask defaulted">
         <div className="ask-head">
           {who}
           <span className="chip warn tiny">没等到回答，已按默认「{item.answer}」</span>
@@ -124,7 +170,7 @@ function AskCard({ item, agent }: { item: HumanItem; agent?: Agent }) {
   }
 
   return (
-    <form className={`ask `} onSubmit={submit}>
+    <form {...card} className="ask" onSubmit={submit}>
       <div className="ask-head">
         {who}
         <span className="muted small">{item.action === "budget" ? "预算用完了" : item.action === "approval" ? "等你批准" : item.action === "work" ? "想在独立分支上动手" : "问你"}</span>

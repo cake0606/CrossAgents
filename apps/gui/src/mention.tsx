@@ -3,7 +3,7 @@
 // (`@claude-haiku-4-5`). Typing `@` opens a menu above the composer; arrows move, Enter or
 // Tab picks, Escape closes.
 
-import { useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useMemo, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import type { Agent } from "@bindings/Agent";
 import type { PluginInfo } from "@bindings/PluginInfo";
 import { Avatar, VendorMark, agentTitle, displayName } from "./components";
@@ -75,7 +75,6 @@ export function sessionMentionsFor(
 ): Mention[] {
   const sorted = agents
     .filter((a) => a.id !== excludeId)
-    .slice()
     .sort((a, b) => {
       const aArch = a.archived_at ? 1 : 0;
       const bArch = b.archived_at ? 1 : 0;
@@ -105,9 +104,13 @@ const SHOWN = 14;
  * Wires `@` into a textarea: call `sync` from its onChange and onClick, give `onKeyDown` the
  * first look at keys (true: handled), and render `menu` inside the composer box.
  */
-export function useMention(ref: RefObject<HTMLTextAreaElement | null>, setValue: (v: string) => void, candidates: Mention[]) {
+export function useMention(ref: RefObject<HTMLTextAreaElement | null>, setValue: (v: string) => void, makeCandidates: () => Mention[]) {
   const [at, setAt] = useState<{ start: number; query: string }>();
   const [cursor, setCursor] = useState(0);
+  // Sorting every session (including archived ones) and making its JSX is
+  // only needed inside an @ token. Narrowing the query reuses those rows.
+  const offering = !!at;
+  const candidates = useMemo(() => offering ? makeCandidates() : [], [offering, makeCandidates]);
 
   const sync = () => {
     const el = ref.current;

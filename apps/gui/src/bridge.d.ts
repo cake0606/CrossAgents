@@ -334,7 +334,9 @@ export interface CrossAgentsBridge {
   updates?: {
     get(): Promise<UpdateState | null>;
     check(): Promise<UpdateState | null>;
-    install(): void;
+    install(): Promise<void>;
+    restart?(): Promise<void>;
+    ui?: ReturnType<typeof import("./lib/quietUpdate").startUiUpdates>;
     onState(listener: (state: UpdateState) => void): () => void;
   };
   /** A window command from the page's menu (src-tauri/src/desktop.rs `window_command`). */

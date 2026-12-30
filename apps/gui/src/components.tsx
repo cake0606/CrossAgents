@@ -55,7 +55,7 @@ import type { PluginInfo } from "@bindings/PluginInfo";
 import type { RunStatus } from "@bindings/RunStatus";
 import type { TaskStatus } from "@bindings/TaskStatus";
 import { api, errorText } from "./api";
-import { cachedPlugin, useHubData, usePlugins } from "./hub";
+import { cachedPlugin, usePlugins } from "./hub";
 import { parseBlocks, parseInline, softBreaks, type Block, type Inline, type InlineMediaKind } from "./lib/markdown";
 import { MediaCard } from "./MediaCard";
 import { ImageLightbox } from "./ImageLightbox";
@@ -184,13 +184,7 @@ export const time = full;
 export const ago = when;
 
 /** All agents, kept fresh by agent events; for showing names instead of ids. */
-export function useAgents() {
-  return useHubData(
-    () => api.listAgents().then((r) => r.agents),
-    [],
-    (e) => e.type === "agent.created" || e.type === "agent.updated" || e.type === "agent.removed" || e.type === "agent.status_changed",
-  );
-}
+export { useAgents } from "./archive";
 
 export function agentName(agents: Agent[] | undefined, id: string | null): string {
   if (!id) return "—";

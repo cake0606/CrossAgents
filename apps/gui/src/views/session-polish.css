@@ -44,3 +44,29 @@
 .pane.with-rail .convo-wrap .turn-map { right: 278px; }
 .pane.with-rail.run-side .convo-wrap .turn-map { right: 348px; }
 .convo-wrap .convo-inner { padding-right: clamp(var(--pane-gutter), calc(48px - (100% - 780px - var(--pane-gutter) * 2) / 2), 48px); }
+
+/* Keep the search field in its own pane, outside both the scrolling text and the info rail. */
+.session-topbar > .ctx-pop.topbar { padding: 0; min-height: 0; height: auto; border: 0; }
+.pane > .session-topbar.compact-header { gap: 3px; padding-inline: 7px; }
+.session-topbar.compact-header > button.ghost, .session-topbar.compact-header .more-toggle { padding-inline: 4px; }
+.session-topbar.compact-header .topbar-label, .session-topbar.compact-header .hide-narrow,
+.session-topbar.compact-header > .chip, .session-topbar.compact-header .meter { display: none; }
+.session-topbar.compact-header > .who-block { min-width: 0; }
+.session-topbar.compact-header .ctx-pop .row { font-size: 0; }
+.session-topbar.compact-header .ctx-pop button { padding-inline: 4px; }
+.session-find {
+  align-self: flex-end; width: min(346px, calc(100% - var(--pane-rail) - 24px));
+  margin: 8px calc(var(--pane-rail) + 12px) 2px 12px;
+  display: flex; align-items: center; gap: 3px; padding: 4px 5px 4px 10px;
+  background: var(--surface); color: var(--text-2); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg); font-size: 13px; flex: none;
+}
+.session-find:focus-within { border-color: var(--focus); }
+.session-find > svg { flex: none; }
+.session-find > input { min-width: 0; flex: 1; outline: none; background: transparent; padding: 3px; border: none; }
+.session-find > input:focus-visible { outline: none; }
+.session-find > [role=status] { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; margin: 0 3px; }
+.session-find > button.ghost.icon { flex: none; display: grid; place-items: center; padding: 4px; }
+.session-find ~ .scroll-track { top: 50px; }
+::highlight(session-hit) { background-color: #ffe9a0; color: #362602; }
+::highlight(session-current) { background-color: #ffac44; color: #241303; }

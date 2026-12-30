@@ -1361,6 +1361,39 @@ export const SCENARIOS: Scenario[] = [
   { key: "cli-bundled", label: "桌面版自带不可升级", hint: "Claude 来自桌面版：显示「随桌面版更新」，没有升级按钮", build: () => cliScene("ok", "install", false) },
   { key: "cli-versions", label: "CLI 版本过低与未验证", hint: "设置 → 智能体：Codex 低于描述文件的最低版本（不注册、不提供模型），With 的版本不在验证过的范围内（仍可运行），Claude 在范围内", build: () => ({ state: emptyHub(), script: [], route: "#/agents" }) },
   { key: "agent-workspace-sidebar", label: "项目侧栏：成员与待办", hint: "项目 → 成员（Lin 已归档），独立会话，「需要你」两条（都是 Mia 的）；Rex 既是 #a 的执行者又是 #b 的评审，只出现一行", build: () => ({ state: workspaceState(), script: [], route: "#/" }) },
+  { key: "session-find", label: "会话内查找", hint: "查「索引」：历史、折叠长消息、队友、跨格式回复和插话，支持上一个和下一个。", build: () => {
+    const scene = soloSession();
+    const nova = scene.state.agents[0];
+    const history = Array.from({ length: 52 }, (_, i) => turn({
+      minutesAgo: 200 - i * 3, input: i ? `检查第 ${i} 批文档` : "索引最早是什么时候建立的？",
+      items: [say(i ? "已检查，没有重复条目。" : "上周四。")],
+    }));
+    history.push(
+      turn({ minutesAgo: 30, input: "记录：\n" + "已经完成当前批次的文档检查。".repeat(48) + "\n索引是否需要重建？", items: [say("只要补上缺失的条目。")] }),
+      turn({ minutesAgo: 16, from: { kind: "notice" }, input: "检索服务已恢复，索引已更新。", items: [] }),
+      turn({ minutesAgo: 5, input: "怎么查找？", items: [
+        say("打开**索引**，再选择要查看的索引条目。"),
+        { type: "steer", message_id: uid(), text: "用本地索引就好。", read: true },
+        say("好，已经切换到本地。"),
+      ] }),
+    );
+    scene.state.transcripts.set(nova.id, transcript(nova, history));
+    return { ...scene, script: [] };
+  } },
+  { key: "session-reminders", label: "跨会话提醒与历史失败", hint: "Nova 会话中，其他人的提醒默认收起；需要你只列当前事项。点击 Mia 最早的问题，直接展开并定位到第 4 条。", build: () => {
+    const state = workspaceState();
+    const failed = state.runs.find(({ run }) => run.status === "failed")!.run;
+    failed.note = "10 of 10 tasks did not merge";
+    const question = state.questions[0];
+    const pax = state.agents.find((a) => a.name === "Pax")!;
+    state.questions.unshift(
+      { ...question, id: uid(), from: pax.id, run_id: null, task_id: null, kind: "notice", text: "笔记索引已经重建。", options: [], created_at: ago(1) },
+      { ...question, id: uid(), from: pax.id, run_id: null, task_id: null, text: "新笔记默认存入哪个目录？", options: [], created_at: ago(450) },
+      ...["是否展示密码登录？", "需要记住登录状态吗？", "是否使用紧凑布局？"].map((text) =>
+        ({ ...question, id: uid(), text, options: ["是", "否"], created_at: ago(2) })),
+    );
+    return { state, script: [], route: "#/s/Nova" };
+  } },
   { key: "agent-workspace-overview", label: "项目总览", hint: "点项目名进入总览：待审批、进行中、旧的已落地 run 各一个；Nova-c 是用 Nova 的配置新建的执行会话，#a 是 Rex 本人", build: () => ({ state: workspaceState(), script: [], route: `#/w/${encodeURIComponent(wsKey(REPO))}` }) },
   { key: "agent-workspace-edges", label: "边界 run", hint: "NOTES_REPO：失败的 run 和完成但未落地的 run（不能显示成完成）；REPO 里还有没提交 plan 的登录限流和来源已归档的多租户隔离", build: () => ({ state: workspaceState(), script: [], route: `#/w/${encodeURIComponent(wsKey(NOTES_REPO))}` }) },
   { key: "agent-workspace-history", label: "项目历史：删掉的 run", hint: "工作区「历史」：删掉的两轮标「已删除」、只读，摘要和任务仍在；没删的已结束 run 从这里也能打开", build: () => {

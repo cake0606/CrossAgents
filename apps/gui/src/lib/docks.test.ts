@@ -1,12 +1,24 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { closeTab, dropTarget, moveTab, restoreDocks, shownTab, showTab, type Docks } from "./docks.ts";
+import { closeTab, dropTarget, moveTab, restoreDocks, shownTab, showTab, tabNamesFor, type Docks } from "./docks.ts";
 
 const docks = (right: string[], bottom: string[] = [], active: { right?: string; bottom?: string } = {}): Docks => ({
   right: { tabs: right, active: active.right ?? right[0] ?? null, open: right.length > 0 },
   bottom: { tabs: bottom, active: active.bottom ?? bottom[0] ?? null, open: bottom.length > 0 },
 });
 const known = (t: unknown): t is string => typeof t === "string" && ["changes", "files", "task", "graph"].includes(t);
+
+test("custom names survive moving and restoring tabs but not clearing or closing them", () => {
+  const initial = docks(["web:a", "term:b", "files"], ["ext:demo/view"]);
+  assert.deepEqual(tabNamesFor(initial, undefined), {});
+  const names = tabNamesFor(initial, { "web:a": "  仪表盘 ", "term:b": "日志", files: 42, "ext:demo/view": "报告", "web:gone": "old" });
+  assert.deepEqual(names, { "web:a": "仪表盘", "term:b": "日志", "ext:demo/view": "报告" });
+  const moved = moveTab(initial, "web:a", "bottom");
+  const saved = JSON.parse(JSON.stringify({ ...moved, tabNames: names }));
+  const restored = restoreDocks(saved, (x): x is string => typeof x === "string", []);
+  assert.deepEqual(tabNamesFor(restored, saved.tabNames), names);
+  assert.deepEqual(tabNamesFor(closeTab(restored, "term:b"), { ...names, "web:a": "   " }), { "ext:demo/view": "报告" });
+});
 
 test("moving a tab to the other dock shows it there and a neighbour where it left", () => {
   const next = moveTab(docks(["a", "b", "c"], [], { right: "b" }), "b", "bottom");
